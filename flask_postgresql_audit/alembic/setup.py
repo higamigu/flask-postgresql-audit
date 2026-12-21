@@ -98,14 +98,32 @@ def compare_audit_schema(
 
     metadata = autogen_context.metadata
     audit = None
-    if isinstance(metadata, MetaData):
-        audit = _metadata_audits.get(metadata)
-    elif metadata is not None:
-        for item in metadata:
-            if isinstance(item, MetaData):
-                audit = _metadata_audits.get(item)
-                if audit is not None:
+    metadata_items = (
+        [metadata]
+        if isinstance(metadata, MetaData)
+        else [item for item in (metadata or []) if isinstance(item, MetaData)]
+    )
+    for item in metadata_items:
+        audit = _metadata_audits.get(item)
+        if audit is not None:
+            break
+    if audit is None:
+        registered_audits = list(
+            {id(audit): audit for audit in _metadata_audits.values()}.values()
+        )
+        for item in metadata_items:
+            for candidate in registered_audits:
+                if candidate.Activity.__table__.key in item.tables:
+                    audit = candidate
                     break
+            if audit is not None:
+                break
+        if audit is None and len(registered_audits) == 1:
+            audit = registered_audits[0]
+            logger.debug(
+                "Target metadata does not match the registered audit metadata; "
+                "using the only registered PostgreSQLAudit"
+            )
     if audit is None:
         return
 
@@ -264,7 +282,11 @@ def register_core_entities(audit: "PostgreSQLAudit"):
 
 
 def unregister_entities(entities):
-    """Remove entities added by an audit from the alembic_utils registry."""
+    """Remove entities added by an audit from the alembic_utils registry.
+
+    This relies on alembic_utils' registry internals (0.8.x/0.9.x); the
+    identity check avoids removing an entity re-registered by another audit.
+    """
     for entity in entities:
         if registry._entities.get(entity.identity) is entity:
             registry._entities.pop(entity.identity, None)

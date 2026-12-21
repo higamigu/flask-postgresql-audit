@@ -1,4 +1,5 @@
 import warnings
+from typing import Any, cast
 
 import pytest
 import sqlalchemy as sa
@@ -574,7 +575,9 @@ class TestLateAuditModels:
 
 
 class TestAuditExpressionCaching:
-    def test_audit_function_cache_key_tracks_schema(self):
+    def test_direct_expression_cache_key_tracks_schema(self):
+        # ORM statement cache keys are keyed on mappers; this covers direct
+        # expression use only.
         class Base(DeclarativeBase):
             pass
 
@@ -592,3 +595,59 @@ class TestAuditExpressionCaching:
         assert first_key is not None
         assert second_key is not None
         assert first_key != second_key
+
+
+class TestComparatorMetadataLookup:
+    def test_falls_back_to_matching_table_metadata(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from alembic.operations import ops
+
+        from flask_postgresql_audit.alembic import setup as setup_module
+        from flask_postgresql_audit.alembic.schema import SchemaCreate
+
+        app = _local_app("comparator")
+        db = SQLAlchemy()
+        audit = PostgreSQLAudit(schema_name="audit")
+        original_entities = alembic_registry._entities.copy()
+
+        class Base(db.Model):  # ty: ignore[unsupported-base]
+            __abstract__ = True
+
+        class Article(Base, Audit):
+            __tablename__ = "comparator_article"
+            id: Mapped[int] = mapped_column(primary_key=True)
+
+        class FakeConnection:
+            def scalar(self, statement, params):
+                return False
+
+        db.init_app(app)
+        monkeypatch.setattr(audit, "attach_listeners", lambda: None)
+        monkeypatch.setattr(
+            setup_module, "legacy_constraint_op", lambda connection, schema: None
+        )
+        monkeypatch.setattr(
+            setup_module,
+            "get_blind_migration_op",
+            lambda entity, connection, cache=None: None,
+        )
+        try:
+            audit.init_app(app, db)
+            copied_metadata = sa.MetaData()
+            audit.Activity.__table__.to_metadata(copied_metadata)
+            context = SimpleNamespace(
+                metadata=copied_metadata,
+                connection=FakeConnection(),
+                opts={},
+            )
+            upgrade_ops = ops.UpgradeOps(ops=[])
+
+            setup_module.compare_audit_schema(cast(Any, context), upgrade_ops, set())
+
+            assert len(upgrade_ops.ops) == 1
+            assert isinstance(upgrade_ops.ops[0], SchemaCreate)
+            assert upgrade_ops.ops[0].schema_name == "audit"
+        finally:
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
