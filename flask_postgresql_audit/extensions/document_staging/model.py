@@ -48,12 +48,15 @@ class DocumentStaging:
                 fk_name = f"revision_{pk.name}"
                 fk = table.c.get(fk_name)
                 if fk is None:
+                    fk = next(
+                        (column for column in table.columns if column.name == fk_name),
+                        None,
+                    )
+                if fk is None:
                     fk = sa.Column(fk_name, pk.type, nullable=True)
-
-                if fk.name not in table.columns:
                     table.append_column(fk)
 
-                if not hasattr(class_, fk.name):
+                if not hasattr(class_, fk.key) and not hasattr(class_, fk.name):
                     setattr(class_, fk.name, orm.mapped_column(pk.type, nullable=True))
 
                 pk_cols.append(pk)

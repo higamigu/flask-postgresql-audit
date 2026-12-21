@@ -85,6 +85,34 @@ class TestDocumentStagingExplicitRevision:
         ]
         assert len(revision_fks) == 1
 
+    def test_explicit_revision_column_with_different_key_maps(self):
+        local_db = SQLAlchemy()
+
+        class RenamedKeyRevisionDocument(
+            local_db.Model,  # ty: ignore[unsupported-base]
+            DocumentStaging,
+        ):
+            __tablename__ = "renamed_key_revision_document"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            title: Mapped[str]
+            rev: Mapped[int | None] = mapped_column(
+                "revision_id", key="rev", index=True, comment="revision link"
+            )
+
+        table = RenamedKeyRevisionDocument.__table__
+        column = table.c["rev"]
+        assert column.name == "revision_id"
+        assert column.index is True
+        assert column.comment == "revision link"
+        assert [col.name for col in table.columns].count("revision_id") == 1
+        fk_names = [
+            constraint.name
+            for constraint in table.constraints
+            if isinstance(constraint, sa.ForeignKeyConstraint)
+        ]
+        assert fk_names == ["renamed_key_revision_document_revision_fkey"]
+        assert "revision_id" not in RenamedKeyRevisionDocument.__dict__
+
 
 @pytest.mark.usefixtures("test_client")
 class TestDocumentStaging:
