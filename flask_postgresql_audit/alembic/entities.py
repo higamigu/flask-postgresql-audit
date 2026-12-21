@@ -1,3 +1,5 @@
+import re
+
 from alembic_utils.pg_function import PGFunction
 from alembic_utils.pg_trigger import PGTrigger
 
@@ -18,9 +20,20 @@ AUDIT_FUNCTION_SIGNATURES = frozenset(
 )
 
 
+def _safe_variable_name(entity) -> str:
+    schema_name = re.sub(r"\W", "_", entity.schema.lower())
+    object_name = re.sub(r"\W", "_", entity.signature.split("(", 1)[0].strip().lower())
+    if isinstance(entity, PGTrigger):
+        _, _, entity_name = entity.on_entity.lower().partition(".")
+        entity_name = re.sub(r"\W", "_", entity_name)
+        return f"{schema_name}_{entity_name}_{object_name}"
+    return f"{schema_name}_{object_name}"
+
+
 def _audit_entity(entity):
     """Mark entities created by this package so migration ops can recognize them."""
     setattr(entity, AUDIT_ENTITY_MARKER, True)
+    entity.to_variable_name = lambda entity=entity: _safe_variable_name(entity)
     return entity
 
 
