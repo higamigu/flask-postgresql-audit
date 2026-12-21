@@ -338,9 +338,11 @@ def _trigger_context(
     cls: "type[Audit]",
     mapper: Mapper[t.Any] | None = None,
 ):
+    from ..core import _validate_audit_args
+
     mapper = mapper or sa.inspect(cls)
     table = t.cast(sa.Table, mapper.local_table)
-    exclude = cls.__audit_args__.get("exclude", [])
+    exclude = _validate_audit_args(cls, mapper)
     return dict(
         table_name=table.name,
         table_schema=audit._resolve_table_schema(table),

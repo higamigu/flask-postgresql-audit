@@ -361,9 +361,62 @@ def inject_model_metadata(models: t.Iterable[type[Audit]], **kwargs):
     _install_audit_properties(model_list)
 
 
+def _validate_audit_args(
+    cls: type[Audit], mapper: orm.Mapper[t.Any] | None = None
+) -> list[str]:
+    args = cls.__audit_args__
+    model_name = cls.__name__
+    if not isinstance(args, t.Mapping):
+        raise ImproperlyConfigured(
+            f"{model_name}.__audit_args__ must be a mapping; got {type(args).__name__}"
+        )
+    unknown_keys = sorted(set(args) - {"exclude"})
+    if unknown_keys:
+        names = ", ".join(unknown_keys)
+        raise ImproperlyConfigured(
+            f"{model_name}.__audit_args__ contains unsupported key(s): {names}; "
+            "supported keys: exclude"
+        )
+    exclude = args.get("exclude", [])
+    if isinstance(exclude, (str, bytes)):
+        raise ImproperlyConfigured(
+            f"{model_name}.__audit_args__['exclude'] must be an iterable of "
+            "database column names, not a string or bytes"
+        )
+    try:
+        columns = list(exclude)
+    except TypeError as exc:
+        raise ImproperlyConfigured(
+            f"{model_name}.__audit_args__['exclude'] must be an iterable of "
+            f"database column names; got {type(exclude).__name__}"
+        ) from exc
+    if isinstance(args, dict):
+        args["exclude"] = columns
+    if any(not isinstance(column, str) for column in columns):
+        raise ImproperlyConfigured(
+            f"{model_name}.__audit_args__['exclude'] must contain only strings"
+        )
+    mapper = mapper or sa.inspect(cls)
+    table_columns: set[str] = set()
+    current: orm.Mapper[t.Any] | None = mapper
+    while current is not None:
+        table_columns.update(current.local_table.c.keys())
+        current = current.inherits
+    missing = [column for column in columns if column not in table_columns]
+    if missing:
+        missing_names = ", ".join(missing)
+        available = ", ".join(sorted(table_columns))
+        raise ImproperlyConfigured(
+            f"{model_name}.__audit_args__['exclude'] references unknown database "
+            f"column(s): {missing_names}. Available columns: {available}"
+        )
+    return columns
+
+
 def is_object_modified(obj: object):
     if isinstance(obj, Audit):
-        excluded = set(obj.__class__.__audit_args__.get("exclude", []))
+        state = sa.inspect(obj)
+        excluded = set(_validate_audit_args(obj.__class__, state.mapper))
         modified = {col.name for col in get_modified_columns(obj)}  # type: ignore
         return bool(modified - excluded)
     return False

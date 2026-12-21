@@ -1,5 +1,7 @@
 import warnings
+from typing import ClassVar
 
+import pytest
 import sqlalchemy as sa
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
@@ -174,3 +176,83 @@ class TestAuditConfiguration:
             )
         )
         assert "local_audit_child" in child_sql
+
+
+class TestAuditArgsValidation:
+    def _model(self, audit_args):
+        class Base(DeclarativeBase):
+            pass
+
+        class Model(Base, Audit):
+            __tablename__ = "audit_args_validation"
+            __audit_args__ = audit_args
+            id: Mapped[int] = mapped_column(primary_key=True)
+            password: Mapped[str | None] = mapped_column("password_hash")
+
+        orm.configure_mappers()
+        return Model
+
+    @pytest.mark.parametrize(
+        ("audit_args", "match"),
+        [
+            ({"exclud": ["password_hash"]}, "unsupported.*exclud"),
+            ({"exclude": "password_hash"}, "exclude.*iterable"),
+            ({"exclude": None}, "exclude.*iterable"),
+            ({"exclude": [1]}, "exclude.*strings"),
+            ({"exclude": ["passwrd"]}, "unknown.*passwrd"),
+            ({"exclude": ["password"]}, "unknown.*password"),
+        ],
+    )
+    def test_invalid_audit_args_raise(self, audit_args, match):
+        from flask_postgresql_audit.alembic import setup as alembic_setup
+
+        model = self._model(audit_args)
+        audit = PostgreSQLAudit(schema_name="public")
+        with pytest.raises(core.ImproperlyConfigured, match=match):
+            alembic_setup._trigger_entities_for_model(audit, model)
+
+    def test_is_object_modified_validates_audit_args(self):
+        model = self._model({"exclud": ["password_hash"]})
+        obj = model(id=1, password="secret")
+        with pytest.raises(core.ImproperlyConfigured, match="unsupported.*exclud"):
+            core.is_object_modified(obj)
+
+    def test_exclude_accepts_database_column_name(self):
+        from flask_postgresql_audit.alembic import setup as alembic_setup
+
+        model = self._model({"exclude": ["password_hash"]})
+        audit = PostgreSQLAudit(schema_name="public")
+        triggers = alembic_setup._trigger_entities_for_model(audit, model)
+        assert len(triggers) == 3
+        assert all("'{password_hash}'" in trigger.definition for trigger in triggers)
+
+    def test_exclude_generator_is_normalized(self):
+        model = self._model({"exclude": (name for name in ["password_hash"])})
+        assert core._validate_audit_args(model) == ["password_hash"]
+        assert core._validate_audit_args(model) == ["password_hash"]
+
+    def test_joined_child_inherits_and_validates_parent_exclude(self):
+        class Base(DeclarativeBase):
+            pass
+
+        class Parent(Base, Audit):
+            __tablename__ = "audit_args_parent"
+            __audit_args__: ClassVar[dict[str, list[str]]] = {"exclude": ["secret"]}
+            id: Mapped[int] = mapped_column(primary_key=True)
+            kind: Mapped[str] = mapped_column()
+            secret: Mapped[str | None]
+            __mapper_args__ = {  # noqa: RUF012
+                "polymorphic_identity": "parent",
+                "polymorphic_on": "kind",
+            }
+
+        class Child(Parent):
+            __tablename__ = "audit_args_child"
+            id: Mapped[int] = mapped_column(
+                sa.ForeignKey("audit_args_parent.id"), primary_key=True
+            )
+            extra: Mapped[str | None]
+            __mapper_args__ = {"polymorphic_identity": "child"}  # noqa: RUF012
+
+        orm.configure_mappers()
+        assert core._validate_audit_args(Child, sa.inspect(Child)) == ["secret"]
