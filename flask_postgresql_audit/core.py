@@ -52,7 +52,14 @@ class ImproperlyConfigured(Exception):
 
 
 class _AuditSchemaFunction(FunctionElement):
-    """SQL function call whose schema is resolved from the class at compile time."""
+    """SQL function call whose schema is resolved from the class at compile time.
+
+    Its expression cache key includes the current ``__audit_schema__``, but ORM
+    statements are keyed on their mapper. ``init_app()`` refuses to change the
+    schema of an initialized database; changing the class schema with direct
+    ``inject_model_metadata()`` calls after an ORM statement has been executed
+    may still reuse cached SQL for that statement.
+    """
 
     inherit_cache = True
     name: str
@@ -179,6 +186,8 @@ def _install_audit_properties(models: t.Iterable[type[t.Any]]) -> None:
     # inherited property of the same name triggers SQLAlchemy's deprecation
     # path for replacing an inherited mapped attribute. Temporarily detach the
     # inheritance links so every mapper receives its own local property.
+    # Checked against SQLAlchemy 2.0 and 2.1 (2.1.10); the no-warning tests in
+    # test_core_lifecycle.py guard this private-attribute access across upgrades.
     saved = [(mapper, mapper._inheriting_mappers) for mapper, _, _ in entries]
     for mapper, _ in saved:
         mapper._inheriting_mappers = WeakSequence()
@@ -255,6 +264,13 @@ event.listen(orm.Mapper, "instrument_class", _on_mapper_instrument_class)
 
 
 def inject_model_metadata(models: t.Iterable[type[Audit]], **kwargs):
+    """Set audit metadata on models and install their deferred audit properties.
+
+    Changing the schema through a direct call after an ORM statement has been
+    compiled/executed may not invalidate that statement's mapper-based SQL
+    cache; ``PostgreSQLAudit.init_app()`` rejects schema changes on an
+    already-initialized database.
+    """
     if not kwargs.get("schema"):
         kwargs["schema"] = "public"
     model_list = list(models)
@@ -601,16 +617,17 @@ class PostgreSQLAudit:
                 )
             )
 
-    @property
-    def actor_cls(self) -> type | None:
+    def _resolve_actor_cls(
+        self, base: type[orm.DeclarativeBase] | type | None
+    ) -> type | None:
         if isinstance(self._actor_cls, str):
-            if not self.Base:
+            if not base:
                 raise ImproperlyConfigured(
                     "This manager does not have declarative base set up yet. "
                     "Call init method to set up this manager."
                 )
             try:
-                return self.Base.registry._class_registry[self._actor_cls]  # type: ignore
+                return base.registry._class_registry[self._actor_cls]  # type: ignore
             except KeyError:
                 raise ImproperlyConfigured(
                     "Could not build relationship between PGAuditActivity"
@@ -620,6 +637,10 @@ class PostgreSQLAudit:
                     "relationship by setting it to None."
                 )
         return self._actor_cls
+
+    @property
+    def actor_cls(self) -> type | None:
+        return self._resolve_actor_cls(getattr(self, "Base", None))
 
     def attach_listeners(self):
         listeners = (
@@ -650,8 +671,7 @@ class PostgreSQLAudit:
         setup_db(self)
 
     def init_app(self, app: Flask, db: SQLAlchemy, **kwargs):
-        self.pg_audit_enabled = True
-        self.Base: type[orm.DeclarativeBase] = db.Model  # type: ignore
+        base: type[orm.DeclarativeBase] = db.Model  # type: ignore
         requested_schema = self.schema_name or "public"
 
         state = _database_states.get(db)
@@ -663,7 +683,8 @@ class PostgreSQLAudit:
                     f"for schema {requested_schema!r}. Create a separate "
                     "SQLAlchemy instance or migrate the audit tables instead."
                 )
-            if self.actor_cls is not state.actor_cls:
+            requested_actor = self._resolve_actor_cls(base)
+            if requested_actor is not state.actor_cls:
                 raise ImproperlyConfigured(
                     "PostgreSQLAudit is already initialized on this database "
                     "with a different actor_cls."
@@ -673,6 +694,10 @@ class PostgreSQLAudit:
                     "PostgreSQLAudit is already initialized on this database "
                     "with different init_app() keyword arguments."
                 )
+
+        self.pg_audit_enabled = True
+        self.Base = base
+        if state is not None:
             if state.audit is not self:
                 old_audit = state.audit
                 if state.listeners_attached:
@@ -689,9 +714,10 @@ class PostgreSQLAudit:
             self.Transaction = state.transaction_cls
             self.Activity = state.activity_cls
         else:
+            resolved_actor = self.actor_cls
             self.Transaction = transaction_model_factory(
                 self.Base,
-                actor_cls=self.actor_cls,
+                actor_cls=resolved_actor,
                 schema_name=self.schema_name,
                 **kwargs,
             )
@@ -707,7 +733,7 @@ class PostgreSQLAudit:
                 transaction_cls=self.Transaction,
                 activity_cls=self.Activity,
                 schema_name=requested_schema,
-                actor_cls=self.actor_cls,
+                actor_cls=resolved_actor,
                 kwargs=dict(kwargs),
             )
             _database_states[db] = state
