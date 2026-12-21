@@ -144,9 +144,7 @@ class TestDefaultSchemaResolution:
         local_db.init_app(local_app)
         try:
             local_audit.init_app(local_app, local_db)
-            assert (
-                local_audit._resolve_table_schema(TenantArticle.__table__) == schema
-            )
+            assert local_audit._resolve_table_schema(TenantArticle.__table__) == schema
             triggers = [
                 entity
                 for entity in local_audit.pg_audit_entities
@@ -170,9 +168,7 @@ class TestDefaultSchemaResolution:
                 local_db.session.add(item)
                 local_db.session.commit()
 
-                rows = local_db.session.execute(
-                    local_audit.fetch_activity(item)
-                ).all()
+                rows = local_db.session.execute(local_audit.fetch_activity(item)).all()
                 assert len(rows) == 1
                 assert rows[0].verb == "insert"
                 activity = local_db.session.scalars(
@@ -199,21 +195,16 @@ class TestDefaultSchemaResolution:
                     ).all()
                     if row[0] is not None
                 ]
-                connection.execute(
-                    sa.text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-                )
+                connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
                 connection.execute(
                     sa.text(
-                        f"DELETE FROM {prefix}pga_activity "
-                        "WHERE schema_name = :schema"
+                        f"DELETE FROM {prefix}pga_activity WHERE schema_name = :schema"
                     ),
                     {"schema": schema},
                 )
                 for transaction_id in set(transaction_ids):
                     connection.execute(
-                        sa.text(
-                            f"DELETE FROM {prefix}pga_transaction WHERE id = :id"
-                        ),
+                        sa.text(f"DELETE FROM {prefix}pga_transaction WHERE id = :id"),
                         {"id": transaction_id},
                     )
 
@@ -287,9 +278,7 @@ class TestQuotedSchemaIntegration:
                 local_db.session.add(item)
                 local_db.session.commit()
 
-                rows = local_db.session.execute(
-                    local_audit.fetch_activity(item)
-                ).all()
+                rows = local_db.session.execute(local_audit.fetch_activity(item)).all()
                 assert len(rows) == 1
                 assert rows[0].verb == "insert"
                 activity = local_db.session.scalars(
@@ -308,6 +297,4 @@ class TestQuotedSchemaIntegration:
                 connection.execute(
                     sa.text("DROP TABLE IF EXISTS public.quoted_article_probe CASCADE")
                 )
-                connection.execute(
-                    sa.text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-                )
+                connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
