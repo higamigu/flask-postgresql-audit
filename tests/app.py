@@ -3,8 +3,8 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import Table
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import ForeignKey, Table
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from flask_postgresql_audit import Audit, PostgreSQLAudit
 from flask_postgresql_audit.extensions.document_staging import (
@@ -84,6 +84,20 @@ class PublicThing(BaseModel, Audit):
     __tablename__ = "thing"
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str | None]
+
+
+class Folder(BaseModel):
+    __tablename__ = "folder"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str | None]
+    files: Mapped[list["File"]] = relationship()
+
+
+class File(BaseModel, Audit):
+    __tablename__ = "file"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str | None]
+    folder_id: Mapped[int | None] = mapped_column(ForeignKey("folder.id"))
 
 
 class Document(BaseModel, DocumentStaging, Audit):
