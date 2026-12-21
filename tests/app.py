@@ -1,5 +1,5 @@
 import os
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
@@ -58,6 +58,19 @@ class Article(BaseModel, Audit):
     __tablename__ = "article"
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str]
+
+
+class Counter(BaseModel, Audit):
+    __tablename__ = "counter"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    hits: Mapped[int] = mapped_column(server_default="0")
+
+
+class Tagged(BaseModel, Audit):
+    __tablename__ = "tagged"
+    __audit_args__: ClassVar[dict[str, Any]] = {"exclude": ["secret"]}
+    id: Mapped[int] = mapped_column(primary_key=True)
+    secret: Mapped[str | None]
 
 
 class Document(BaseModel, DocumentStaging, Audit):

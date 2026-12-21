@@ -114,7 +114,7 @@ def is_object_modified(obj: object):
 
 def is_session_modified(session: orm.Session):
     return any(
-        is_object_modified(obj) or obj in session.deleted
+        is_object_modified(obj) or obj in session.new or obj in session.deleted
         for obj in session
         if isinstance(obj, Audit)
     )
