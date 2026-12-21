@@ -1,5 +1,6 @@
 import logging
 import typing as t
+import weakref
 from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
 
@@ -75,7 +76,9 @@ def _install_xid8_render_item(autogen_context: AutogenContext) -> None:
 
 _audit_schemas: set[str] = set()
 
-_metadata_audits: WeakKeyDictionary[MetaData, "PostgreSQLAudit"] = WeakKeyDictionary()
+_metadata_audits: WeakKeyDictionary[
+    MetaData, weakref.ReferenceType["PostgreSQLAudit"]
+] = WeakKeyDictionary()
 
 
 def setup_db(audit: "PostgreSQLAudit"):
@@ -84,7 +87,7 @@ def setup_db(audit: "PostgreSQLAudit"):
     register_triggers(audit)
     register_entities(audit.pg_audit_entities)
     _audit_schemas.add(audit.context["schema_name"])
-    _metadata_audits[audit.Base.metadata] = audit
+    _metadata_audits[audit.Base.metadata] = weakref.ref(audit)
 
 
 @comparators.dispatch_for("schema", priority=DispatchPriority.FIRST)
@@ -104,19 +107,28 @@ def compare_audit_schema(
         else [item for item in (metadata or []) if isinstance(item, MetaData)]
     )
     for item in metadata_items:
-        audit = _metadata_audits.get(item)
-        if audit is not None:
-            break
+        metadata_audit_ref = _metadata_audits.get(item)
+        if metadata_audit_ref is not None:
+            audit = metadata_audit_ref()
+            if audit is not None:
+                break
     if audit is None:
         registered_audits = list(
-            {id(audit): audit for audit in _metadata_audits.values()}.values()
+            {
+                id(audit): audit
+                for metadata_audit_ref in _metadata_audits.values()
+                if (audit := metadata_audit_ref()) is not None
+            }.values()
         )
         for item in metadata_items:
-            for candidate in registered_audits:
-                if candidate.Activity.__table__.key in item.tables:
-                    audit = candidate
-                    break
-            if audit is not None:
+            matches = [
+                candidate
+                for candidate in registered_audits
+                if candidate.Activity.__table__.key in item.tables
+                and candidate.Transaction.__table__.key in item.tables
+            ]
+            if len(matches) == 1:
+                audit = matches[0]
                 break
         if audit is None and len(registered_audits) == 1:
             audit = registered_audits[0]
