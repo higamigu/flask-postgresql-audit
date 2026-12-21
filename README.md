@@ -359,8 +359,12 @@ until the column has been migrated from `bigint`. Use `reorder_migration_ops`
 (see above) so the generated migration includes the `USING` clauses and the
 constraint swap. Starting with 1.3.0, the first audited write also raises
 `ImproperlyConfigured` with upgrade guidance when
-`pga_transaction.native_transaction_id` is not `xid8`. Both runtime checks are
-skipped while Alembic is running so migrations can be generated and applied.
+`pga_transaction.native_transaction_id` is not `xid8`. The first-write check is
+skipped while Alembic is running; the `init_app()` version check is not gated by
+Alembic and is skipped only when the database cannot be reached (a warning is
+logged). `init_app()` opens a database connection even when `default_schema=` is
+given, so startup can wait for libpq's connect timeout if the database host is
+unreachable.
 
 The old exclusion constraint allowed the same `native_transaction_id` to appear
 more than once when the rows were over an hour apart. This can happen after
