@@ -215,6 +215,11 @@ class Article(db.Model, Audit):
     secret = db.Column(db.String)
 ```
 
+Excluded column names must match the database column names, not the ORM
+attribute names. An update that changes only excluded columns creates no
+`update` activity. Changing the list changes the generated triggers, so run
+`flask db migrate` and `flask db upgrade` after changing it.
+
 ### Recording removed JSONB keys
 
 By default `jsonb_subtract()` only includes keys present in the new JSONB
@@ -225,6 +230,11 @@ column are included in `changed_data` with `null` values:
 ``` python
 audit = PostgreSQLAudit(jsonb_subtract_verbose=True)
 ```
+
+This also affects `jsonb_diff()`. Passing the option with any value,
+including `False`, enables it; leave it out for the default behaviour.
+Because the option changes database function definitions, run
+`flask db migrate` and `flask db upgrade` after changing it.
 
 ## Enable Alembic Logger
 You can enable alembic logger for `pg_audit` by adding the following to your `alembic.ini`
@@ -362,7 +372,7 @@ attach_listener()
 
 #### Lifecycle & Transitions
 
-- **`Docstatus` states**: `DRAFT` (`"draft"`), `SUBMITTED` (`"submitted"`), `CANCELLED` (`"cancelled"`), `REVISED` (`"revised"`). The PostgreSQL enum stores the member names (`DRAFT`, `SUBMITTED`, ...) by default.
+- **`Docstatus` states**: `DRAFT` (`"draft"`), `SUBMITTED` (`"submitted"`), `CANCELLED` (`"cancelled"`), `REVISED` (`"revised"`). The `docstatus_enum` PostgreSQL type stores member names (`DRAFT`, `SUBMITTED`, ...), so audit `changed_data` shows `'docstatus': 'DRAFT'`.
 - **`doc.bump()`**: Advances document status (`DRAFT` -> `SUBMITTED` -> `CANCELLED`).
 - **`doc.revise(new_doc)`**: Creates a new revision `new_doc` from a `CANCELLED` document and sets state to `REVISED`.
 - **`doc.delete(session)`**: Deletes a `DRAFT` document. If it was a revision, reverts parent document status back to `CANCELLED`.
