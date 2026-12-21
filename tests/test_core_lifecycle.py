@@ -1,3 +1,4 @@
+import logging
 import warnings
 from typing import Any, cast
 
@@ -600,7 +601,7 @@ class TestAuditExpressionCaching:
 class TestComparatorMetadataLookup:
     def test_falls_back_to_matching_table_metadata(self, monkeypatch):
         from types import SimpleNamespace
-        from weakref import WeakKeyDictionary
+        from weakref import WeakKeyDictionary, ref
 
         from alembic.operations import ops
 
@@ -624,7 +625,8 @@ class TestComparatorMetadataLookup:
                 return False
 
         db.init_app(app)
-        monkeypatch.setattr(setup_module, "_metadata_audits", WeakKeyDictionary())
+        metadata_audits = WeakKeyDictionary()
+        monkeypatch.setattr(setup_module, "_metadata_audits", metadata_audits)
         monkeypatch.setattr(audit, "attach_listeners", lambda: None)
         monkeypatch.setattr(
             setup_module, "legacy_constraint_op", lambda connection, schema: None
@@ -636,6 +638,8 @@ class TestComparatorMetadataLookup:
         )
         try:
             audit.init_app(app, db)
+            decoy = TestComparatorFallbackRegressions._FakeAudit("decoy")
+            metadata_audits[decoy.Base.metadata] = ref(decoy)
             copied_metadata = sa.MetaData()
             audit.Activity.__table__.to_metadata(copied_metadata)
             audit.Transaction.__table__.to_metadata(copied_metadata)
@@ -760,7 +764,7 @@ class TestComparatorFallbackRegressions:
 
         assert operations == []
 
-    def test_ambiguous_matching_metadata_emits_nothing(self, monkeypatch):
+    def test_ambiguous_matching_metadata_emits_nothing(self, monkeypatch, caplog):
         first = self._FakeAudit("schema_same")
         second = self._FakeAudit("schema_same")
         setup_module = self._install(monkeypatch, first, second)
@@ -768,9 +772,13 @@ class TestComparatorFallbackRegressions:
         first.Activity.__table__.to_metadata(copied)
         first.Transaction.__table__.to_metadata(copied)
 
-        operations = self._run_comparator(setup_module, copied, self._fake_connection())
+        with caplog.at_level(logging.WARNING, logger="pg_audit.setup"):
+            operations = self._run_comparator(
+                setup_module, copied, self._fake_connection()
+            )
 
         assert operations == []
+        assert "Ambiguous or unknown target metadata" in caplog.text
 
     def test_activity_only_copy_with_two_audits_emits_nothing(self, monkeypatch):
         first = self._FakeAudit("schema_one")
@@ -782,3 +790,16 @@ class TestComparatorFallbackRegressions:
         operations = self._run_comparator(setup_module, copied, self._fake_connection())
 
         assert operations == []
+
+    def test_no_registered_audits_emits_nothing_without_warning(
+        self, monkeypatch, caplog
+    ):
+        setup_module = self._install(monkeypatch)
+
+        with caplog.at_level(logging.WARNING, logger="pg_audit.setup"):
+            operations = self._run_comparator(
+                setup_module, sa.MetaData(), self._fake_connection()
+            )
+
+        assert operations == []
+        assert caplog.text == ""
