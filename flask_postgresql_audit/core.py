@@ -666,13 +666,7 @@ class PostgreSQLAudit:
         schema, version = self._probe_database(app, db)
         if version is not None:
             self._validate_server_version(version)
-        if schema is not None:
-            return schema
-        logger.warning(
-            "Could not resolve current_schema(); falling back to public. "
-            "Pass default_schema= explicitly if the default schema is not public"
-        )
-        return None
+        return schema
 
     def _check_transaction_column_type(self, session: orm.Session) -> None:
         bind = session.get_bind(mapper=self.Transaction)
