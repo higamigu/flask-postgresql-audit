@@ -675,6 +675,7 @@ class PostgreSQLAudit:
         requested_schema = self.schema_name or "public"
 
         state = _database_states.get(db)
+        requested_actor = self._resolve_actor_cls(base)
         if state is not None:
             if requested_schema != state.schema_name:
                 raise ImproperlyConfigured(
@@ -683,7 +684,6 @@ class PostgreSQLAudit:
                     f"for schema {requested_schema!r}. Create a separate "
                     "SQLAlchemy instance or migrate the audit tables instead."
                 )
-            requested_actor = self._resolve_actor_cls(base)
             if requested_actor is not state.actor_cls:
                 raise ImproperlyConfigured(
                     "PostgreSQLAudit is already initialized on this database "
@@ -714,10 +714,9 @@ class PostgreSQLAudit:
             self.Transaction = state.transaction_cls
             self.Activity = state.activity_cls
         else:
-            resolved_actor = self.actor_cls
             self.Transaction = transaction_model_factory(
                 self.Base,
-                actor_cls=resolved_actor,
+                actor_cls=requested_actor,
                 schema_name=self.schema_name,
                 **kwargs,
             )
@@ -733,7 +732,7 @@ class PostgreSQLAudit:
                 transaction_cls=self.Transaction,
                 activity_cls=self.Activity,
                 schema_name=requested_schema,
-                actor_cls=resolved_actor,
+                actor_cls=requested_actor,
                 kwargs=dict(kwargs),
             )
             _database_states[db] = state

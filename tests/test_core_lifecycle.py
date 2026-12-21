@@ -651,3 +651,24 @@ class TestComparatorMetadataLookup:
         finally:
             alembic_registry._entities.clear()
             alembic_registry._entities.update(original_entities)
+
+
+class TestFailedFirstInit:
+    def test_invalid_actor_cls_leaves_audit_untouched(self):
+        app = _local_app("invalid-actor")
+        db = SQLAlchemy()
+        audit = PostgreSQLAudit(actor_cls="MissingActorClass")
+
+        class Base(db.Model):  # ty: ignore[unsupported-base]
+            __abstract__ = True
+
+        class Article(Base, Audit):
+            __tablename__ = "invalid_actor_article"
+            id: Mapped[int] = mapped_column(primary_key=True)
+
+        db.init_app(app)
+        with pytest.raises(ImproperlyConfigured):
+            audit.init_app(app, db)
+
+        assert not hasattr(audit, "Base")
+        assert "postgresql-audit" not in app.extensions
