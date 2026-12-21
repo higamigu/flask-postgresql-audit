@@ -259,7 +259,8 @@ mapper configuration, as well as before autogenerate and audited object
 modification checks. Validation fails closed: unsupported keys, string or
 non-iterable `exclude` values, non-string entries, and unknown database column
 names raise `ImproperlyConfigured` instead of silently auditing excluded
-columns.
+columns. For joined-table inheritance, exclude a parent-table column on the
+parent class because each table's trigger uses the class that owns that table.
 
 ### Recording removed JSONB keys
 
@@ -383,9 +384,10 @@ Starting with 1.3.0, `__audit_args__` is validated when triggers are registered
 and before modification checks, autogenerate, and audited ORM writes. Replace
 ORM attribute names with database column names and fix typos in `exclude`,
 because unsupported keys, invalid `exclude` values, and unknown columns now
-raise `ImproperlyConfigured` instead of silently auditing those columns.
-Regenerate and apply migrations after correcting `exclude` so the database
-triggers are updated.
+raise `ImproperlyConfigured` instead of silently auditing those columns. For
+joined-table inheritance, configure an inherited-table column on the class that
+owns that table. Regenerate and apply migrations after correcting `exclude` so
+the database triggers are updated.
 
 The old exclusion constraint allowed the same `native_transaction_id` to appear
 more than once when the rows were over an hour apart. This can happen after

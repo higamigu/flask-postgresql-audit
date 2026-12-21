@@ -1,5 +1,6 @@
 import logging
 import warnings
+from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 
 import pytest
@@ -615,6 +616,9 @@ class TestLateAuditModels:
             ]
             assert len(triggers) == 3
             assert all("'{api_secret}'" in trigger.definition for trigger in triggers)
+            with orm.Session() as session:
+                session.add(LateSTI(id=1, kind="late-sti", api_secret="secret"))
+                assert core.is_session_modified(session) is True
         finally:
             alembic_registry._entities.clear()
             alembic_registry._entities.update(original_entities)
@@ -689,6 +693,20 @@ class TestLateAuditModels:
                 session.add(LateArticle(id=1))
                 with pytest.raises(ImproperlyConfigured, match="missing_column"):
                     core.is_session_modified(session)
+                inserted = []
+                monkeypatch.setattr(
+                    audit, "insert_transaction", lambda _session: inserted.append(True)
+                )
+                execute_state = SimpleNamespace(
+                    is_insert=False,
+                    is_update=True,
+                    is_delete=False,
+                    all_mappers=(sa.inspect(LateArticle),),
+                    session=session,
+                )
+                with pytest.raises(ImproperlyConfigured, match="missing_column"):
+                    audit.receive_do_orm_execute(cast(Any, execute_state))
+                assert inserted == []
         finally:
             alembic_registry._entities.clear()
             alembic_registry._entities.update(original_entities)
