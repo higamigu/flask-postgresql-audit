@@ -22,7 +22,10 @@ from .app import (
     Counter,
     File,
     Folder,
+    JtiChild,
+    JtiParent,
     PublicThing,
+    RenamedPkChild,
     StringKeyArticle,
     Tagged,
     Thing,
@@ -444,6 +447,35 @@ class TestDeferredAuditColumns:
     def test_fetch_activity_with_only_transient_objects_matches_nothing(self):
         transient = Article(name="transient")
         assert db.session.execute(audit.fetch_activity([transient])).all() == []
+
+    def test_joined_table_audit_columns_load_for_child(self):
+        parent = JtiParent(id=1, kind="jti_parent", name="parent")
+        child = JtiChild(id=2, kind="jti_child", extra="child")
+        db.session.add_all([parent, child])
+        db.session.commit()
+        expected_relid = db.session.scalar(sa.text("SELECT 'jti_child'::regclass::oid"))
+        assert child.__audit_relid__ == expected_relid
+        assert child.__audit_rowkey__ == ["2"]
+
+        db.session.expunge_all()
+        loaded = db.session.get(JtiChild, 2)
+        assert loaded is not None
+        assert loaded.__audit_relid__ == expected_relid
+        assert loaded.__audit_rowkey__ == ["2"]
+
+    def test_fetch_activity_for_joined_table_renamed_pk_child(self):
+        child = RenamedPkChild(
+            id=3, child_id=3, kind="jti_renamed_child", extra="renamed"
+        )
+        db.session.add(child)
+        db.session.commit()
+        loaded = db.session.get(RenamedPkChild, 3)
+        assert loaded is not None
+        assert loaded.__audit_rowkey__ == ["3"]
+
+        rows = db.session.execute(audit.fetch_activity(loaded)).all()
+        assert len(rows) == 1
+        assert rows[0].verb == "insert"
 
 
 class TestNonDefaultSchema:
