@@ -71,6 +71,43 @@ class TestDocumentStaging:
         with pytest.raises(ValueError, match="cannot be bumped"):
             doc.bump()
 
+    def test_edit_after_submit_preserves_submitted_fields(self):
+        doc = Document(title="Doc submit keep")
+        db.session.add(doc)
+        db.session.commit()
+
+        doc.bump()
+        db.session.commit()
+        submitted_on = doc.submitted_on
+        assert doc.submitted_by == "test_actor"
+        assert submitted_on is not None
+
+        doc.title = "Doc submit keep edited"
+        doc.submitted_by = "original-submitter"
+        db.session.commit()
+
+        assert doc.submitted_by == "original-submitter"
+        assert doc.submitted_on == submitted_on
+
+    def test_edit_after_cancel_preserves_cancelled_fields(self):
+        doc = Document(title="Doc cancel keep")
+        db.session.add(doc)
+        db.session.commit()
+
+        doc.bump()
+        doc.bump()
+        db.session.commit()
+        cancelled_on = doc.cancelled_on
+        assert doc.cancelled_by == "test_actor"
+        assert cancelled_on is not None
+
+        doc.title = "Doc cancel keep edited"
+        doc.cancelled_by = "original-canceller"
+        db.session.commit()
+
+        assert doc.cancelled_by == "original-canceller"
+        assert doc.cancelled_on == cancelled_on
+
     def test_document_revise(self):
         doc1 = Document(title="Original")
         db.session.add(doc1)
