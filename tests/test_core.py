@@ -170,6 +170,10 @@ class TestSessionModified:
 
 class TestDescriptorSynonyms:
     def test_descriptor_synonyms_do_not_break_session_modified(self):
+        class Desc:
+            def __get__(self, obj, cls):
+                return obj.x
+
         class Base(DeclarativeBase):
             pass
 
@@ -177,13 +181,13 @@ class TestDescriptorSynonyms:
             __tablename__ = "plain_synonym"
             id: Mapped[int] = mapped_column(primary_key=True)
             x: Mapped[int] = mapped_column()
-            xs = synonym("x", descriptor=property(lambda self: self.x))
+            xs = synonym("x", descriptor=Desc())
 
         class Audited(Base, Audit):
             __tablename__ = "audited_synonym"
             id: Mapped[int] = mapped_column(primary_key=True)
             x: Mapped[int] = mapped_column()
-            xs = synonym("x", descriptor=property(lambda self: self.x))
+            xs = synonym("x", descriptor=Desc())
 
         engine = sa.create_engine("sqlite://")
         Base.metadata.create_all(engine)

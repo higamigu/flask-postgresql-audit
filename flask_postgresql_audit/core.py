@@ -18,7 +18,6 @@ from sqlalchemy.util import OrderedSet
 
 from .alembic import register_triggers, setup_db
 from .models import activity_model_factory, transaction_model_factory
-from .typing import AnyAttribute
 from .utils import load_template
 
 logger = logging.getLogger(__name__)
@@ -91,15 +90,15 @@ class Audit:
 
 def get_modified_columns(obj: orm.DeclarativeBase):
     modified: set[sa.ColumnElement[t.Any]] = set()
-    mapper = sa.inspect(obj.__class__)
-    for key, attr in sa.inspect(obj).attrs.items():
+    state = sa.inspect(obj)
+    mapper = state.mapper
+    for key, attr in state.attrs.items():
         if key in mapper.synonyms:
             continue
         if not attr.history.has_changes():
             continue
 
-        cls_attr: AnyAttribute = getattr(obj.__class__, key)
-        prop = cls_attr.property
+        prop = mapper.attrs[key]
         if isinstance(prop, orm.ColumnProperty):
             modified.update(prop.columns)
         if isinstance(prop, orm.RelationshipProperty) and prop.local_remote_pairs:
