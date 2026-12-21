@@ -1044,11 +1044,14 @@ class PostgreSQLAudit:
             sa.select(
                 self.Activity.id,
                 self.Activity.verb,
+                self.Activity.schema_name,
                 self.Activity.table_name,
+                self.Activity.row_key,
                 self.Activity.issued_at.label("activity_timestamp"),
                 self.Transaction.issued_at.label("transaction_timestamp"),
                 self.Transaction.client_addr.label("transaction_addr"),
                 self.Transaction.actor_id.label("transaction_actor"),
+                self.Activity.transaction_id,
                 self.Activity.old_data,
                 self.Activity.changed_data,
             )
@@ -1057,16 +1060,34 @@ class PostgreSQLAudit:
             .order_by(self.Activity.id.desc())
         )
 
+        def invalid_input(value: object) -> t.NoReturn:
+            raise TypeError(
+                "fetch_activity() expects an Audit model class, an Audit instance, "
+                "or a sequence of Audit instances; got "
+                f"{type(value).__name__}"
+            )
+
         if inspect.isclass(obj):
-            class_ = t.cast(type[Audit], obj)
-            table = class_.__table__
+            if not issubclass(obj, Audit) or not hasattr(obj, "__table__"):
+                invalid_input(obj)
+            table = obj.__table__
             stmt = stmt.filter(
                 self.Activity.table_name == table.name,
                 self.Activity.schema_name == self._resolve_table_schema(table),
             )
 
         else:
-            objects = list(obj) if isinstance(obj, t.Sequence) else [obj]
+            if isinstance(obj, (str, bytes, bytearray)):
+                invalid_input(obj)
+            if isinstance(obj, t.Sequence):
+                objects = list(obj)
+                for item in objects:
+                    if not isinstance(item, Audit):
+                        invalid_input(item)
+            elif isinstance(obj, Audit):
+                objects = [obj]
+            else:
+                invalid_input(obj)
             objects_by_class: dict[type[Audit], list[Audit]] = {}
             for o in objects:
                 objects_by_class.setdefault(o.__class__, []).append(o)

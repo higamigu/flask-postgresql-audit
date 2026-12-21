@@ -506,6 +506,63 @@ class TestDeferredAuditColumns:
         assert rows[0].verb == "insert"
 
 
+class TestFetchActivityInputsAndProjection:
+    def test_fetch_activity_after_flush_before_commit(self):
+        item = Article(name="flush-before-commit")
+        db.session.add(item)
+        db.session.flush()
+
+        rows = db.session.execute(audit.fetch_activity(item)).all()
+
+        assert len(rows) == 1
+        assert rows[0].verb == "insert"
+
+    def test_fetch_activity_for_deleted_instance(self):
+        item = Article(name="deleted-before-fetch")
+        db.session.add(item)
+        db.session.commit()
+        db.session.delete(item)
+        db.session.flush()
+
+        rows = db.session.execute(audit.fetch_activity(item)).all()
+
+        assert {row.verb for row in rows} == {"insert", "delete"}
+
+    def test_fetch_activity_for_detached_expired_instance(self):
+        item = Article(name="detached-expired")
+        db.session.add(item)
+        db.session.commit()
+        row_id = item.id
+        db.session.expire(item)
+        db.session.expunge(item)
+        assert sa.inspect(item).expired
+
+        rows = db.session.execute(audit.fetch_activity(item)).all()
+
+        assert len(rows) == 1
+        assert rows[0].row_key == [str(row_id)]
+
+    def test_fetch_activity_projection_includes_identity_columns(self, article):
+        row = db.session.execute(audit.fetch_activity(article)).one()
+
+        assert row.schema_name == "public"
+        assert row.row_key == [str(article.id)]
+        assert row.transaction_id is not None
+
+    def test_fetch_activity_rejects_invalid_inputs(self, article):
+        invalid_inputs = [
+            "article",
+            b"article",
+            Folder,
+            Folder(name="not-audited"),
+            [article, "not-an-audit-instance"],
+            (article, Folder(name="not-audited")),
+        ]
+        for invalid in invalid_inputs:
+            with pytest.raises(TypeError, match="fetch_activity"):
+                audit.fetch_activity(invalid)  # ty: ignore[invalid-argument-type]
+
+
 class TestNonDefaultSchema:
     def test_model_outside_search_path_can_be_queried(self):
         row_id = 881001
