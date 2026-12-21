@@ -7,7 +7,9 @@ release.
 
 -   Order generated migration operations by dependency across upgrades and downgrades: drop audit triggers before tables, create or replace audit functions and triggers after tables, only reorder `flask_postgresql_audit` entities and `PGTrigger`s, and stop dropping schemas with `CASCADE`. Document `reorder_migration_ops` in the main README Usage section.
 -   Render `XID8` in generated migrations as `flask_postgresql_audit.types.XID8()` with an explicit package import, keep the `postgresql.XID8` alias for previously generated migrations, and always resolve reflected `xid8` columns to the package type.
+-   Preserve all `PGAggregate` options in `from_database()` (`COMBINEFUNC`, serialize/deserialize functions, `PARALLEL`, `FINALFUNC_MODIFY`, moving-aggregate options, `HYPOTHETICAL` and ordered-set signatures) and quote argument types so definitions round-trip.
 
+## 1.2.3 (2026-12-21)
 
 -   Ignore empty or invalid client addresses instead of letting PostgreSQL's `INET` parser abort the application's write; invalid values are logged and stored as `NULL`.
 -   Check only pending session changes when deciding whether to create a transaction row, instead of scanning every loaded audited object on each flush.
