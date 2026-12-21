@@ -425,7 +425,7 @@ def _validate_audit_args(
             f"{model_name}.__audit_args__['exclude'] must be an iterable of "
             f"database column names; got {type(exclude).__name__}"
         ) from exc
-    if isinstance(args, dict):
+    if isinstance(args, dict) and args.get("exclude") != columns:
         args["exclude"] = columns
     if any(not isinstance(column, str) for column in columns):
         raise ImproperlyConfigured(
@@ -506,24 +506,34 @@ def _has_audited_delete_cascade(obj: object) -> bool:
 
 def is_session_modified(session: orm.Session):
     modified = False
+    validated_mappers: set[orm.Mapper[t.Any]] = set()
+
+    def validate_audit_object(obj: Audit) -> None:
+        mapper = sa.inspect(obj).mapper
+        if mapper not in validated_mappers:
+            _validate_audit_args(type(obj), mapper)
+            validated_mappers.add(mapper)
+
     for obj in session.new:
         if isinstance(obj, Audit):
-            _validate_audit_args(type(obj), sa.inspect(obj).mapper)
+            validate_audit_object(obj)
             modified = True
-        elif _has_audited_relationship_change(obj):
+        elif not modified and _has_audited_relationship_change(obj):
             modified = True
     for obj in session.deleted:
         if isinstance(obj, Audit):
-            _validate_audit_args(type(obj), sa.inspect(obj).mapper)
+            validate_audit_object(obj)
             modified = True
-        elif _has_audited_relationship_change(obj) or _has_audited_delete_cascade(obj):
+        elif not modified and (
+            _has_audited_relationship_change(obj) or _has_audited_delete_cascade(obj)
+        ):
             modified = True
     for obj in session.dirty:
         if isinstance(obj, Audit):
-            _validate_audit_args(type(obj), sa.inspect(obj).mapper)
-            if is_object_modified(obj):
+            validate_audit_object(obj)
+            if not modified and is_object_modified(obj):
                 modified = True
-        if _has_audited_relationship_change(obj):
+        if not modified and _has_audited_relationship_change(obj):
             modified = True
     return modified
 
