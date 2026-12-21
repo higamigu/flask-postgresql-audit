@@ -2,7 +2,7 @@ import typing as t
 from datetime import UTC, datetime
 
 from flask_sqlalchemy.session import Session
-from sqlalchemy import event, orm
+from sqlalchemy import event, inspect, orm
 
 from flask_postgresql_audit.core import _default_actor_id
 
@@ -27,9 +27,10 @@ def attach_listener(actor_id_getter: t.Callable[[], t.Any] = _default_actor_id):
                 obj.created_on = datetime.now(UTC)
         for obj in session.dirty:
             if isinstance(obj, DocumentStaging):
-                if obj.docstatus == Docstatus.SUBMITTED:
+                added = inspect(obj).attrs.docstatus.history.added
+                if added == [Docstatus.SUBMITTED]:
                     obj.submitted_by = actor_id_getter()
                     obj.submitted_on = datetime.now(UTC)
-                if obj.docstatus == Docstatus.CANCELLED:
+                if added == [Docstatus.CANCELLED]:
                     obj.cancelled_by = actor_id_getter()
                     obj.cancelled_on = datetime.now(UTC)

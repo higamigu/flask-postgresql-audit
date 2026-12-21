@@ -12,6 +12,7 @@ release.
 -   Restore nested `audit.disable()` blocks correctly, keep auditing disabled across commits made inside the block, and switch auditing back on for other sessions that began a transaction inside the block.
 -   Resolve audit model relation IDs using schema-qualified table names and filter `fetch_activity()` by table schema so same-named tables in different schemas stay separate.
 -   Allow `DocumentStaging` models to declare their own `revision_<pk>` column without raising `TypeError`, and avoid adding duplicate revision foreign key constraints.
+-   Stop the `DocumentStaging` listener from overwriting `submitted_*` and `cancelled_*` fields on later edits; stamp them only when `docstatus` transitions to that state.
 
 ## 1.2.1 (2026-12-21)
 
