@@ -2,6 +2,7 @@ import copy
 import inspect
 import ipaddress
 import logging
+import re
 import typing as t
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -16,6 +17,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, PendingRollbackError, SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm.interfaces import MANYTOMANY, ONETOMANY
+from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.util import OrderedSet, WeakSequence
 
@@ -99,17 +101,25 @@ class _QuotedSchemaFunction(FunctionElement):
     function_name: str
     name: str
 
-    def __init__(self, schema_name: str, function_name: str, *args: t.Any):
+    def __init__(
+        self,
+        schema_name: str,
+        function_name: str,
+        *args: t.Any,
+        type_: t.Any = None,
+    ):
         super().__init__(*args)
         self.schema_name = schema_name
         self.function_name = function_name
         self.name = function_name
+        self.type = sqltypes.to_instance(type_)
 
     def _gen_cache_key(self, anon_map, bindparams):
         return (
             "quoted_schema_function",
             self.schema_name,
             self.function_name,
+            self.type._static_cache_key,
             tuple(
                 clause._gen_cache_key(anon_map, bindparams) for clause in self.clauses
             ),
@@ -119,9 +129,15 @@ class _QuotedSchemaFunction(FunctionElement):
 @compiles(_QuotedSchemaFunction)
 def _compile_quoted_schema_function(element, compiler, **kw):
     schema = compiler.preparer.quote_schema(element.schema_name)
-    function = compiler.preparer.quote(element.function_name)
+    if _SIMPLE_IDENTIFIER.match(element.function_name):
+        function = element.function_name
+    else:
+        function = compiler.preparer.quote(element.function_name)
     args = ", ".join(compiler.process(clause, **kw) for clause in element.clauses)
     return f"{schema}.{function}({args})"
+
+
+_SIMPLE_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class _AuditFunctionCall:
@@ -129,8 +145,10 @@ class _AuditFunctionCall:
         self.schema_name = schema_name
         self.function_name = function_name
 
-    def __call__(self, *args: t.Any):
-        return _QuotedSchemaFunction(self.schema_name, self.function_name, *args)
+    def __call__(self, *args: t.Any, type_: t.Any = None):
+        return _QuotedSchemaFunction(
+            self.schema_name, self.function_name, *args, type_=type_
+        )
 
 
 class _AuditFunctionNamespace:
@@ -529,11 +547,15 @@ class PostgreSQLAudit:
         default_schema: str | None = None,
         **kw,
     ):
-        if schema_name is not None and ('"' in schema_name or "\\" in schema_name):
-            raise ValueError(
-                "schema_name cannot contain embedded double quotes or backslashes "
-                "because alembic_utils cannot safely represent them"
-            )
+        for label, value in (
+            ("schema_name", schema_name),
+            ("default_schema", default_schema),
+        ):
+            if value is not None and ('"' in value or "\\" in value):
+                raise ValueError(
+                    f"{label} cannot contain embedded double quotes or backslashes "
+                    "because alembic_utils cannot safely represent them"
+                )
         self._actor_cls = actor_cls
         self.schema_name = schema_name
         self._default_schema_override = default_schema
@@ -562,6 +584,13 @@ class PostgreSQLAudit:
             )
             return None
         if isinstance(schema, str) and schema:
+            if '"' in schema or "\\" in schema:
+                logger.error(
+                    "current_schema() returned unsupported schema %r containing "
+                    "double quotes or backslashes; falling back to public",
+                    schema,
+                )
+                return None
             return schema
         logger.error(
             "current_schema() returned no schema; falling back to public. "

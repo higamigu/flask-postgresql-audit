@@ -22,6 +22,8 @@ AUDIT_FUNCTION_SIGNATURES = frozenset(
 
 
 def _safe_variable_name(entity) -> str:
+    # Non-word characters are normalized to underscores; distinct schema
+    # names such as Audit-Log and audit_log can therefore share a variable name.
     schema_name = re.sub(r"\W", "_", entity.schema.lower())
     object_name = re.sub(r"\W", "_", entity.signature.split("(", 1)[0].strip().lower())
     if isinstance(entity, PGTrigger):
