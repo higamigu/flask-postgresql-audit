@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from flask_postgresql_audit import Audit, core
 from flask_postgresql_audit.core import is_session_modified
 
-from .app import Article, Counter, PublicThing, Tagged, Thing, audit, db
+from .app import Article, Counter, File, Folder, PublicThing, Tagged, Thing, audit, db
 
 
 @pytest.fixture
@@ -148,6 +148,54 @@ class TestSessionModified:
     def test_dirty_audit_object_is_modified(self, article):
         article.name = "changed"
         assert is_session_modified(db.session()) is True
+
+
+class TestNoBackrefCollection:
+    def test_non_audited_parent_collection_change_gets_transaction(
+        self, audit_getters
+    ):
+        with Session(db.engine) as session:
+            folder = Folder(name="no-backref-folder")
+            file = File(name="no-backref-file")
+            session.add_all([folder, file])
+            session.commit()
+            folder_id = folder.id
+            file_id = file.id
+
+        try:
+            with Session(db.engine) as session:
+                folder = session.get(Folder, folder_id)
+                file = session.get(File, file_id)
+                assert folder is not None
+                assert file is not None
+                folder.files.append(file)
+                session.commit()
+
+            with Session(db.engine) as session:
+                activities = session.scalars(
+                    sa.select(audit.Activity)
+                    .where(
+                        audit.Activity.table_name == "file",
+                        audit.Activity.row_key == [str(file_id)],
+                    )
+                    .order_by(audit.Activity.id)
+                ).all()
+                assert [activity.verb for activity in activities] == ["insert", "update"]
+                for activity in activities:
+                    assert activity.transaction_id is not None
+                    transaction = session.get(
+                        audit.Transaction, activity.transaction_id
+                    )
+                    assert transaction is not None
+                    assert transaction.actor_id == "test_actor"
+                    assert str(transaction.client_addr) == "127.0.0.1"
+        finally:
+            cleanup_audited_row(File, file_id)
+            with Session(db.engine) as session:
+                session.execute(
+                    sa.delete(Folder.__table__).where(Folder.id == folder_id)
+                )
+                session.commit()
 
 
 class TestNewRowsWithoutTrackedChanges:

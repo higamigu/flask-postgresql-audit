@@ -13,6 +13,7 @@ from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event, orm
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, PendingRollbackError
+from sqlalchemy.orm.interfaces import MANYTOMANY, ONETOMANY
 from sqlalchemy.util import OrderedSet
 
 from .alembic import register_triggers, setup_db
@@ -131,15 +132,39 @@ def is_object_modified(obj: object):
     return False
 
 
+def _has_audited_relationship_change(obj: object) -> bool:
+    state = sa.inspect(obj)
+    mapper = state.mapper
+    for key, attr in state.attrs.items():
+        if not attr.history.has_changes():
+            continue
+
+        cls_attr: AnyAttribute = getattr(obj.__class__, key)
+        prop = cls_attr.property
+        if not isinstance(prop, orm.RelationshipProperty):
+            continue
+        if prop.direction is ONETOMANY and issubclass(prop.mapper.class_, Audit):
+            return True
+        if prop.direction is MANYTOMANY and prop.secondary is not None:
+            if any(
+                m.local_table is prop.secondary and issubclass(m.class_, Audit)
+                for m in mapper.registry.mappers
+            ):
+                return True
+    return False
+
+
 def is_session_modified(session: orm.Session):
     for obj in session.new:
-        if isinstance(obj, Audit):
+        if isinstance(obj, Audit) or _has_audited_relationship_change(obj):
             return True
     for obj in session.deleted:
-        if isinstance(obj, Audit):
+        if isinstance(obj, Audit) or _has_audited_relationship_change(obj):
             return True
     for obj in session.dirty:
         if isinstance(obj, Audit) and is_object_modified(obj):
+            return True
+        if _has_audited_relationship_change(obj):
             return True
     return False
 
