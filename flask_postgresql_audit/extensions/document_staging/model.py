@@ -59,15 +59,25 @@ class DocumentStaging:
                 pk_cols.append(pk)
                 fk_cols.append(fk)
 
-            fk_const = sa.ForeignKeyConstraint(
-                fk_cols,
-                pk_cols,
-                name=f"{class_.__tablename__}_revision_fkey",
-                ondelete="SET NULL",
+            fk_const_name = f"{class_.__tablename__}_revision_fkey"
+            fk_keys = {column.name for column in fk_cols}
+            has_revision_fk = any(
+                isinstance(constraint, sa.ForeignKeyConstraint)
+                and (
+                    constraint.name == fk_const_name
+                    or set(constraint.column_keys) == fk_keys
+                )
+                for constraint in table.constraints
             )
-
-            if fk_const.name not in {c.name for c in table.constraints}:
-                table.append_constraint(fk_const)
+            if not has_revision_fk:
+                table.append_constraint(
+                    sa.ForeignKeyConstraint(
+                        fk_cols,
+                        pk_cols,
+                        name=fk_const_name,
+                        ondelete="SET NULL",
+                    )
+                )
 
             class_.__staging_fk_keys__ = fk_cols
             class_.__staging_configured__ = True
@@ -75,6 +85,7 @@ class DocumentStaging:
     docstatus: orm.Mapped[Docstatus] = orm.mapped_column(
         PGEnum(Docstatus, name="docstatus_enum", create_type=True),
         default=Docstatus.DRAFT,
+        active_history=True,
     )
 
     created_on: OMap[datetime] = orm.mapped_column(default=sa.func.now())

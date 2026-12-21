@@ -36,6 +36,55 @@ class TestDocumentStagingExplicitRevision:
         ]
         assert fk_names == ["explicit_revision_document_revision_fkey"]
 
+    def test_existing_same_named_revision_constraint_not_duplicated(self):
+        local_db = SQLAlchemy()
+
+        class ExplicitConstraintDocument(
+            local_db.Model,  # ty: ignore[unsupported-base]
+            DocumentStaging,
+        ):
+            __tablename__ = "explicit_constraint_document"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            title: Mapped[str]
+            revision_id: Mapped[int | None]
+            __table_args__ = (
+                sa.ForeignKeyConstraint(
+                    ["revision_id"],
+                    ["explicit_constraint_document.id"],
+                    name="explicit_constraint_document_revision_fkey",
+                ),
+            )
+
+        revision_fks = [
+            constraint
+            for constraint in ExplicitConstraintDocument.__table__.constraints
+            if isinstance(constraint, sa.ForeignKeyConstraint)
+        ]
+        assert len(revision_fks) == 1
+        assert revision_fks[0].name == "explicit_constraint_document_revision_fkey"
+
+    def test_explicit_column_foreign_key_not_duplicated(self):
+        local_db = SQLAlchemy()
+
+        class ColumnForeignKeyDocument(
+            local_db.Model,  # ty: ignore[unsupported-base]
+            DocumentStaging,
+        ):
+            __tablename__ = "column_foreign_key_document"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            title: Mapped[str]
+            revision_id: Mapped[int | None] = mapped_column(
+                sa.ForeignKey("column_foreign_key_document.id")
+            )
+
+        revision_fks = [
+            constraint
+            for constraint in ColumnForeignKeyDocument.__table__.constraints
+            if isinstance(constraint, sa.ForeignKeyConstraint)
+            and set(constraint.column_keys) == {"revision_id"}
+        ]
+        assert len(revision_fks) == 1
+
 
 @pytest.mark.usefixtures("test_client")
 class TestDocumentStaging:
@@ -108,6 +157,62 @@ class TestDocumentStaging:
         assert doc.cancelled_by == "original-canceller"
         assert doc.cancelled_on == cancelled_on
 
+    def test_relationship_change_after_submit_preserves_submitted_fields(self):
+        doc = Document(title="Doc submit relationship")
+        db.session.add(doc)
+        db.session.commit()
+
+        doc.bump()
+        db.session.commit()
+        submitted_on = doc.submitted_on
+        assert submitted_on is not None
+
+        doc.submitted_by = "original-submitter"
+        doc.revision = Document(title="Doc submit relationship revision")
+        db.session.commit()
+
+        assert doc.submitted_by == "original-submitter"
+        assert doc.submitted_on == submitted_on
+
+    def test_relationship_change_after_cancel_preserves_cancelled_fields(self):
+        doc = Document(title="Doc cancel relationship")
+        db.session.add(doc)
+        db.session.commit()
+
+        doc.bump()
+        doc.bump()
+        db.session.commit()
+        cancelled_on = doc.cancelled_on
+        assert cancelled_on is not None
+
+        doc.cancelled_by = "original-canceller"
+        doc.revision = Document(title="Doc cancel relationship revision")
+        db.session.commit()
+
+        assert doc.cancelled_by == "original-canceller"
+        assert doc.cancelled_on == cancelled_on
+
+    def test_reassign_same_status_after_expire_does_not_restamp(self):
+        doc = Document(title="Doc same status")
+        db.session.add(doc)
+        db.session.commit()
+        doc_id = doc.id
+
+        doc.bump()
+        db.session.commit()
+
+        loaded = db.session.get(Document, doc_id)
+        assert loaded is not None
+        submitted_on = loaded.submitted_on
+        assert submitted_on is not None
+        loaded.submitted_by = "original-submitter"
+        db.session.expire(loaded, ["docstatus"])
+        loaded.docstatus = Docstatus.SUBMITTED
+        db.session.commit()
+
+        assert loaded.submitted_by == "original-submitter"
+        assert loaded.submitted_on == submitted_on
+
     def test_document_revise(self):
         doc1 = Document(title="Original")
         db.session.add(doc1)
@@ -120,6 +225,10 @@ class TestDocumentStaging:
         doc1.bump()  # SUBMITTED
         doc1.bump()  # CANCELLED
         db.session.commit()
+        cancelled_by = doc1.cancelled_by
+        cancelled_on = doc1.cancelled_on
+        assert cancelled_by == "test_actor"
+        assert cancelled_on is not None
 
         doc2 = Document(title="V2")
         revised_doc = doc1.revise(doc2)
@@ -130,6 +239,8 @@ class TestDocumentStaging:
         assert doc1.revision == doc2
         assert doc2.revision_of == doc1
         assert doc2.docstatus == Docstatus.DRAFT
+        assert doc1.cancelled_by == cancelled_by
+        assert doc1.cancelled_on == cancelled_on
 
     def test_document_delete(self):
         # Delete DRAFT
@@ -167,9 +278,16 @@ class TestDocumentStaging:
         db.session.commit()
 
         assert doc1.docstatus == Docstatus.REVISED
+        doc1.cancelled_by = "previous-canceller"
+        doc1.cancelled_on = None
+        db.session.commit()
+        assert doc1.cancelled_by == "previous-canceller"
+        assert doc1.cancelled_on is None
 
         # Delete revision doc2
         doc2.delete(db.session)
         db.session.commit()
 
         assert doc1.docstatus == Docstatus.CANCELLED
+        assert doc1.cancelled_by == "test_actor"
+        assert doc1.cancelled_on is not None
