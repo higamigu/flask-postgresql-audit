@@ -1,4 +1,5 @@
 import logging
+import types
 import uuid
 
 import pytest
@@ -455,10 +456,25 @@ class TestDeferredAuditColumns:
         db.session.add_all([first, uuid_item, second])
         db.session.commit()
 
-        rows = db.session.execute(
-            audit.fetch_activity([first, uuid_item, second])
-        ).all()
+        stmt = audit.fetch_activity([first, uuid_item, second])
+        assert str(stmt.compile()).count("row_key IN") == 2
+        rows = db.session.execute(stmt).all()
         assert len(rows) == 3
+
+    def test_row_key_expression_rejects_unmapped_local_pk_column(self):
+        table = sa.Table(
+            "unmapped_key_table",
+            sa.MetaData(),
+            sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column("extra", sa.Integer, primary_key=True),
+        )
+        mapper = types.SimpleNamespace(
+            primary_key=(table.c.id,),
+            _equivalent_columns={},
+            local_table=table,
+        )
+        with pytest.raises(core.ImproperlyConfigured, match="extra"):
+            core._row_key_expression(mapper, (1,))  # ty: ignore[invalid-argument-type]
 
     def test_joined_table_audit_columns_load_for_child(self):
         parent = JtiParent(id=1, kind="jti_parent", name="parent")
