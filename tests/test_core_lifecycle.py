@@ -803,3 +803,22 @@ class TestComparatorFallbackRegressions:
 
         assert operations == []
         assert caplog.text == ""
+
+    def test_single_registered_audit_fallback_for_unrelated_metadata(
+        self, monkeypatch, caplog
+    ):
+        from flask_postgresql_audit.alembic.schema import SchemaCreate
+
+        solo = self._FakeAudit("schema_solo")
+        setup_module = self._install(monkeypatch, solo)
+
+        with caplog.at_level(logging.DEBUG, logger="pg_audit.setup"):
+            operations = self._run_comparator(
+                setup_module, sa.MetaData(), self._fake_connection()
+            )
+
+        assert len(operations) == 1
+        assert isinstance(operations[0], SchemaCreate)
+        assert operations[0].schema_name == "schema_solo"
+        assert "using the only registered PostgreSQLAudit" in caplog.text
+        assert "Ambiguous" not in caplog.text
