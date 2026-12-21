@@ -557,6 +557,8 @@ class PostgreSQLAudit:
         This reflects both the context-wide ``pg_audit_enabled`` flag and any
         session-specific ``disable(session)`` blocks in the current context.
         """
+        if isinstance(session, orm.scoped_session) and not session.registry.has():
+            return _pg_audit_enabled.get()
         return self._is_enabled_for_session(_resolve_session(session))
 
     def __init__(
@@ -641,8 +643,6 @@ class PostgreSQLAudit:
         schema, version = self._probe_database(app, db)
         if version is not None:
             self._validate_server_version(version)
-        if self._default_schema_override is not None:
-            return self._default_schema_override
         if schema is not None:
             return schema
         logger.warning(
@@ -652,38 +652,48 @@ class PostgreSQLAudit:
         return None
 
     def _check_transaction_column_type(self, session: orm.Session) -> None:
-        if _is_alembic_context_active():
-            return
         bind = session.get_bind()
         if bind in self._verified_binds:
+            return
+        if _is_alembic_context_active():
             return
         connection = session.connection()
         raw_version = connection.execute(sa.text("SHOW server_version_num")).scalar()
         self._validate_server_version(raw_version)
-        table_schema = self._resolve_table_schema(self.Transaction.__table__)
+        table = self.Transaction.__table__
+        if table.schema is None:
+            relname = table.name
+        else:
+            relname = (
+                f"{quote_identifier(table.schema, schema=True)}."
+                f"{quote_identifier(table.name)}"
+            )
         type_name = connection.execute(
             sa.text(
                 """
                 SELECT t.typname
                 FROM pg_attribute AS a
-                JOIN pg_class AS c ON c.oid = a.attrelid
-                JOIN pg_namespace AS n ON n.oid = c.relnamespace
                 JOIN pg_type AS t ON t.oid = a.atttypid
-                WHERE c.relname = 'pga_transaction'
-                  AND n.nspname = :schema
+                WHERE a.attrelid = to_regclass(:relname)::oid
                   AND a.attname = 'native_transaction_id'
                   AND NOT a.attisdropped
                 """
             ),
-            {"schema": table_schema},
+            {"relname": relname},
         ).scalar()
+        if type_name is None:
+            logger.warning(
+                "Could not find %s.native_transaction_id; skipping the xid8 "
+                "type check and leaving the database to report the real error",
+                relname,
+            )
+            return
         if type_name != "xid8":
-            found = type_name or "missing"
             raise ImproperlyConfigured(
-                "pga_transaction.native_transaction_id has type "
-                f"{found!r}, but xid8 is required. Run the generated "
-                "bigint-to-xid8 migration before deploying this version; see "
-                "the README section 'Upgrading to 1.2.0 or later'."
+                f"{relname}.native_transaction_id has type {type_name!r}, "
+                "but xid8 is required. Run the generated bigint-to-xid8 "
+                "migration before deploying this version; see the README "
+                "section 'Upgrading to 1.2.0 or later?'."
             )
         self._verified_binds.add(bind)
 
@@ -897,11 +907,13 @@ class PostgreSQLAudit:
 
     def init_app(self, app: Flask, db: SQLAlchemy, **kwargs):
         base: type[orm.DeclarativeBase] = db.Model  # type: ignore
-        default_schema = (
-            self._resolved_default_schema
-            or self._default_schema_override
-            or self._fetch_default_schema(app, db)
-        )
+        if self._resolved_default_schema is not None:
+            default_schema = self._resolved_default_schema
+        else:
+            probed_schema, version = self._probe_database(app, db)
+            if version is not None:
+                self._validate_server_version(version)
+            default_schema = self._default_schema_override or probed_schema
         requested_schema = self.schema_name or default_schema or "public"
 
         state = _database_states.get(db)

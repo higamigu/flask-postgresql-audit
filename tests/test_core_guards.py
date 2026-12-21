@@ -1,4 +1,6 @@
+import logging
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 import sqlalchemy as sa
@@ -36,13 +38,14 @@ class TestPostgreSQLVersionGuard:
         with pytest.raises(ImproperlyConfigured, match="PostgreSQL 14 or newer"):
             audit._validate_server_version(version)
 
-    def test_init_app_rejects_old_server_version(self, monkeypatch):
+    @pytest.mark.parametrize("default_schema", [None, "public"])
+    def test_init_app_rejects_old_server_version(self, monkeypatch, default_schema):
         app = Flask("old-pg")
         app.config["SQLALCHEMY_DATABASE_URI"] = (
             "postgresql+psycopg://postgres:postgres@localhost:5432/postgres"
         )
         db = SQLAlchemy()
-        audit = PostgreSQLAudit(schema_name="public")
+        audit = PostgreSQLAudit(schema_name="public", default_schema=default_schema)
 
         class Base(db.Model):  # ty: ignore[unsupported-base]
             __abstract__ = True
@@ -63,11 +66,12 @@ class TestPostgreSQLVersionGuard:
 class TestTransactionColumnGuard:
     def _audit(self, monkeypatch):
         audit = PostgreSQLAudit()
-        audit.Transaction = SimpleNamespace(__table__=object())
-        monkeypatch.setattr(audit, "_resolve_table_schema", lambda table: "public")
+        audit.Transaction = SimpleNamespace(
+            __table__=SimpleNamespace(schema="public", name="pga_transaction")
+        )
         return audit
 
-    def _session(self, type_name: str, version: str = "180000"):
+    def _session(self, type_name: str | None, version: str = "180000"):
         class Engine:
             pass
 
@@ -129,10 +133,55 @@ class TestTransactionColumnGuard:
         audit._check_transaction_column_type(session)
         assert session.connection_obj.executed == []
 
+    def test_missing_transaction_column_logs_warning_and_does_not_cache(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(core.logger, "disabled", False)
+        audit = self._audit(monkeypatch)
+        session = self._session(None)
+        with caplog.at_level(logging.WARNING, logger="flask_postgresql_audit.core"):
+            audit._check_transaction_column_type(session)
+        assert "Could not find" in caplog.text
+        assert len(audit._verified_binds) == 0
+
     def test_skipped_while_alembic_context_active(self, monkeypatch):
         monkeypatch.setattr(core, "_is_alembic_context_active", lambda: True)
         audit = self._audit(monkeypatch)
-        audit._check_transaction_column_type(SimpleNamespace())
+        audit._check_transaction_column_type(SimpleNamespace(get_bind=lambda: object()))
+
+    def test_alembic_context_detection_uses_active_proxy(self):
+        from alembic.config import Config
+        from alembic.runtime.environment import EnvironmentContext
+
+        assert core._is_alembic_context_active() is False
+        environment = EnvironmentContext(Config(), cast(Any, None))
+        with environment:
+            assert core._is_alembic_context_active() is True
+        assert core._is_alembic_context_active() is False
+
+    @pytest.mark.usefixtures("test_client")
+    def test_real_database_reports_bigint_type(self):
+        from tests.app import audit, db
+
+        prefix = audit.context["schema_prefix"]
+        with db.engine.connect() as connection:
+            transaction = connection.begin()
+            try:
+                connection.execute(
+                    sa.text(
+                        f"ALTER TABLE {prefix}pga_transaction ALTER COLUMN "
+                        "native_transaction_id TYPE bigint USING "
+                        "native_transaction_id::text::bigint"
+                    )
+                )
+                audit._verified_binds.clear()
+                with (
+                    orm.Session(bind=connection) as session,
+                    pytest.raises(ImproperlyConfigured, match="xid8 is required"),
+                ):
+                    audit._check_transaction_column_type(session)
+            finally:
+                transaction.rollback()
 
 
 class TestPerSessionEnabledCheck:
@@ -160,3 +209,9 @@ class TestPerSessionEnabledCheck:
             assert audit.is_enabled_for(db.session) is False
         finally:
             audit.pg_audit_enabled = True
+
+    def test_is_enabled_for_empty_scoped_session_does_not_create_one(self):
+        audit = PostgreSQLAudit()
+        scoped = orm.scoped_session(orm.sessionmaker())
+        assert audit.is_enabled_for(scoped) is True
+        assert not scoped.registry.has()
