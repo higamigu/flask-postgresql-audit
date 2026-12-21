@@ -7,7 +7,7 @@ release.
 
 -   Ignore empty or invalid client addresses instead of letting PostgreSQL's `INET` parser abort the application's write; invalid values are logged and stored as `NULL`.
 -   Check only pending session changes when deciding whether to create a transaction row, instead of scanning every loaded audited object on each flush.
--   Detect relationship changes on non-audited parents whose foreign key lives on an audited child, so no-backref one-to-many updates keep their actor and client address attribution.
+-   Detect relationship changes and cascade deletes on non-audited parents whose foreign key lives on an audited child, so no-backref one-to-many updates keep their actor and client address attribution.
 -   Scope `audit.disable()` to the session passed to it so other sessions keep their triggers and transaction attribution, including transactions already open or started inside the block.
 -   Keep database triggers disabled after a savepoint rollback inside `audit.disable()`.
 
