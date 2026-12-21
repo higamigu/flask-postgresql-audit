@@ -165,7 +165,7 @@ stmt = audit.fetch_activity([article1, article2])
 activities = db.session.execute(stmt).all()
 ```
 
-The returned statement is a SQLAlchemy `select` object that joins `Activity` and `Transaction` tables, ordered by activity ID descending. It selects `id`, `verb`, `schema_name`, `table_name`, `row_key`, the activity and transaction timestamps, transaction address and actor, `transaction_id`, `old_data`, and `changed_data`. Row keys are computed from primary key values, so newly flushed, detached, expired, and deleted instances can be queried without reloading. For joined-table inheritance, querying a subclass model or instance includes activity for its own table and every inherited table in its mapper chain. Passing a string, bytes, a non-`Audit` model or instance, or a sequence containing non-`Audit` values raises `TypeError`. You can further customize or execute this statement.
+The returned statement is a SQLAlchemy `select` object that joins `Activity` and `Transaction` tables, ordered by activity ID descending. It selects `id`, `verb`, `table_name`, the activity and transaction timestamps, transaction address and actor, `old_data`, and `changed_data`, with `schema_name`, `row_key`, and `transaction_id` appended as additional columns at the end. Row keys are computed from primary key values, so newly flushed, detached, expired, and deleted instances can be queried without reloading. For joined-table inheritance, querying a subclass model or instance includes activity for its own table and every inherited table in its mapper chain. Passing a string, bytes, a non-`Audit` model or instance, or a sequence containing non-`Audit` values raises `TypeError`. You can further customize or execute this statement.
 
 ## Different Schema
 You can isolate `pg_audit` objects entirely to a different schema by doing
@@ -376,6 +376,12 @@ passing `False` leaves the default mode. If you previously passed `False` and
 relied on verbose mode, pass `True` and regenerate and apply migrations so the
 deployed `jsonb_subtract()` and `jsonb_diff()` functions keep the FULL OUTER
 JOIN.
+
+Starting with 1.3.0, `__audit_args__` is validated when triggers are registered
+and before modification checks. Replace ORM attribute names with database column
+names and fix typos in `exclude`, because unsupported keys, invalid `exclude`
+values, and unknown columns now raise `ImproperlyConfigured` instead of silently
+auditing those columns.
 
 The old exclusion constraint allowed the same `native_transaction_id` to appear
 more than once when the rows were over an hour apart. This can happen after

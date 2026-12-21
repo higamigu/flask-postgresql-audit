@@ -337,12 +337,14 @@ def _trigger_context(
     audit: "PostgreSQLAudit",
     cls: "type[Audit]",
     mapper: Mapper[t.Any] | None = None,
+    *,
+    validate_columns: bool = True,
 ):
     from ..core import _validate_audit_args
 
     mapper = mapper or sa.inspect(cls)
     table = t.cast(sa.Table, mapper.local_table)
-    exclude = _validate_audit_args(cls, mapper)
+    exclude = _validate_audit_args(cls, mapper, check_columns=validate_columns)
     return dict(
         table_name=table.name,
         table_schema=audit._resolve_table_schema(table),
@@ -355,11 +357,16 @@ def _trigger_entities_for_model(
     audit: "PostgreSQLAudit",
     cls: "type[Audit]",
     mapper: Mapper[t.Any] | None = None,
+    *,
+    validate_columns: bool = True,
 ):
+    from ..core import _validate_audit_args
+
     mapper = mapper or sa.inspect(cls)
     if mapper.inherits is not None and _is_sti_subclass(mapper):
+        _validate_audit_args(cls, mapper, check_columns=False)
         return ()
-    ctx = _trigger_context(audit, cls, mapper)
+    ctx = _trigger_context(audit, cls, mapper, validate_columns=validate_columns)
     return (
         entities.trigger_insert_factory(**ctx),
         entities.trigger_update_factory(**ctx),
@@ -371,8 +378,12 @@ def register_model_triggers(
     audit: "PostgreSQLAudit",
     cls: "type[Audit]",
     mapper: Mapper[t.Any] | None = None,
+    *,
+    validate_columns: bool = True,
 ):
-    triggers = _trigger_entities_for_model(audit, cls, mapper)
+    triggers = _trigger_entities_for_model(
+        audit, cls, mapper, validate_columns=validate_columns
+    )
     if not triggers:
         return
     audit.pg_audit_entities.update(triggers)

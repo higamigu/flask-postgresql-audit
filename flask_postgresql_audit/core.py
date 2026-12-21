@@ -176,6 +176,19 @@ class _AuditFunctionNamespace:
         return _AuditFunctionCall(self.schema_name, name)
 
 
+def _copy_audit_args(value: t.Any) -> t.Any:
+    try:
+        return copy.deepcopy(value)
+    except (TypeError, copy.Error):
+        if isinstance(value, dict):
+            return {key: _copy_audit_args(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [_copy_audit_args(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(_copy_audit_args(item) for item in value)
+        return value
+
+
 class Audit:
     __audit_args__: t.ClassVar[dict] = {}
     __audit_schema__: t.ClassVar[str | None]
@@ -193,7 +206,7 @@ class Audit:
 
     def __init_subclass__(cls, *args, **kwargs) -> None:
         if "__audit_args__" not in cls.__dict__:
-            cls.__audit_args__ = copy.deepcopy(getattr(cls, "__audit_args__", {}))
+            cls.__audit_args__ = _copy_audit_args(getattr(cls, "__audit_args__", {}))
         super().__init_subclass__(*args, **kwargs)
 
 
@@ -313,11 +326,25 @@ event.listen(orm.Mapper, "mapper_configured", _configure_audit_mapper)
 _registry_audits: WeakKeyDictionary[orm.registry, "PostgreSQLAudit"] = (
     WeakKeyDictionary()
 )
+_audit_args_validation_cache: WeakKeyDictionary[type[Audit], tuple[str, ...]] = (
+    WeakKeyDictionary()
+)
+
+
+def _validate_configured_audit_args() -> None:
+    _audit_args_validation_cache.clear()
+    for audit in list(_registry_audits.values()):
+        for class_ in list(audit.pg_audit_classes):
+            _validate_audit_args(class_)
+
+
+event.listen(orm.Mapper, "after_configured", _validate_configured_audit_args)
 
 
 def _on_mapper_instrument_class(mapper: orm.Mapper[t.Any], class_: type[t.Any]) -> None:
     if not issubclass(class_, Audit):
         return
+    _audit_args_validation_cache.clear()
 
     registry = getattr(class_, "registry", None)
     audit = _registry_audits.get(registry) if registry is not None else None
@@ -362,7 +389,10 @@ def inject_model_metadata(models: t.Iterable[type[Audit]], **kwargs):
 
 
 def _validate_audit_args(
-    cls: type[Audit], mapper: orm.Mapper[t.Any] | None = None
+    cls: type[Audit],
+    mapper: orm.Mapper[t.Any] | None = None,
+    *,
+    check_columns: bool = True,
 ) -> list[str]:
     args = cls.__audit_args__
     model_name = cls.__name__
@@ -384,6 +414,11 @@ def _validate_audit_args(
             "database column names, not a string or bytes"
         )
     try:
+        if iter(exclude) is exclude:
+            raise ImproperlyConfigured(
+                f"{model_name}.__audit_args__['exclude'] must be a re-iterable "
+                "iterable, not an iterator"
+            )
         columns = list(exclude)
     except TypeError as exc:
         raise ImproperlyConfigured(
@@ -396,11 +431,16 @@ def _validate_audit_args(
         raise ImproperlyConfigured(
             f"{model_name}.__audit_args__['exclude'] must contain only strings"
         )
+    if not check_columns:
+        return columns
+    cache_key = tuple(columns)
+    if _audit_args_validation_cache.get(cls) == cache_key:
+        return columns
     mapper = mapper or sa.inspect(cls)
     table_columns: set[str] = set()
     current: orm.Mapper[t.Any] | None = mapper
     while current is not None:
-        table_columns.update(current.local_table.c.keys())
+        table_columns.update(column.name for column in current.local_table.c)
         current = current.inherits
     missing = [column for column in columns if column not in table_columns]
     if missing:
@@ -410,6 +450,7 @@ def _validate_audit_args(
             f"{model_name}.__audit_args__['exclude'] references unknown database "
             f"column(s): {missing_names}. Available columns: {available}"
         )
+    _audit_args_validation_cache[cls] = cache_key
     return columns
 
 
@@ -1105,23 +1146,24 @@ class PostgreSQLAudit:
         self, class_: type[Audit], mapper: orm.Mapper[t.Any] | None = None
     ) -> None:
         self.pg_audit_classes.add(class_)
-        register_model_triggers(self, class_, mapper)
+        _validate_audit_args(class_, mapper, check_columns=False)
+        register_model_triggers(self, class_, mapper, validate_columns=False)
 
     def fetch_activity(self, obj: type[Audit] | Audit | t.Sequence[Audit]):
         stmt = (
             sa.select(
                 self.Activity.id,
                 self.Activity.verb,
-                self.Activity.schema_name,
                 self.Activity.table_name,
-                self.Activity.row_key,
                 self.Activity.issued_at.label("activity_timestamp"),
                 self.Transaction.issued_at.label("transaction_timestamp"),
                 self.Transaction.client_addr.label("transaction_addr"),
                 self.Transaction.actor_id.label("transaction_actor"),
-                self.Activity.transaction_id,
                 self.Activity.old_data,
                 self.Activity.changed_data,
+                self.Activity.schema_name,
+                self.Activity.row_key,
+                self.Activity.transaction_id,
             )
             .select_from(self.Activity)
             .outerjoin(self.Transaction)
