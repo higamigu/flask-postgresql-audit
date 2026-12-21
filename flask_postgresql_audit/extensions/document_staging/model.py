@@ -46,7 +46,9 @@ class DocumentStaging:
 
             for pk in table.primary_key.columns:
                 fk_name = f"revision_{pk.name}"
-                fk = table.c.get(fk_name) or sa.Column(fk_name, pk.type, nullable=True)
+                fk = table.c.get(fk_name)
+                if fk is None:
+                    fk = sa.Column(fk_name, pk.type, nullable=True)
 
                 if fk.name not in table.columns:
                     table.append_column(fk)
@@ -64,7 +66,7 @@ class DocumentStaging:
                 ondelete="SET NULL",
             )
 
-            if fk_const.name not in table.constraints:
+            if fk_const.name not in {c.name for c in table.constraints}:
                 table.append_constraint(fk_const)
 
             class_.__staging_fk_keys__ = fk_cols

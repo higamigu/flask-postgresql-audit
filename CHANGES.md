@@ -11,6 +11,7 @@ release.
 -   Create a transaction row for new audited objects whose tracked attributes did not change, such as rows with only server defaults or excluded columns.
 -   Restore nested `audit.disable()` blocks correctly, keep auditing disabled across commits made inside the block, and switch auditing back on for other sessions that began a transaction inside the block.
 -   Resolve audit model relation IDs using schema-qualified table names and filter `fetch_activity()` by table schema so same-named tables in different schemas stay separate.
+-   Allow `DocumentStaging` models to declare their own `revision_<pk>` column without raising `TypeError`, and avoid adding duplicate revision foreign key constraints.
 
 ## 1.2.1 (2026-12-21)
 
