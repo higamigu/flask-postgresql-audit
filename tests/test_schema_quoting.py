@@ -59,6 +59,10 @@ class TestQuotedSchemaNames:
         with pytest.raises(ValueError, match="alembic_utils"):
             PostgreSQLAudit(schema_name=schema_name)
 
+    def test_default_schema_with_unsupported_characters_is_rejected(self):
+        with pytest.raises(ValueError, match="alembic_utils"):
+            PostgreSQLAudit(default_schema='a"b')
+
     def test_schema_ddl_escapes_embedded_quotes(self):
         statements = []
         fake_operations = SimpleNamespace(execute=statements.append)
@@ -518,6 +522,18 @@ class TestAuditFunctionNamespace:
         )
         assert "some_function(" in str(statement)
         assert '"public".some_function(' not in str(statement)
+
+    def test_func_property_preserves_type_kwarg(self):
+        audit = PostgreSQLAudit(schema_name="audit")
+        expression = audit.func.jsonb_diff(1, 2, type_=postgresql.JSONB)
+        assert isinstance(expression.type, postgresql.JSONB)
+        statement = sa.select(expression).compile(dialect=postgresql.dialect())
+        assert "audit.jsonb_diff(" in str(statement)
+
+    def test_func_property_keeps_unquoted_function_name(self):
+        audit = PostgreSQLAudit(schema_name="audit")
+        statement = sa.select(audit.func.MyFn(1)).compile(dialect=postgresql.dialect())
+        assert "audit.MyFn(" in str(statement)
 
     def test_explicit_default_schema_skips_lookup(self):
         audit = PostgreSQLAudit(default_schema="tenant_default_override")
