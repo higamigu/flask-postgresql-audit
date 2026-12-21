@@ -6,7 +6,6 @@ import typing as t
 import warnings
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from itertools import groupby
 
 import sqlalchemy as sa
 from alembic_utils.replaceable_entity import ReplaceableEntity
@@ -245,20 +244,29 @@ def _row_key_expression(
     value_by_column: dict[sa.ColumnElement[t.Any], t.Any] = {}
     for base_column, value in zip(mapper.primary_key, identity, strict=True):
         value_by_column[base_column] = value
+        # _equivalent_columns is SQLAlchemy's internal map of equivalent
+        # primary key columns across joined-table inheritance.
         for equivalent in mapper._equivalent_columns.get(base_column, ()):
             value_by_column[equivalent] = value
     local_pk_columns = [column for column in mapper.local_table.c if column.primary_key]
-    return sa.func.jsonb_build_array(
-        *[
+    key_parts = []
+    for column in local_pk_columns:
+        if column not in value_by_column:
+            table_name = getattr(mapper.local_table, "name", mapper.local_table)
+            raise ImproperlyConfigured(
+                f"Primary key column {column.name!r} on table "
+                f"{table_name!r} does not correspond to an "
+                "inherited primary key column"
+            )
+        key_parts.append(
             sa.func.to_jsonb(
                 sa.cast(
                     sa.literal(value_by_column[column], type_=column.type),
                     column.type,
                 )
             ).op("#>>")(sa.literal_column("'{}'::text[]"))
-            for column in local_pk_columns
-        ]
-    )
+        )
+    return sa.func.jsonb_build_array(*key_parts)
 
 
 def _default_actor_id() -> int | str | None:
@@ -555,8 +563,11 @@ class PostgreSQLAudit:
 
         else:
             objects = list(obj) if isinstance(obj, t.Sequence) else [obj]
+            objects_by_class: dict[type[Audit], list[Audit]] = {}
+            for o in objects:
+                objects_by_class.setdefault(o.__class__, []).append(o)
             conditions = []
-            for class_, objs in groupby(objects, key=lambda o: o.__class__):
+            for class_, objs in objects_by_class.items():
                 table = class_.__table__
                 mapper = sa.inspect(class_)
                 row_keys = []

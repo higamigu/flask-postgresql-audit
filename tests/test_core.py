@@ -448,6 +448,18 @@ class TestDeferredAuditColumns:
         transient = Article(name="transient")
         assert db.session.execute(audit.fetch_activity([transient])).all() == []
 
+    def test_fetch_activity_mixed_classes_in_one_list(self):
+        first = Article(name="first")
+        uuid_item = UuidArticle(id=uuid.uuid4(), name="mixed-uuid")
+        second = Article(name="second")
+        db.session.add_all([first, uuid_item, second])
+        db.session.commit()
+
+        rows = db.session.execute(
+            audit.fetch_activity([first, uuid_item, second])
+        ).all()
+        assert len(rows) == 3
+
     def test_joined_table_audit_columns_load_for_child(self):
         parent = JtiParent(id=1, kind="jti_parent", name="parent")
         child = JtiChild(id=2, kind="jti_child", extra="child")
