@@ -244,8 +244,11 @@ address, and earlier Core activities in the transaction are attributed to it as
 well. Database-level `ON DELETE CASCADE` and `SET NULL` changes on audited child
 tables follow the same rules. A `pga_transaction` row is created for each
 `Session` transaction that performs a DML statement or flush, even if no audited
-table changes. Regenerate and apply migrations so `create_activity()` uses the
-placeholder behavior for Core and database-client writes.
+table changes. Session listeners skip non-PostgreSQL binds and binds other than
+the one containing `pga_transaction`; writes on another PostgreSQL database get
+placeholder rows from that database's audit trigger. Regenerate and apply
+migrations so `create_activity()` uses the placeholder behavior for Core and
+database-client writes.
 
 ## Options
 

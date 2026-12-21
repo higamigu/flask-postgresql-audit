@@ -14,7 +14,12 @@ from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event, orm
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import DBAPIError, PendingRollbackError, SQLAlchemyError
+from sqlalchemy.exc import (
+    DBAPIError,
+    PendingRollbackError,
+    SQLAlchemyError,
+    UnboundExecutionError,
+)
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm.interfaces import MANYTOMANY, ONETOMANY
 from sqlalchemy.sql import sqltypes
@@ -731,7 +736,10 @@ def _is_dml_statement(statement: t.Any) -> bool:
         return False
     cleaned = _strip_sql_literals_and_comments(statement.text)
     tokens = [token.lower() for token in _SQL_TOKEN.findall(cleaned)]
-    return _tokens_contain_dml(tokens)
+    try:
+        return _tokens_contain_dml(tokens)
+    except RecursionError:
+        return True
 
 
 def _normalize_client_addr(addr: t.Any) -> str | None:
@@ -922,7 +930,7 @@ class PostgreSQLAudit:
         self._resolved_default_schema: str | None = None
         self._verified_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
         self._warned_missing_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
-        self._missing_transaction_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
+        self._non_postgres_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
 
     def _validate_server_version(self, raw_version: t.Any) -> None:
         try:
@@ -989,9 +997,19 @@ class PostgreSQLAudit:
             self._validate_server_version(version)
         return schema
 
+    def _transaction_bind(
+        self, session: orm.Session
+    ) -> sa.Connection | sa.Engine | None:
+        try:
+            return session.get_bind(mapper=self.Transaction)
+        except UnboundExecutionError:
+            return None
+
     def _check_transaction_column_type(self, session: orm.Session) -> bool:
-        bind = session.get_bind(mapper=self.Transaction)
-        if bind in self._missing_transaction_binds:
+        bind = self._transaction_bind(session)
+        if bind is None:
+            return False
+        if bind in self._non_postgres_binds:
             return False
         if bind in self._verified_binds:
             return True
@@ -999,7 +1017,7 @@ class PostgreSQLAudit:
             return True
         dialect = getattr(bind, "dialect", None)
         if dialect is not None and getattr(dialect, "name", None) != "postgresql":
-            self._missing_transaction_binds.add(bind)
+            self._non_postgres_binds.add(bind)
             return False
         connection = session.connection(bind_arguments={"mapper": self.Transaction})
         raw_version = connection.execute(sa.text("SHOW server_version_num")).scalar()
@@ -1033,7 +1051,6 @@ class PostgreSQLAudit:
                     relname,
                 )
                 self._warned_missing_binds.add(bind)
-            self._missing_transaction_binds.add(bind)
             return False
         if type_name != "xid8":
             raise ImproperlyConfigured(
@@ -1177,20 +1194,32 @@ class PostgreSQLAudit:
                 return
         for mapper in audit_mappers:
             _validate_audit_args(mapper.class_, mapper)
+        session = orm_execute_state.session
+        transaction_bind = self._transaction_bind(session)
+        if transaction_bind is None:
+            return
         bind_arguments = getattr(orm_execute_state, "bind_arguments", None) or {}
-        statement_bind = orm_execute_state.session.get_bind(**bind_arguments)
-        transaction_bind = orm_execute_state.session.get_bind(mapper=self.Transaction)
+        try:
+            statement_bind = session.get_bind(**bind_arguments)
+        except UnboundExecutionError:
+            return
         if statement_bind is not transaction_bind:
             return
-        self.insert_transaction(orm_execute_state.session)
+        self.insert_transaction(session)
 
     def receive_before_flush(self, session: orm.Session, flush_context, instances):
         modified = is_session_modified(session)
         if not (modified or session.new or session.deleted or session.dirty):
             return
-        transaction_bind = session.get_bind(mapper=self.Transaction)
+        transaction_bind = self._transaction_bind(session)
+        if transaction_bind is None:
+            return
         for obj in (*session.new, *session.deleted, *session.dirty):
-            if session.get_bind(mapper=sa.inspect(obj).mapper) is transaction_bind:
+            try:
+                object_bind = session.get_bind(mapper=sa.inspect(obj).mapper)
+            except UnboundExecutionError:
+                continue
+            if object_bind is transaction_bind:
                 self.insert_transaction(session)
                 return
 
