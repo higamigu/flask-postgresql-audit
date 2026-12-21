@@ -55,6 +55,14 @@ def postgres_array_literal(values) -> str:
     """Encode a list of strings as a PostgreSQL text[] literal."""
     elements = []
     for value in values:
-        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-        elements.append(f'"{escaped}"')
+        needs_quotes = (
+            not value
+            or value.lower() == "null"
+            or re.search(r"""[\s,"\\{}']""", value) is not None
+        )
+        if needs_quotes:
+            escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+            elements.append(f'"{escaped}"')
+        else:
+            elements.append(value)
     return quote_sql_literal("{" + ",".join(elements) + "}")
