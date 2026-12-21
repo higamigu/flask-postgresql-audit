@@ -14,7 +14,7 @@ from sqlalchemy.orm import (
     synonym,
 )
 
-from flask_postgresql_audit import Audit, core
+from flask_postgresql_audit import Audit, PostgreSQLAudit, core
 from flask_postgresql_audit.core import is_session_modified
 
 from .app import (
@@ -988,3 +988,18 @@ class TestBulkOrmStatements:
                     assert str(transaction.client_addr) == "127.0.0.1"
         finally:
             cleanup_audited_row(Article, article_id)
+
+
+class TestJsonbSubtractVerboseOption:
+    def test_false_does_not_enable_full_outer_join(self):
+        assert "jsonb_subtract_join_type" not in PostgreSQLAudit().context
+        assert (
+            "jsonb_subtract_join_type"
+            not in PostgreSQLAudit(jsonb_subtract_verbose=False).context
+        )
+        assert (
+            PostgreSQLAudit(jsonb_subtract_verbose=True).context[
+                "jsonb_subtract_join_type"
+            ]
+            == "FULL"
+        )

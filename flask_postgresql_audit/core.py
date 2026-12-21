@@ -746,7 +746,7 @@ class PostgreSQLAudit:
             ),
             "revoke_cmd": f"REVOKE ALL ON {schema_prefix}pga_activity FROM public;",
         }
-        if "jsonb_subtract_verbose" in self.options:
+        if self.options.get("jsonb_subtract_verbose"):
             ctx["jsonb_subtract_join_type"] = "FULL"
         return ctx
 

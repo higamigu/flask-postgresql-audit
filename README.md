@@ -265,11 +265,9 @@ column are included in `changed_data` with `null` values:
 audit = PostgreSQLAudit(jsonb_subtract_verbose=True)
 ```
 
-This also affects `jsonb_diff()`. Passing the option with any value,
-including `False`, enables it; leave it out for the default behaviour.
-Because the option changes database function definitions, run
-`flask db migrate` and `flask db upgrade` after changing it. Unknown
-`PostgreSQLAudit` keyword arguments raise `TypeError`.
+This also affects `jsonb_diff()`. Because the option changes database
+function definitions, run `flask db migrate` and `flask db upgrade` after
+changing it. Unknown `PostgreSQLAudit` keyword arguments raise `TypeError`.
 
 ### Disabling auditing
 
