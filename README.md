@@ -311,6 +311,11 @@ The `fetch_activity()` method works with:
 Make sure `reorder_migration_ops` and `chain_revision_directives` are wired
 into `alembic/env.py` as shown in [Usage](#usage).
 
+`reorder_migration_ops` only reorders `flask_postgresql_audit` entities and
+`PGTrigger`s. Other `alembic_utils` entities keep their generated order, so a
+user entity that calls an audit function (such as `${schema_prefix}jsonb_diff`)
+in the same migration must be registered or ordered after the audit entities.
+
 `reorder_migration_ops` also adds the required `USING` clauses when
 `native_transaction_id` is migrated between `bigint` and `xid8`. When the
 database still has the exclusion constraint on
