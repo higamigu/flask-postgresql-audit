@@ -146,6 +146,31 @@ class File(BaseModel, Audit):
     folder_id: Mapped[int | None] = mapped_column(ForeignKey("folder.id"))
 
 
+class CascadeParent(BaseModel):
+    __tablename__ = "cascade_parent"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str | None]
+    cascade_children: Mapped[list["CascadeChild"]] = relationship(passive_deletes="all")
+
+
+class CascadeChild(BaseModel, Audit):
+    __tablename__ = "cascade_child"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    parent_id: Mapped[int | None] = mapped_column(
+        ForeignKey("cascade_parent.id", ondelete="CASCADE")
+    )
+    name: Mapped[str | None]
+
+
+class NullifyChild(BaseModel, Audit):
+    __tablename__ = "nullify_child"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    parent_id: Mapped[int | None] = mapped_column(
+        ForeignKey("cascade_parent.id", ondelete="SET NULL")
+    )
+    name: Mapped[str | None]
+
+
 class Document(BaseModel, DocumentStaging, Audit):
     __tablename__ = "document"
     id: Mapped[int] = mapped_column(primary_key=True)

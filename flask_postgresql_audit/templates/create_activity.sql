@@ -13,6 +13,28 @@ BEGIN
         LIMIT 1
     );
 
+    IF _transaction_id IS NULL THEN
+        INSERT INTO ${schema_prefix}pga_transaction(
+            native_transaction_id, issued_at, client_addr, actor_id)
+        VALUES (
+            pg_current_xact_id(),
+            statement_timestamp() AT TIME ZONE 'UTC',
+            NULL,
+            NULL)
+        ON CONFLICT (native_transaction_id) DO NOTHING
+        RETURNING id INTO _transaction_id;
+
+        IF _transaction_id IS NULL THEN
+            SELECT id
+            INTO _transaction_id
+            FROM ${schema_prefix}pga_transaction
+            WHERE native_transaction_id = pg_current_xact_id()
+                AND issued_at >= (NOW() - INTERVAL '1 day')
+            ORDER BY issued_at DESC
+            LIMIT 1;
+        END IF;
+    END IF;
+
     IF TG_ARGV[0] IS NOT NULL THEN
         excluded_cols = TG_ARGV[0]::text[];
     END IF;

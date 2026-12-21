@@ -232,6 +232,14 @@ audit = PostgreSQLAudit(actor_id_getter=actor_id_getter)
 ...
 ```
 
+Auditing creates `pga_transaction` rows for ORM `Session` writes and raw DML
+executed through `session.execute()`, preserving actor and client address
+attribution. Writes through Core connections or other database clients create a
+placeholder `pga_transaction` row with `actor_id` and `client_addr` set to
+`NULL`, so their activities still have a non-null `transaction_id`.
+Database-level `ON DELETE CASCADE` and `SET NULL` changes on audited child
+tables follow the same rules.
+
 ## Options
 
 ### Excluding columns from auditing

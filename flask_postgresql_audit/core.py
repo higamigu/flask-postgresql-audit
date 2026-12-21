@@ -18,6 +18,7 @@ from sqlalchemy.exc import DBAPIError, PendingRollbackError, SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm.interfaces import MANYTOMANY, ONETOMANY
 from sqlalchemy.sql import sqltypes
+from sqlalchemy.sql.elements import TextClause
 from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.util import OrderedSet, WeakSequence
 
@@ -45,6 +46,16 @@ def _is_alembic_context_active() -> bool:
 
 
 _pg_audit_enabled: ContextVar[bool] = ContextVar("pg_audit_enabled", default=True)
+_inserting_audit_transaction: ContextVar[bool] = ContextVar(
+    "pg_audit_inserting_transaction", default=False
+)
+
+
+_DML_KEYWORD = re.compile(
+    r"^(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|COPY)\b", re.IGNORECASE
+)
+_WITH_DML_KEYWORD = re.compile(r"\b(?:INSERT|UPDATE|DELETE|MERGE)\b", re.IGNORECASE)
+_LEADING_SQL_NOISE = re.compile(r"^(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*", re.DOTALL)
 
 
 class _DisabledSessions:
@@ -538,6 +549,19 @@ def is_session_modified(session: orm.Session):
     return modified
 
 
+def _is_dml_statement(statement: t.Any) -> bool:
+    if getattr(statement, "is_dml", False):
+        return True
+    if not isinstance(statement, TextClause):
+        return False
+    text = _LEADING_SQL_NOISE.sub("", statement.text)
+    if _DML_KEYWORD.match(text):
+        return True
+    if re.match(r"WITH\b", text, re.IGNORECASE):
+        return _WITH_DML_KEYWORD.search(text) is not None
+    return False
+
+
 def _normalize_client_addr(addr: t.Any) -> str | None:
     if addr is None:
         return None
@@ -951,23 +975,33 @@ class PostgreSQLAudit:
         return load_template(tmpl_name).substitute(**self.context)
 
     def receive_do_orm_execute(self, orm_execute_state: orm.ORMExecuteState):
-        if (
+        if _inserting_audit_transaction.get():
+            return
+        statement = getattr(orm_execute_state, "statement", None)
+        if not (
             orm_execute_state.is_insert
             or orm_execute_state.is_update
             or orm_execute_state.is_delete
+            or (statement is not None and _is_dml_statement(statement))
         ):
-            audit_mappers = [
-                mapper
-                for mapper in orm_execute_state.all_mappers
-                if issubclass(mapper.class_, Audit)
-            ]
-            if audit_mappers:
-                for mapper in audit_mappers:
-                    _validate_audit_args(mapper.class_, mapper)
-                self.insert_transaction(orm_execute_state.session)
+            return
+        audit_mappers = [
+            mapper
+            for mapper in orm_execute_state.all_mappers
+            if issubclass(mapper.class_, Audit)
+        ]
+        if not audit_mappers and not isinstance(statement, TextClause):
+            table = getattr(statement, "table", None)
+            audited_tables = {cls.__table__ for cls in self.pg_audit_classes}
+            if table is None or table not in audited_tables:
+                return
+        for mapper in audit_mappers:
+            _validate_audit_args(mapper.class_, mapper)
+        self.insert_transaction(orm_execute_state.session)
 
     def receive_before_flush(self, session: orm.Session, flush_context, instances):
-        if is_session_modified(session):
+        modified = is_session_modified(session)
+        if modified or session.new or session.deleted or session.dirty:
             self.insert_transaction(session)
 
     def receive_after_begin(self, session: orm.Session, transaction, connection):
@@ -993,13 +1027,17 @@ class PostgreSQLAudit:
                 "actor_id": self.get_actor_id(),
             }
 
-            session.execute(
-                pg_insert(self.Transaction)
-                .values(**values)
-                .on_conflict_do_nothing(
-                    constraint="pga_transaction_unique_native_tx_id"
+            token = _inserting_audit_transaction.set(True)
+            try:
+                session.execute(
+                    pg_insert(self.Transaction)
+                    .values(**values)
+                    .on_conflict_do_nothing(
+                        constraint="pga_transaction_unique_native_tx_id"
+                    )
                 )
-            )
+            finally:
+                _inserting_audit_transaction.reset(token)
 
     def _resolve_actor_cls(
         self, base: type[orm.DeclarativeBase] | type | None
