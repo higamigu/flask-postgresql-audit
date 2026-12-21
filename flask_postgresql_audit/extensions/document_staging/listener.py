@@ -23,19 +23,39 @@ def attach_listener(actor_id_getter: t.Callable[[], t.Any] = _default_actor_id):
         event.listen(orm.Session, "before_flush", _before_flush)
 
 
+def _stamp_transitions(
+    obj: DocumentStaging, transitions: t.Iterable[Docstatus]
+) -> None:
+    for status in transitions:
+        if status == Docstatus.SUBMITTED:
+            obj.submitted_by = _actor_id_getter()
+            obj.submitted_on = datetime.now(UTC)
+        elif status == Docstatus.CANCELLED:
+            obj.cancelled_by = _actor_id_getter()
+            obj.cancelled_on = datetime.now(UTC)
+
+
 def _before_flush(
     session: Session,
     flush_context: orm.UOWTransaction,
     instances: t.Sequence[_O] | None,
 ):
     for obj in session.new:
-        if isinstance(obj, DocumentStaging) and (
-            obj.docstatus == Docstatus.DRAFT or obj.docstatus is None
-        ):
-            obj.created_by = _actor_id_getter()
-            obj.created_on = datetime.now(UTC)
+        if isinstance(obj, DocumentStaging):
+            if obj.docstatus == Docstatus.DRAFT or obj.docstatus is None:
+                obj.created_by = _actor_id_getter()
+                obj.created_on = datetime.now(UTC)
+            if transitions := inspect(obj).info.pop(
+                "_document_staging_transitions", None
+            ):
+                _stamp_transitions(obj, transitions)
     for obj in session.dirty:
         if isinstance(obj, DocumentStaging):
+            if transitions := inspect(obj).info.pop(
+                "_document_staging_transitions", None
+            ):
+                _stamp_transitions(obj, transitions)
+                continue
             added = inspect(obj).attrs.docstatus.history.added
             if added == [Docstatus.SUBMITTED]:
                 obj.submitted_by = _actor_id_getter()

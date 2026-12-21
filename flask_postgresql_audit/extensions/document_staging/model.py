@@ -115,17 +115,25 @@ class DocumentStaging:
             back_populates="revision",
         )
 
+    def _record_transition(self, status: Docstatus) -> None:
+        sa.inspect(self).info.setdefault("_document_staging_transitions", []).append(
+            status
+        )
+
     def bump(self):
         if self.docstatus not in self.__bump_transitions__:
             msg = f"Invalid docstatus: {self.docstatus.name} cannot be bumped"
             raise ValueError(msg)
-        self.docstatus = self.__bump_transitions__[self.docstatus]
+        new_status = self.__bump_transitions__[self.docstatus]
+        self.docstatus = new_status
+        self._record_transition(new_status)
 
     def revise(self, new_doc: t.Self):
         if self.docstatus != Docstatus.CANCELLED:
             msg = f"Invalid docstatus: {self.docstatus.name} cannot be revised"
             raise ValueError(msg)
         self.docstatus = Docstatus.REVISED
+        self._record_transition(Docstatus.REVISED)
         self.revision = new_doc
         return new_doc
 
@@ -136,3 +144,4 @@ class DocumentStaging:
         session.delete(self)
         if parent := self.revision_of:
             parent.docstatus = Docstatus.CANCELLED
+            parent._record_transition(Docstatus.CANCELLED)
