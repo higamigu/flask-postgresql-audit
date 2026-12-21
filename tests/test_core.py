@@ -1,9 +1,11 @@
+import logging
+
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.exc import DataError, OperationalError
 from sqlalchemy.orm import Session
 
-from flask_postgresql_audit import Audit
+from flask_postgresql_audit import Audit, core
 
 from .app import Article, Counter, PublicThing, Tagged, Thing, audit, db
 
@@ -59,6 +61,75 @@ def assert_activity_has_transaction(model_cls: type[Audit], row_id: int) -> None
         assert transaction is not None
         assert transaction.actor_id == "test_actor"
         assert str(transaction.client_addr) == "127.0.0.1"
+
+
+class TestClientAddr:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("", None),
+            ("   ", None),
+            (None, None),
+            ("127.0.0.1", "127.0.0.1"),
+            (" 192.0.2.10 ", "192.0.2.10"),
+            ("2001:db8::1", "2001:db8::1"),
+        ],
+    )
+    def test_client_addr_is_normalized_and_validated(
+        self, monkeypatch, value, expected
+    ):
+        row_id = 880101
+        monkeypatch.setattr(audit, "get_actor_id", lambda: "test_actor")
+        monkeypatch.setattr(audit, "get_client_addr", lambda: value)
+        try:
+            with Session(db.engine) as session:
+                session.add(Article(id=row_id, name="client-addr"))
+                session.commit()
+
+            with Session(db.engine) as session:
+                activity = session.scalars(
+                    sa.select(audit.Activity).where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key == [str(row_id)],
+                    )
+                ).one()
+                assert activity.transaction_id is not None
+                transaction = session.get(audit.Transaction, activity.transaction_id)
+                assert transaction is not None
+                if expected is None:
+                    assert transaction.client_addr is None
+                else:
+                    assert str(transaction.client_addr) == expected
+        finally:
+            cleanup_audited_row(Article, row_id)
+
+    def test_invalid_client_addr_warns_and_stores_none(self, monkeypatch, caplog):
+        row_id = 880102
+        monkeypatch.setattr(audit, "get_actor_id", lambda: "test_actor")
+        monkeypatch.setattr(
+            audit, "get_client_addr", lambda: "203.0.113.1, 10.0.0.1"
+        )
+        monkeypatch.setattr(core.logger, "disabled", False)
+        try:
+            with caplog.at_level(logging.WARNING, logger="flask_postgresql_audit.core"):
+                with Session(db.engine) as session:
+                    session.add(Article(id=row_id, name="invalid-client-addr"))
+                    session.commit()
+
+            assert "client" in caplog.text.lower()
+            with Session(db.engine) as session:
+                activity = session.scalars(
+                    sa.select(audit.Activity).where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key == [str(row_id)],
+                    )
+                ).one()
+                assert activity.transaction_id is not None
+                transaction = session.get(audit.Transaction, activity.transaction_id)
+                assert transaction is not None
+                assert transaction.client_addr is None
+        finally:
+            cleanup_audited_row(Article, row_id)
 
 
 class TestNewRowsWithoutTrackedChanges:
