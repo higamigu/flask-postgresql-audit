@@ -107,15 +107,15 @@ class TestClientAddr:
     def test_invalid_client_addr_warns_and_stores_none(self, monkeypatch, caplog):
         row_id = 880102
         monkeypatch.setattr(audit, "get_actor_id", lambda: "test_actor")
-        monkeypatch.setattr(
-            audit, "get_client_addr", lambda: "203.0.113.1, 10.0.0.1"
-        )
+        monkeypatch.setattr(audit, "get_client_addr", lambda: "203.0.113.1, 10.0.0.1")
         monkeypatch.setattr(core.logger, "disabled", False)
         try:
-            with caplog.at_level(logging.WARNING, logger="flask_postgresql_audit.core"):
-                with Session(db.engine) as session:
-                    session.add(Article(id=row_id, name="invalid-client-addr"))
-                    session.commit()
+            with (
+                caplog.at_level(logging.WARNING, logger="flask_postgresql_audit.core"),
+                Session(db.engine) as session,
+            ):
+                session.add(Article(id=row_id, name="invalid-client-addr"))
+                session.commit()
 
             assert "client" in caplog.text.lower()
             with Session(db.engine) as session:
@@ -151,9 +151,7 @@ class TestSessionModified:
 
 
 class TestNoBackrefCollection:
-    def test_non_audited_parent_collection_change_gets_transaction(
-        self, audit_getters
-    ):
+    def test_non_audited_parent_collection_change_gets_transaction(self, audit_getters):
         with Session(db.engine) as session:
             folder = Folder(name="no-backref-folder")
             file = File(name="no-backref-file")
@@ -180,7 +178,10 @@ class TestNoBackrefCollection:
                     )
                     .order_by(audit.Activity.id)
                 ).all()
-                assert [activity.verb for activity in activities] == ["insert", "update"]
+                assert [activity.verb for activity in activities] == [
+                    "insert",
+                    "update",
+                ]
                 for activity in activities:
                     assert activity.transaction_id is not None
                     transaction = session.get(
@@ -381,11 +382,14 @@ class TestAuditDisable:
     ):
         row_id = 880062
         try:
-            with Session(db.engine) as session1, Session(db.engine) as session2:
-                with audit.disable(session1):
-                    session2.execute(sa.text("SELECT 1"))
-                    session2.add(Article(id=row_id, name="other-new-session"))
-                    session2.commit()
+            with (
+                Session(db.engine) as session1,
+                Session(db.engine) as session2,
+                audit.disable(session1),
+            ):
+                session2.execute(sa.text("SELECT 1"))
+                session2.add(Article(id=row_id, name="other-new-session"))
+                session2.commit()
 
             assert_activity_has_transaction(Article, row_id)
         finally:

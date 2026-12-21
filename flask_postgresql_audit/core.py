@@ -161,12 +161,15 @@ def _has_audited_relationship_change(obj: object) -> bool:
             continue
         if prop.direction is ONETOMANY and issubclass(prop.mapper.class_, Audit):
             return True
-        if prop.direction is MANYTOMANY and prop.secondary is not None:
-            if any(
+        if (
+            prop.direction is MANYTOMANY
+            and prop.secondary is not None
+            and any(
                 m.local_table is prop.secondary and issubclass(m.class_, Audit)
                 for m in mapper.registry.mappers
-            ):
-                return True
+            )
+        ):
+            return True
     return False
 
 
