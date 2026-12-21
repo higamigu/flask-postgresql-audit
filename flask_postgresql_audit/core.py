@@ -353,6 +353,10 @@ class PostgreSQLAudit:
         if not self._is_enabled_for_session(session):
             self._disable_connection(connection, session)
 
+    def receive_after_soft_rollback(self, session: orm.Session, transaction):
+        if not self._is_enabled_for_session(session) and session.in_transaction():
+            self._disable_connection(session.connection(), session)
+
     def insert_transaction(self, session: orm.Session):
         session = _resolve_session(session)
         if self._is_enabled_for_session(session):
@@ -395,11 +399,17 @@ class PostgreSQLAudit:
         event.listen(orm.Session, "before_flush", self.receive_before_flush)
         event.listen(orm.Session, "do_orm_execute", self.receive_do_orm_execute)
         event.listen(orm.Session, "after_begin", self.receive_after_begin)
+        event.listen(
+            orm.Session, "after_soft_rollback", self.receive_after_soft_rollback
+        )
 
     def remove_listeners(self):
         event.remove(orm.Session, "before_flush", self.receive_before_flush)
         event.remove(orm.Session, "do_orm_execute", self.receive_do_orm_execute)
         event.remove(orm.Session, "after_begin", self.receive_after_begin)
+        event.remove(
+            orm.Session, "after_soft_rollback", self.receive_after_soft_rollback
+        )
 
     def register_triggers(self):
         register_triggers(self)

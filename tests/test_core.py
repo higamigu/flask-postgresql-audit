@@ -391,6 +391,31 @@ class TestAuditDisable:
         finally:
             cleanup_audited_row(Article, row_id)
 
+    def test_savepoint_rollback_inside_disable_keeps_triggers_disabled(
+        self, audit_getters
+    ):
+        row_id = 880073
+        try:
+            with Session(db.engine) as session:
+                savepoint = session.begin_nested()
+                session.execute(sa.text("SELECT 1"))
+                with audit.disable(session):
+                    savepoint.rollback()
+                    session.add(Article(id=row_id, name="after-savepoint"))
+                    session.commit()
+                assert audit.pg_audit_enabled is True
+
+            with Session(db.engine) as session:
+                activities = session.scalars(
+                    sa.select(audit.Activity).where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key == [str(row_id)],
+                    )
+                ).all()
+                assert activities == []
+        finally:
+            cleanup_audited_row(Article, row_id)
+
     def test_failed_transaction_does_not_block_other_connections(self, audit_getters):
         row_id = 880031
         try:
