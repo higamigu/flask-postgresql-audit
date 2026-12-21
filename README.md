@@ -246,7 +246,9 @@ tables follow the same rules. A `pga_transaction` row is created for each
 `Session` transaction that performs a DML statement or flush, even if no audited
 table changes. Session listeners skip non-PostgreSQL binds and binds other than
 the one containing `pga_transaction`; writes on another PostgreSQL database get
-placeholder rows from that database's audit trigger. Regenerate and apply
+placeholder rows from that database's audit trigger. If `pga_transaction` is
+missing on the PostgreSQL bind, Session writes log one warning and skip the
+transaction row instead of failing on the missing table. Regenerate and apply
 migrations so `create_activity()` uses the placeholder behavior for Core and
 database-client writes.
 
