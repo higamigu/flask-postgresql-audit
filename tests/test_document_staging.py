@@ -2,10 +2,14 @@ import pytest
 import sqlalchemy as sa
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy.orm import Mapped, configure_mappers, mapped_column
+from sqlalchemy.orm.instrumentation import manager_of_class
 
 from flask_postgresql_audit.extensions.document_staging import (
     Docstatus,
     DocumentStaging,
+)
+from flask_postgresql_audit.extensions.document_staging.model import (
+    _clear_staging_transitions,
 )
 
 from .app import Document, db
@@ -116,6 +120,40 @@ class TestDocumentStagingExplicitRevision:
         mapper = sa.inspect(RenamedKeyRevisionDocument)
         assert table.c.rev in mapper.relationships["revision"].remote_side
         assert table.c.rev in mapper.relationships["revision_of"].local_columns
+
+
+class TestDocumentStagingInheritance:
+    def test_joined_table_subclass_gets_one_expire_listener(self):
+        local_db = SQLAlchemy()
+
+        class Parent(local_db.Model, DocumentStaging):  # ty: ignore[unsupported-base]
+            __tablename__ = "staging_parent"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            kind: Mapped[str] = mapped_column()
+            title: Mapped[str]
+            __mapper_args__ = {  # noqa: RUF012
+                "polymorphic_identity": "parent",
+                "polymorphic_on": "kind",
+            }
+
+        class Child(Parent):
+            __tablename__ = "staging_child"
+            id: Mapped[int] = mapped_column(
+                sa.ForeignKey("staging_parent.id"), primary_key=True
+            )
+            extra: Mapped[str | None]
+            __mapper_args__ = {"polymorphic_identity": "child"}  # noqa: RUF012
+
+        child_manager = manager_of_class(Child)
+        assert list(child_manager.dispatch.expire) == [  # ty: ignore[missing-union-attribute]
+            _clear_staging_transitions
+        ]
+
+        child = Child(id=1, kind="child", title="child")
+        state = sa.inspect(child)
+        state.info["_document_staging_transitions"] = [Docstatus.SUBMITTED]
+        child_manager.dispatch.expire(state, None)  # ty: ignore[missing-union-attribute]
+        assert "_document_staging_transitions" not in state.info
 
 
 @pytest.mark.usefixtures("test_client")
