@@ -361,6 +361,36 @@ class TestAuditDisable:
         finally:
             cleanup_audited_row(Article, row_id)
 
+    def test_other_session_with_open_transaction_stays_audited_inside_disable(
+        self, audit_getters
+    ):
+        row_id = 880061
+        try:
+            with Session(db.engine) as session1, Session(db.engine) as session2:
+                session2.execute(sa.text("SELECT 1"))
+                with audit.disable(session1):
+                    session2.add(Article(id=row_id, name="other-open-session"))
+                    session2.commit()
+
+            assert_activity_has_transaction(Article, row_id)
+        finally:
+            cleanup_audited_row(Article, row_id)
+
+    def test_other_session_starting_inside_disable_stays_audited_inside_disable(
+        self, audit_getters
+    ):
+        row_id = 880062
+        try:
+            with Session(db.engine) as session1, Session(db.engine) as session2:
+                with audit.disable(session1):
+                    session2.execute(sa.text("SELECT 1"))
+                    session2.add(Article(id=row_id, name="other-new-session"))
+                    session2.commit()
+
+            assert_activity_has_transaction(Article, row_id)
+        finally:
+            cleanup_audited_row(Article, row_id)
+
     def test_failed_transaction_does_not_block_other_connections(self, audit_getters):
         row_id = 880031
         try:
