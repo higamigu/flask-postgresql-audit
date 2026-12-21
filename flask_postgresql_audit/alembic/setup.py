@@ -1,6 +1,9 @@
 import logging
+import typing as t
 from typing import TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
+import sqlalchemy as sa
 from alembic.autogenerate import comparators
 from alembic.autogenerate.api import AutogenContext
 from alembic.operations import ops
@@ -10,8 +13,8 @@ from alembic_utils.pg_function import PGFunction
 from alembic_utils.pg_trigger import PGTrigger
 from alembic_utils.replaceable_entity import register_entities, registry
 from alembic_utils.reversible_op import CreateOp, DropOp, ReplaceOp, RevertOp
-from sqlalchemy import Connection, text
-from sqlalchemy.orm import Session
+from sqlalchemy import Connection, MetaData, text
+from sqlalchemy.orm import Mapper, Session
 
 from ..types import XID8
 from . import entities
@@ -72,6 +75,8 @@ def _install_xid8_render_item(autogen_context: AutogenContext) -> None:
 
 _audit_schemas: set[str] = set()
 
+_metadata_audits: WeakKeyDictionary[MetaData, "PostgreSQLAudit"] = WeakKeyDictionary()
+
 
 def setup_db(audit: "PostgreSQLAudit"):
     register_xid8_type()
@@ -79,39 +84,54 @@ def setup_db(audit: "PostgreSQLAudit"):
     register_triggers(audit)
     register_entities(audit.pg_audit_entities)
     _audit_schemas.add(audit.context["schema_name"])
+    _metadata_audits[audit.Base.metadata] = audit
 
-    @comparators.dispatch_for("schema", priority=DispatchPriority.FIRST)
-    def compare_audit_schema(
-        autogen_context: AutogenContext,
-        upgrade_ops: ops.UpgradeOps,
-        schemas: set[None] | set[str | None],
-    ) -> None:
-        restore_blind_entities()
-        _install_xid8_render_item(autogen_context)
 
-        if connection := autogen_context.connection:
-            check_schema = """
-                SELECT TRUE FROM information_schema.schemata
-                WHERE schema_name = :name
-            """
-            if not connection.scalar(
-                text(check_schema), {"name": audit.context["schema_name"]}
-            ):
-                upgrade_ops.ops.append(SchemaCreate(audit.context["schema_name"]))
+@comparators.dispatch_for("schema", priority=DispatchPriority.FIRST)
+def compare_audit_schema(
+    autogen_context: AutogenContext,
+    upgrade_ops: ops.UpgradeOps,
+    schemas: set[None] | set[str | None],
+) -> None:
+    restore_blind_entities()
+    _install_xid8_render_item(autogen_context)
 
-            # Alembic cannot reflect exclusion constraints, so the legacy
-            # native transaction ID exclusion constraint used before 1.2.0
-            # must be dropped explicitly before the unique constraint is created.
-            if constraint_op := legacy_constraint_op(
-                connection, audit.context["schema_name"]
-            ):
-                upgrade_ops.ops.append(constraint_op)
+    metadata = autogen_context.metadata
+    audit = None
+    if isinstance(metadata, MetaData):
+        audit = _metadata_audits.get(metadata)
+    elif metadata is not None:
+        for item in metadata:
+            if isinstance(item, MetaData):
+                audit = _metadata_audits.get(item)
+                if audit is not None:
+                    break
+    if audit is None:
+        return
 
-            blind_cache = {}
-            for ent in audit.pg_audit_entities:
-                if op := get_blind_migration_op(ent, connection, blind_cache):
-                    _hide_registry_entity(ent)
-                    upgrade_ops.ops.append(op)
+    if connection := autogen_context.connection:
+        check_schema = """
+            SELECT TRUE FROM information_schema.schemata
+            WHERE schema_name = :name
+        """
+        if not connection.scalar(
+            text(check_schema), {"name": audit.context["schema_name"]}
+        ):
+            upgrade_ops.ops.append(SchemaCreate(audit.context["schema_name"]))
+
+        # Alembic cannot reflect exclusion constraints, so the legacy
+        # native transaction ID exclusion constraint used before 1.2.0
+        # must be dropped explicitly before the unique constraint is created.
+        if constraint_op := legacy_constraint_op(
+            connection, audit.context["schema_name"]
+        ):
+            upgrade_ops.ops.append(constraint_op)
+
+        blind_cache = {}
+        for ent in audit.pg_audit_entities:
+            if op := get_blind_migration_op(ent, connection, blind_cache):
+                _hide_registry_entity(ent)
+                upgrade_ops.ops.append(op)
 
 
 def _is_audit_entity(target: object) -> bool:
@@ -243,18 +263,43 @@ def register_core_entities(audit: "PostgreSQLAudit"):
     audit.pg_audit_entities.add(entities.create_activity_factory(**audit.context))
 
 
-def _trigger_context(audit: "PostgreSQLAudit", cls: "type[Audit]"):
+def unregister_entities(entities):
+    """Remove entities added by an audit from the alembic_utils registry."""
+    for entity in entities:
+        if registry._entities.get(entity.identity) is entity:
+            registry._entities.pop(entity.identity, None)
+
+
+def _is_sti_subclass(mapper: Mapper[t.Any]) -> bool:
+    inherits = mapper.inherits
+    return inherits is not None and mapper.local_table is inherits.local_table
+
+
+def _trigger_context(
+    audit: "PostgreSQLAudit",
+    cls: "type[Audit]",
+    mapper: Mapper[t.Any] | None = None,
+):
+    mapper = mapper or sa.inspect(cls)
+    table = t.cast(sa.Table, mapper.local_table)
     exclude = cls.__audit_args__.get("exclude", [])
     return dict(
-        table_name=cls.__tablename__,
-        table_schema=cls.__table__.schema or "public",
+        table_name=table.name,
+        table_schema=table.schema or "public",
         excluded_columns="'{" + ",".join(exclude) + "}'",
         **audit.context,
     )
 
 
-def _trigger_entities_for_model(audit: "PostgreSQLAudit", cls: "type[Audit]"):
-    ctx = _trigger_context(audit, cls)
+def _trigger_entities_for_model(
+    audit: "PostgreSQLAudit",
+    cls: "type[Audit]",
+    mapper: Mapper[t.Any] | None = None,
+):
+    mapper = mapper or sa.inspect(cls)
+    if mapper.inherits is not None and _is_sti_subclass(mapper):
+        return ()
+    ctx = _trigger_context(audit, cls, mapper)
     return (
         entities.trigger_insert_factory(**ctx),
         entities.trigger_update_factory(**ctx),
@@ -262,8 +307,14 @@ def _trigger_entities_for_model(audit: "PostgreSQLAudit", cls: "type[Audit]"):
     )
 
 
-def register_model_triggers(audit: "PostgreSQLAudit", cls: "type[Audit]"):
-    triggers = _trigger_entities_for_model(audit, cls)
+def register_model_triggers(
+    audit: "PostgreSQLAudit",
+    cls: "type[Audit]",
+    mapper: Mapper[t.Any] | None = None,
+):
+    triggers = _trigger_entities_for_model(audit, cls, mapper)
+    if not triggers:
+        return
     audit.pg_audit_entities.update(triggers)
     register_entities(triggers)
 

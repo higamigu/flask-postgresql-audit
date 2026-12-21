@@ -1,6 +1,10 @@
 import warnings
 
+import pytest
 import sqlalchemy as sa
+from alembic.autogenerate import comparators
+from alembic_utils.pg_function import PGFunction
+from alembic_utils.pg_trigger import PGTrigger
 from alembic_utils.replaceable_entity import registry as alembic_registry
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
@@ -10,6 +14,7 @@ from sqlalchemy.exc import SADeprecationWarning
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from flask_postgresql_audit import Audit, PostgreSQLAudit, core
+from flask_postgresql_audit.core import ImproperlyConfigured
 
 
 def _local_app(name: str) -> Flask:
@@ -55,7 +60,7 @@ class TestInitAppLifecycle:
         assert "pga_activity" in db.metadata.tables
         assert "pga_transaction" in db.metadata.tables
 
-    def test_reinit_app_with_new_schema_updates_audit_properties(self, monkeypatch):
+    def test_reinit_app_with_different_schema_raises(self, monkeypatch):
         app1 = _local_app("first")
         app2 = _local_app("second")
         db = SQLAlchemy()
@@ -72,28 +77,18 @@ class TestInitAppLifecycle:
         db.init_app(app2)
         monkeypatch.setattr(audit, "setup_db", lambda: None)
         monkeypatch.setattr(audit, "attach_listeners", lambda: None)
-        monkeypatch.setattr(audit, "remove_listeners", lambda: None)
 
         audit.init_app(app1, db)
-        dialect = postgresql.dialect()
-        first_prop = sa.inspect(Article).attrs["__audit_relid__"]
-        assert "audit.get_table_relid" in str(
-            first_prop.expression.compile(dialect=dialect)
-        )
-
         audit.schema_name = "other"
-        audit.init_app(app2, db)
 
-        first_prop = sa.inspect(Article).attrs["__audit_relid__"]
-        rowkey_prop = sa.inspect(Article).attrs["__audit_rowkey__"]
-        assert "other.get_table_relid" in str(
-            first_prop.expression.compile(dialect=dialect)
-        )
-        assert "other.get_pk_values" in str(
-            rowkey_prop.expression.compile(dialect=dialect)
-        )
+        with pytest.raises(ImproperlyConfigured, match="already initialized"):
+            audit.init_app(app2, db)
 
-    def test_new_audit_instance_on_same_db_updates_schema(self, monkeypatch):
+        prop = sa.inspect(Article).attrs["__audit_relid__"]
+        compiled = str(prop.expression.compile(dialect=postgresql.dialect()))
+        assert "audit.get_table_relid" in compiled
+
+    def test_new_audit_instance_with_different_schema_raises(self, monkeypatch):
         app1 = _local_app("first")
         app2 = _local_app("second")
         db = SQLAlchemy()
@@ -112,15 +107,165 @@ class TestInitAppLifecycle:
         for audit in (audit1, audit2):
             monkeypatch.setattr(audit, "setup_db", lambda: None)
             monkeypatch.setattr(audit, "attach_listeners", lambda: None)
+
+        audit1.init_app(app1, db)
+        with pytest.raises(ImproperlyConfigured, match="already initialized"):
+            audit2.init_app(app2, db)
+
+        assert app1.extensions["postgresql-audit"] is audit1
+        assert "postgresql-audit" not in app2.extensions
+
+    def test_new_audit_instance_with_matching_config_is_allowed(self, monkeypatch):
+        app1 = _local_app("first")
+        app2 = _local_app("second")
+        db = SQLAlchemy()
+        audit1 = PostgreSQLAudit(schema_name="audit")
+        audit2 = PostgreSQLAudit(schema_name="audit")
+
+        class Base(db.Model):  # ty: ignore[unsupported-base]
+            __abstract__ = True
+
+        class Article(Base, Audit):
+            __tablename__ = "schema_article_three"
+            id: Mapped[int] = mapped_column(primary_key=True)
+
+        db.init_app(app1)
+        db.init_app(app2)
+        for audit in (audit1, audit2):
+            monkeypatch.setattr(audit, "setup_db", lambda: None)
+            monkeypatch.setattr(audit, "attach_listeners", lambda: None)
             monkeypatch.setattr(audit, "remove_listeners", lambda: None)
 
         audit1.init_app(app1, db)
         audit2.init_app(app2, db)
 
-        prop = sa.inspect(Article).attrs["__audit_relid__"]
-        compiled = str(prop.expression.compile(dialect=postgresql.dialect()))
-        assert "other.get_table_relid" in compiled
+        assert app1.extensions["postgresql-audit"] is audit1
         assert app2.extensions["postgresql-audit"] is audit2
+
+    def test_audit_property_schema_resolves_at_compile_time(self, monkeypatch):
+        app = _local_app("compile")
+        db = SQLAlchemy()
+        audit = PostgreSQLAudit(schema_name="audit")
+
+        class Base(db.Model):  # ty: ignore[unsupported-base]
+            __abstract__ = True
+
+        class Article(Base, Audit):
+            __tablename__ = "compile_article"
+            id: Mapped[int] = mapped_column(primary_key=True)
+
+        db.init_app(app)
+        monkeypatch.setattr(audit, "setup_db", lambda: None)
+        monkeypatch.setattr(audit, "attach_listeners", lambda: None)
+        audit.init_app(app, db)
+
+        dialect = postgresql.dialect()
+        prop = sa.inspect(Article).attrs["__audit_relid__"]
+        assert "audit.get_table_relid" in str(prop.expression.compile(dialect=dialect))
+
+        core.inject_model_metadata([Article], schema="other")
+        assert "other.get_table_relid" in str(prop.expression.compile(dialect=dialect))
+
+    def test_attach_listeners_is_idempotent_across_databases(self, monkeypatch):
+        app1 = _local_app("first")
+        app2 = _local_app("second")
+        db1 = SQLAlchemy()
+        db2 = SQLAlchemy()
+        audit = PostgreSQLAudit()
+
+        class Base1(db1.Model):  # ty: ignore[unsupported-base]
+            __abstract__ = True
+
+        class Base2(db2.Model):  # ty: ignore[unsupported-base]
+            __abstract__ = True
+
+        class FirstArticle(Base1, Audit):
+            __tablename__ = "listener_first"
+            id: Mapped[int] = mapped_column(primary_key=True)
+
+        class SecondArticle(Base2, Audit):
+            __tablename__ = "listener_second"
+            id: Mapped[int] = mapped_column(primary_key=True)
+
+        db1.init_app(app1)
+        db2.init_app(app2)
+        calls = []
+        original_listen = core.event.listen
+
+        def tracking_listen(target, identifier, fn, *args, **kwargs):
+            calls.append((identifier, fn))
+            return original_listen(target, identifier, fn, *args, **kwargs)
+
+        monkeypatch.setattr(audit, "setup_db", lambda: None)
+        monkeypatch.setattr(core.event, "listen", tracking_listen)
+        try:
+            audit.init_app(app1, db1)
+            audit.init_app(app2, db2)
+            assert len([c for c in calls if c[1] == audit.receive_before_flush]) == 1
+            assert core.event.contains(
+                orm.Session, "before_flush", audit.receive_before_flush
+            )
+        finally:
+            audit.remove_listeners()
+
+    def test_setup_db_registers_consistent_entities_and_one_comparator(
+        self, monkeypatch
+    ):
+        app1 = _local_app("setup")
+        app2 = _local_app("setup2")
+        db = SQLAlchemy()
+        audit = PostgreSQLAudit(schema_name="audit")
+        original_entities = alembic_registry._entities.copy()
+
+        class Base(db.Model):  # ty: ignore[unsupported-base]
+            __abstract__ = True
+
+        class Article(Base, Audit):
+            __tablename__ = "setup_article"
+            id: Mapped[int] = mapped_column(primary_key=True)
+
+        db.init_app(app1)
+        db.init_app(app2)
+        monkeypatch.setattr(audit, "attach_listeners", lambda: None)
+
+        def comparator_count() -> int:
+            return sum(len(entries) for entries in comparators._registry.values())
+
+        before = comparator_count()
+        try:
+            audit.init_app(app1, db)
+            assert audit.Activity.__table__.schema == "audit"
+            assert audit.Transaction.__table__.schema == "audit"
+            assert comparator_count() == before
+
+            triggers = [
+                entity
+                for entity in audit.pg_audit_entities
+                if isinstance(entity, PGTrigger)
+            ]
+            assert triggers
+            for trigger in triggers:
+                assert "audit.get_setting" in trigger.definition
+                assert "audit.create_activity" in trigger.definition
+
+            functions = [
+                entity
+                for entity in audit.pg_audit_entities
+                if isinstance(entity, PGFunction)
+            ]
+            assert any(
+                "audit.get_table_relid" in entity.identity for entity in functions
+            )
+            assert any(
+                "audit.get_table_relid" in identity
+                for identity in alembic_registry._entities
+            )
+
+            audit.init_app(app2, db)
+            assert comparator_count() == before
+        finally:
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
 
 
 class TestJoinedTableProperties:
@@ -282,3 +427,168 @@ class TestLateAuditModels:
         finally:
             alembic_registry._entities.clear()
             alembic_registry._entities.update(original_entities)
+
+    def test_non_public_table_schema_late_model(self, monkeypatch):
+        app = _local_app("late-schema")
+        db = SQLAlchemy()
+        audit = PostgreSQLAudit(schema_name="audit")
+        monkeypatch.setattr(audit, "setup_db", lambda: None)
+        monkeypatch.setattr(audit, "attach_listeners", lambda: None)
+        original_entities = alembic_registry._entities.copy()
+
+        try:
+
+            class Base(db.Model):  # ty: ignore[unsupported-base]
+                __abstract__ = True
+
+            db.init_app(app)
+            audit.init_app(app, db)
+
+            class SchemaArticle(Base, Audit):
+                __tablename__ = "schema_late_article"
+                __table_args__ = {"schema": "probe_other"}  # noqa: RUF012
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            assert SchemaArticle.__audit_schema__ == "audit"
+            prop = sa.inspect(SchemaArticle).attrs["__audit_relid__"]
+            compiled = str(
+                prop.expression.compile(
+                    dialect=postgresql.dialect(),
+                    compile_kwargs={"literal_binds": True},
+                )
+            )
+            assert "probe_other" in compiled
+
+            triggers = [
+                entity
+                for entity in audit.pg_audit_entities
+                if isinstance(entity, PGTrigger)
+                and "schema_late_article" in entity.identity
+            ]
+            assert len(triggers) == 3
+            assert all(trigger.schema == "probe_other" for trigger in triggers)
+        finally:
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+
+    def test_single_table_subclass_defined_after_init_app(self, monkeypatch):
+        app = _local_app("late-sti")
+        db = SQLAlchemy()
+        audit = PostgreSQLAudit(schema_name="audit")
+        monkeypatch.setattr(audit, "setup_db", lambda: None)
+        monkeypatch.setattr(audit, "attach_listeners", lambda: None)
+        original_entities = alembic_registry._entities.copy()
+
+        try:
+
+            class Base(db.Model):  # ty: ignore[unsupported-base]
+                __abstract__ = True
+
+            db.init_app(app)
+            audit.init_app(app, db)
+
+            class EarlyArticle(Base, Audit):
+                __tablename__ = "late_sti_parent"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                kind: Mapped[str] = mapped_column()
+                __mapper_args__ = {  # noqa: RUF012
+                    "polymorphic_identity": "early",
+                    "polymorphic_on": "kind",
+                }
+
+            class LateSTI(EarlyArticle):
+                __mapper_args__ = {"polymorphic_identity": "late-sti"}  # noqa: RUF012
+
+            assert LateSTI.__audit_schema__ == "audit"
+            prop = sa.inspect(LateSTI).attrs["__audit_relid__"]
+            compiled = str(
+                prop.expression.compile(
+                    dialect=postgresql.dialect(),
+                    compile_kwargs={"literal_binds": True},
+                )
+            )
+            assert "late_sti_parent" in compiled
+            triggers = [
+                entity
+                for entity in audit.pg_audit_entities
+                if isinstance(entity, PGTrigger)
+                and "late_sti_parent" in entity.identity
+            ]
+            assert len(triggers) == 3
+        finally:
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+
+    def test_joined_table_subclass_defined_after_init_app(self, monkeypatch):
+        app = _local_app("late-joined")
+        db = SQLAlchemy()
+        audit = PostgreSQLAudit(schema_name="audit")
+        monkeypatch.setattr(audit, "setup_db", lambda: None)
+        monkeypatch.setattr(audit, "attach_listeners", lambda: None)
+        original_entities = alembic_registry._entities.copy()
+
+        try:
+
+            class Base(db.Model):  # ty: ignore[unsupported-base]
+                __abstract__ = True
+
+            class EarlyParent(Base, Audit):
+                __tablename__ = "late_joined_parent"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                kind: Mapped[str] = mapped_column()
+                __mapper_args__ = {  # noqa: RUF012
+                    "polymorphic_identity": "early",
+                    "polymorphic_on": "kind",
+                }
+
+            db.init_app(app)
+            audit.init_app(app, db)
+
+            class LateChild(EarlyParent):
+                __tablename__ = "late_joined_child"
+                id: Mapped[int] = mapped_column(
+                    sa.ForeignKey("late_joined_parent.id"), primary_key=True
+                )
+                __mapper_args__ = {"polymorphic_identity": "late-child"}  # noqa: RUF012
+
+            assert LateChild.__audit_schema__ == "audit"
+            child_sql = str(
+                sa.inspect(LateChild)
+                .attrs["__audit_relid__"]
+                .expression.compile(
+                    dialect=postgresql.dialect(),
+                    compile_kwargs={"literal_binds": True},
+                )
+            )
+            assert "late_joined_child" in child_sql
+            triggers = [
+                entity
+                for entity in audit.pg_audit_entities
+                if isinstance(entity, PGTrigger)
+                and "late_joined_child" in entity.identity
+            ]
+            assert len(triggers) == 3
+        finally:
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+
+
+class TestAuditExpressionCaching:
+    def test_audit_function_cache_key_tracks_schema(self):
+        class Base(DeclarativeBase):
+            pass
+
+        class CachedArticle(Base, Audit):
+            __tablename__ = "cached_article"
+            id: Mapped[int] = mapped_column(primary_key=True)
+
+        core.inject_model_metadata([CachedArticle], schema="audit")
+        expr = sa.inspect(CachedArticle).attrs["__audit_relid__"].expression
+        first_key = sa.select(expr)._generate_cache_key()
+
+        core.inject_model_metadata([CachedArticle], schema="other")
+        second_key = sa.select(expr)._generate_cache_key()
+
+        assert first_key is not None
+        assert second_key is not None
+        assert first_key != second_key
