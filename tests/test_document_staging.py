@@ -183,6 +183,23 @@ class TestDocumentStaging:
         assert doc.submitted_by is None
         assert doc.submitted_on is None
 
+    def test_savepoint_rollback_discards_recorded_transitions(self):
+        doc = Document(title="Doc savepoint rollback transitions")
+        db.session.add(doc)
+        db.session.commit()
+
+        savepoint = db.session.begin_nested()
+        doc.bump()
+        savepoint.rollback()
+        assert doc.docstatus == Docstatus.DRAFT
+
+        doc.title = "edited after savepoint rollback"
+        db.session.commit()
+
+        assert doc.docstatus == Docstatus.DRAFT
+        assert doc.submitted_by is None
+        assert doc.submitted_on is None
+
     def test_direct_status_assignment_after_bump_stamps_cancelled(self):
         doc = Document(title="Doc bump then assign")
         db.session.add(doc)

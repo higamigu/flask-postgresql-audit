@@ -39,9 +39,7 @@ class DocumentStaging:
 
     def __init_subclass__(cls, *args, **kwargs) -> None:
         event.listen(cls, "instrument_class", cls.__init_staging__)
-        event.listen(
-            cls, "expire", _clear_staging_transitions, propagate=True, raw=True
-        )
+        event.listen(cls, "expire", _clear_staging_transitions, raw=True)
         super().__init_subclass__(*args, **kwargs)
 
     @classmethod
