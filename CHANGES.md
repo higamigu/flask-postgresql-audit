@@ -19,6 +19,7 @@ release.
 -   Fail fast with an `ImproperlyConfigured` error when the first audited write finds `pga_transaction.native_transaction_id` is not `xid8` (for example an unmigrated `bigint` column), pointing to the upgrade instructions; the check is skipped while Alembic is running.
 -   Expose `audit.is_enabled_for(session)` to report whether auditing is active for a specific session, reflecting both the context-wide `pg_audit_enabled` flag and per-session `disable()` blocks.
 -   Treat `jsonb_subtract_verbose` by truthiness rather than key presence, so passing `False` leaves `jsonb_subtract()` and `jsonb_diff()` in their default mode instead of enabling FULL OUTER JOIN; pass `True` to keep verbose mode. Existing functions keep the FULL OUTER JOIN until you regenerate and apply migrations.
+-   Make `fetch_activity()` compute row keys from instance identity so newly flushed, detached, expired and deleted instances work; include `schema_name`, `row_key` and `transaction_id` in its projection, and raise `TypeError` for strings, bytes, non-`Audit` models/instances, or invalid sequences.
 
 ## 1.2.3 (2026-12-21)
 
