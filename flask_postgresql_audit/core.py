@@ -3,9 +3,9 @@ import inspect
 import ipaddress
 import logging
 import typing as t
-import warnings
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
+from weakref import WeakKeyDictionary
 
 import sqlalchemy as sa
 from alembic_utils.replaceable_entity import ReplaceableEntity
@@ -13,11 +13,13 @@ from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event, orm
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import DBAPIError, PendingRollbackError, SADeprecationWarning
+from sqlalchemy.exc import DBAPIError, PendingRollbackError
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm.interfaces import MANYTOMANY, ONETOMANY
-from sqlalchemy.util import OrderedSet
+from sqlalchemy.sql.functions import FunctionElement
+from sqlalchemy.util import OrderedSet, WeakSequence
 
-from .alembic import register_triggers, setup_db
+from .alembic.setup import register_model_triggers, register_triggers, setup_db
 from .models import activity_model_factory, transaction_model_factory
 from .utils import load_template
 
@@ -42,6 +44,30 @@ if t.TYPE_CHECKING:
 
 class ImproperlyConfigured(Exception):
     pass
+
+
+class _AuditSchemaFunction(FunctionElement):
+    """SQL function call whose schema is resolved from the class at compile time."""
+
+    inherit_cache = False
+    name: str
+    audit_class: type
+
+    def __init__(self, name: str, audit_class: type, *args: t.Any):
+        super().__init__(*args)
+        self.name = name
+        self.audit_class = audit_class
+
+
+@compiles(_AuditSchemaFunction)
+def _compile_audit_schema_function(element, compiler, **kw):
+    schema = getattr(element.audit_class, "__audit_schema__", None)
+    if schema and schema != "public":
+        name = f"{compiler.preparer.quote_schema(schema)}.{element.name}"
+    else:
+        name = element.name
+    args = ", ".join(compiler.process(clause, **kw) for clause in element.clauses)
+    return f"{name}({args})"
 
 
 class Audit:
@@ -100,6 +126,64 @@ def _table_schema(table: sa.Table) -> str:
     return table.schema or "public"
 
 
+def _audit_properties_for(
+    mapper: orm.Mapper[t.Any], class_: type[t.Any]
+) -> dict[str, orm.ColumnProperty[t.Any]]:
+    table = mapper.local_table
+    table = t.cast(sa.Table, table)
+    relid = _AuditSchemaFunction(
+        "get_table_relid", class_, sa.literal(_qualified_table_name(table))
+    )
+    jsonb = sa.func.to_jsonb(table.table_valued())
+    rowkey = _AuditSchemaFunction("get_pk_values", class_, relid, jsonb)
+    return {
+        "__audit_relid__": orm.column_property(relid, deferred=True, group="__audit__"),
+        "__audit_rowkey__": orm.column_property(
+            rowkey, deferred=True, group="__audit__"
+        ),
+    }
+
+
+def _install_audit_properties(models: t.Iterable[type[t.Any]]) -> None:
+    entries: list[
+        tuple[orm.Mapper[t.Any], type[t.Any], dict[str, orm.ColumnProperty[t.Any]]]
+    ] = []
+    for cls in models:
+        if cls.__dict__.get("__audit_properties_installed__"):
+            continue
+        mapper = sa.inspect(cls, raiseerr=False)
+        if not isinstance(mapper, orm.Mapper):
+            continue
+        entries.append((mapper, cls, _audit_properties_for(mapper, cls)))
+
+    if not entries:
+        return
+
+    # Adding a property to a joined-table child while its parent already has an
+    # inherited property of the same name triggers SQLAlchemy's deprecation
+    # path for replacing an inherited mapped attribute. Temporarily detach the
+    # inheritance links so every mapper receives its own local property.
+    saved = [(mapper, mapper._inheriting_mappers) for mapper, _, _ in entries]
+    for mapper, _ in saved:
+        mapper._inheriting_mappers = WeakSequence()
+    try:
+        for mapper, cls, properties in entries:
+            for key, prop in properties.items():
+                mapper.add_property(key, prop)
+            cls.__audit_properties_installed__ = True
+    finally:
+        for mapper, inherited in saved:
+            mapper._inheriting_mappers = inherited
+
+
+def _install_audit_properties_early(
+    mapper: orm.Mapper[t.Any], class_: type[t.Any]
+) -> None:
+    for key, prop in _audit_properties_for(mapper, class_).items():
+        mapper.add_property(key, prop)
+    class_.__audit_properties_installed__ = True
+
+
 def _configure_audit_mapper(mapper: orm.Mapper[t.Any], class_: type[t.Any]) -> None:
     if not issubclass(class_, Audit):
         return
@@ -108,48 +192,61 @@ def _configure_audit_mapper(mapper: orm.Mapper[t.Any], class_: type[t.Any]) -> N
     if not hasattr(class_, "__audit_schema__"):
         return
 
-    fn_ = sa.func
-    if class_.__audit_schema__ and class_.__audit_schema__ != "public":
-        fn_ = getattr(sa.func, class_.__audit_schema__)
-
-    table = class_.__table__
-    jsonb = sa.func.to_jsonb(table.table_valued())
-
-    relid = orm.column_property(
-        fn_.get_table_relid(_qualified_table_name(table)),
-        deferred=True,
-        group="__audit__",
-    )
-    rowkey = orm.column_property(
-        fn_.get_pk_values(relid, jsonb),
-        deferred=True,
-        group="__audit__",
-    )
-
-    if hasattr(class_, "__audit_relid__") or hasattr(class_, "__audit_rowkey__"):
-        # Joined-table subclasses override inherited mapped attributes; SQLAlchemy
-        # deprecates this, but configuring the subclass table requires it until a
-        # non-overriding mechanism is available.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SADeprecationWarning)
-            mapper.add_property("__audit_relid__", relid)
-            mapper.add_property("__audit_rowkey__", rowkey)
-    else:
-        mapper.add_property("__audit_relid__", relid)
-        mapper.add_property("__audit_rowkey__", rowkey)
-
-    class_.__audit_configured__ = True
+    registry = getattr(class_, "registry", None)
+    models = {
+        m.class_
+        for m in (registry.mappers if registry is not None else [mapper])
+        if issubclass(m.class_, Audit) and hasattr(m.class_, "__audit_schema__")
+    }
+    _install_audit_properties(models)
+    for model in models:
+        model.__audit_configured__ = True
 
 
 event.listen(orm.Mapper, "mapper_configured", _configure_audit_mapper)
 
 
+_registry_audits: WeakKeyDictionary[orm.registry, "PostgreSQLAudit"] = (
+    WeakKeyDictionary()
+)
+
+
+def _on_mapper_instrument_class(mapper: orm.Mapper[t.Any], class_: type[t.Any]) -> None:
+    if not issubclass(class_, Audit):
+        return
+
+    registry = getattr(class_, "registry", None)
+    audit = _registry_audits.get(registry) if registry is not None else None
+
+    if audit is not None:
+        class_.__audit_schema__ = audit.schema_name
+        _install_audit_properties_early(mapper, class_)
+        class_.__audit_configured__ = True
+        audit._register_late_model(class_)
+        return
+
+    if mapper.inherits is not None:
+        parent_class = mapper.inherits.class_
+        if parent_class.__dict__.get("__audit_properties_installed__"):
+            if not class_.__dict__.get("__audit_schema__") and hasattr(
+                parent_class, "__audit_schema__"
+            ):
+                class_.__audit_schema__ = parent_class.__audit_schema__
+            _install_audit_properties_early(mapper, class_)
+
+
+event.listen(orm.Mapper, "instrument_class", _on_mapper_instrument_class)
+
+
 def inject_model_metadata(models: t.Iterable[type[Audit]], **kwargs):
     kwargs.setdefault("schema", "public")
+    model_list = list(models)
 
-    for m in models:
+    for m in model_list:
         for k, v in kwargs.items():
             setattr(m, f"__audit_{k}__", v)
+
+    _install_audit_properties(model_list)
 
 
 def is_object_modified(obj: object):
@@ -291,7 +388,29 @@ def _default_client_addr() -> str | None:
     return request.remote_addr
 
 
+class _DatabaseState:
+    def __init__(
+        self,
+        *,
+        audit: "PostgreSQLAudit",
+        transaction_cls: type,
+        activity_cls: type,
+    ) -> None:
+        self.audit = audit
+        self.transaction_cls = transaction_cls
+        self.activity_cls = activity_cls
+        self.listeners_attached = False
+        self.entities_initialized = False
+        self.entities_key: tuple[str | None, str] | None = None
+        self.entities_owner: PostgreSQLAudit | None = None
+
+
+_database_states: WeakKeyDictionary[SQLAlchemy, _DatabaseState] = WeakKeyDictionary()
+
+
 class PostgreSQLAudit:
+    Activity: t.Any
+    Transaction: t.Any
     pg_audit_classes: set[type[Audit]]
     pg_audit_entities: OrderedSet[ReplaceableEntity]
 
@@ -503,25 +622,40 @@ class PostgreSQLAudit:
 
     def init_app(self, app: Flask, db: SQLAlchemy, **kwargs):
         self.pg_audit_enabled = True
-        self.pg_audit_entities = OrderedSet()
-
         self.Base: type[orm.DeclarativeBase] = db.Model  # type: ignore
 
-        self.Transaction = transaction_model_factory(
-            self.Base,
-            actor_cls=self.actor_cls,
-            schema_name=self.schema_name,
-            **kwargs,
-        )
+        state = _database_states.get(db)
+        if state is None:
+            self.Transaction = transaction_model_factory(
+                self.Base,
+                actor_cls=self.actor_cls,
+                schema_name=self.schema_name,
+                **kwargs,
+            )
 
-        self.Activity = activity_model_factory(
-            self.Base,
-            transaction_cls=self.Transaction,
-            schema_name=self.schema_name,
-            **kwargs,
-        )
+            self.Activity = activity_model_factory(
+                self.Base,
+                transaction_cls=self.Transaction,
+                schema_name=self.schema_name,
+                **kwargs,
+            )
+            state = _DatabaseState(
+                audit=self,
+                transaction_cls=self.Transaction,
+                activity_cls=self.Activity,
+            )
+            _database_states[db] = state
+        else:
+            if state.audit is not self:
+                if state.listeners_attached:
+                    state.audit.remove_listeners()
+                    state.listeners_attached = False
+                state.audit = self
+            self.Transaction = state.transaction_cls
+            self.Activity = state.activity_cls
 
         self.pg_audit_classes = get_audit_models(self.Base.registry)
+        _registry_audits[self.Base.registry] = self
         inject_model_metadata(self.pg_audit_classes, schema=self.schema_name)
         for mapper in sorted(
             self.Base.registry.mappers,
@@ -530,10 +664,27 @@ class PostgreSQLAudit:
             if mapper.configured:
                 _configure_audit_mapper(mapper, mapper.class_)
 
-        self.setup_db()
-        self.attach_listeners()
+        entity_key = (self.schema_name, repr(sorted(self.options.items())))
+        if (
+            not state.entities_initialized
+            or state.entities_key != entity_key
+            or state.entities_owner is not self
+        ):
+            self.pg_audit_entities = OrderedSet()
+            self.setup_db()
+            state.entities_initialized = True
+            state.entities_key = entity_key
+            state.entities_owner = self
+
+        if not state.listeners_attached:
+            self.attach_listeners()
+            state.listeners_attached = True
 
         app.extensions["postgresql-audit"] = self
+
+    def _register_late_model(self, class_: type[Audit]) -> None:
+        self.pg_audit_classes.add(class_)
+        register_model_triggers(self, class_)
 
     def fetch_activity(self, obj: type[Audit] | Audit | t.Sequence[Audit]):
         stmt = (
