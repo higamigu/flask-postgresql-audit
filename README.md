@@ -349,13 +349,18 @@ needed), so the generated migration can be applied as-is.
 
 1.2.0 introduced the `pg_current_xact_id()` and `xid8` requirement
 (PostgreSQL 13 or newer). Starting with 1.2.2, the minimum supported version
-is **PostgreSQL 14 or newer**.
+is **PostgreSQL 14 or newer**. Starting with 1.3.0, `init_app()` checks
+`server_version_num` and raises `ImproperlyConfigured` when the server is
+older than PostgreSQL 14.
 
 Generate and apply the migration **before** deploying the new package version.
 1.2.0 writes `xid8` values into `native_transaction_id`, so audited writes fail
 until the column has been migrated from `bigint`. Use `reorder_migration_ops`
 (see above) so the generated migration includes the `USING` clauses and the
-constraint swap.
+constraint swap. Starting with 1.3.0, the first audited write also raises
+`ImproperlyConfigured` with upgrade guidance when
+`pga_transaction.native_transaction_id` is not `xid8`. Both runtime checks are
+skipped while Alembic is running so migrations can be generated and applied.
 
 The old exclusion constraint allowed the same `native_transaction_id` to appear
 more than once when the rows were over an hour apart. This can happen after
