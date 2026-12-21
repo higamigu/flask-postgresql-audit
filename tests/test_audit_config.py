@@ -1,6 +1,6 @@
 import warnings
 from types import MappingProxyType
-from typing import ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 import sqlalchemy as sa
@@ -266,6 +266,37 @@ class TestAuditArgsValidation:
         Model.__audit_args__ = {"exclude": ["secret"]}
         with pytest.raises(core.ImproperlyConfigured, match="unknown.*secret"):
             alembic_setup._trigger_entities_for_model(audit, Model)
+
+    def test_compare_audit_schema_validates_audit_args(self, monkeypatch):
+        from types import SimpleNamespace
+        from weakref import WeakKeyDictionary, ref
+
+        from alembic.operations import ops
+
+        from flask_postgresql_audit.alembic import setup as alembic_setup
+
+        class FakeAudit:
+            Base: Any
+            pg_audit_classes: set[type[Audit]]
+
+        model = self._model({"exclude": ["passwrd"]})
+        audit = FakeAudit()
+        audit.Base = SimpleNamespace(metadata=model.metadata)
+        audit.pg_audit_classes = {model}
+        metadata_audits = WeakKeyDictionary()
+        metadata_audits[model.metadata] = ref(audit)
+        monkeypatch.setattr(alembic_setup, "_metadata_audits", metadata_audits)
+        context = SimpleNamespace(
+            metadata=model.metadata,
+            opts={},
+            connection=None,
+        )
+        with pytest.raises(core.ImproperlyConfigured, match="passwrd"):
+            alembic_setup.compare_audit_schema(
+                cast(Any, context),
+                ops.UpgradeOps(ops=[]),
+                set(),
+            )
 
     def test_joined_child_inherits_and_validates_parent_exclude(self):
         class Base(DeclarativeBase):

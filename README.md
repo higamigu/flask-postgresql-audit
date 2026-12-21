@@ -254,10 +254,12 @@ attribute names. An update that changes only excluded columns creates no
 `update` activity. Changing the list changes the generated triggers, so run
 `flask db migrate` and `flask db upgrade` after changing it.
 
-`__audit_args__` is validated when audit triggers are registered and before
-object modification checks. Unsupported keys, string or non-iterable `exclude`
-values, non-string entries, and unknown database column names raise
-`ImproperlyConfigured` instead of silently auditing excluded columns.
+`__audit_args__` is validated when audit triggers are registered and after
+mapper configuration, as well as before autogenerate and audited object
+modification checks. Validation fails closed: unsupported keys, string or
+non-iterable `exclude` values, non-string entries, and unknown database column
+names raise `ImproperlyConfigured` instead of silently auditing excluded
+columns.
 
 ### Recording removed JSONB keys
 
@@ -378,10 +380,12 @@ deployed `jsonb_subtract()` and `jsonb_diff()` functions keep the FULL OUTER
 JOIN.
 
 Starting with 1.3.0, `__audit_args__` is validated when triggers are registered
-and before modification checks. Replace ORM attribute names with database column
-names and fix typos in `exclude`, because unsupported keys, invalid `exclude`
-values, and unknown columns now raise `ImproperlyConfigured` instead of silently
-auditing those columns.
+and before modification checks, autogenerate, and audited ORM writes. Replace
+ORM attribute names with database column names and fix typos in `exclude`,
+because unsupported keys, invalid `exclude` values, and unknown columns now
+raise `ImproperlyConfigured` instead of silently auditing those columns.
+Regenerate and apply migrations after correcting `exclude` so the database
+triggers are updated.
 
 The old exclusion constraint allowed the same `native_transaction_id` to appear
 more than once when the rows were over an hour apart. This can happen after
