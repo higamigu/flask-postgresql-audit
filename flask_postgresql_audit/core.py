@@ -19,7 +19,12 @@ from sqlalchemy.orm.interfaces import MANYTOMANY, ONETOMANY
 from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.util import OrderedSet, WeakSequence
 
-from .alembic.setup import register_model_triggers, register_triggers, setup_db
+from .alembic.setup import (
+    register_model_triggers,
+    register_triggers,
+    setup_db,
+    unregister_entities,
+)
 from .models import activity_model_factory, transaction_model_factory
 from .utils import load_template
 
@@ -49,7 +54,7 @@ class ImproperlyConfigured(Exception):
 class _AuditSchemaFunction(FunctionElement):
     """SQL function call whose schema is resolved from the class at compile time."""
 
-    inherit_cache = False
+    inherit_cache = True
     name: str
     audit_class: type
 
@@ -57,6 +62,17 @@ class _AuditSchemaFunction(FunctionElement):
         super().__init__(*args)
         self.name = name
         self.audit_class = audit_class
+
+    def _gen_cache_key(self, anon_map, bindparams):
+        return (
+            "audit_schema_function",
+            self.name,
+            self.audit_class,
+            getattr(self.audit_class, "__audit_schema__", None),
+            tuple(
+                clause._gen_cache_key(anon_map, bindparams) for clause in self.clauses
+            ),
+        )
 
 
 @compiles(_AuditSchemaFunction)
@@ -219,10 +235,10 @@ def _on_mapper_instrument_class(mapper: orm.Mapper[t.Any], class_: type[t.Any]) 
     audit = _registry_audits.get(registry) if registry is not None else None
 
     if audit is not None:
-        class_.__audit_schema__ = audit.schema_name
+        class_.__audit_schema__ = audit.schema_name or "public"
         _install_audit_properties_early(mapper, class_)
         class_.__audit_configured__ = True
-        audit._register_late_model(class_)
+        audit._register_late_model(class_, mapper)
         return
 
     if mapper.inherits is not None:
@@ -239,7 +255,8 @@ event.listen(orm.Mapper, "instrument_class", _on_mapper_instrument_class)
 
 
 def inject_model_metadata(models: t.Iterable[type[Audit]], **kwargs):
-    kwargs.setdefault("schema", "public")
+    if not kwargs.get("schema"):
+        kwargs["schema"] = "public"
     model_list = list(models)
 
     for m in model_list:
@@ -395,13 +412,19 @@ class _DatabaseState:
         audit: "PostgreSQLAudit",
         transaction_cls: type,
         activity_cls: type,
+        schema_name: str,
+        actor_cls: type | None,
+        kwargs: dict[str, t.Any],
     ) -> None:
         self.audit = audit
         self.transaction_cls = transaction_cls
         self.activity_cls = activity_cls
+        self.schema_name = schema_name
+        self.actor_cls = actor_cls
+        self.kwargs = kwargs
         self.listeners_attached = False
         self.entities_initialized = False
-        self.entities_key: tuple[str | None, str] | None = None
+        self.entities_key: tuple[str, str] | None = None
         self.entities_owner: PostgreSQLAudit | None = None
 
 
@@ -599,20 +622,26 @@ class PostgreSQLAudit:
         return self._actor_cls
 
     def attach_listeners(self):
-        event.listen(orm.Session, "before_flush", self.receive_before_flush)
-        event.listen(orm.Session, "do_orm_execute", self.receive_do_orm_execute)
-        event.listen(orm.Session, "after_begin", self.receive_after_begin)
-        event.listen(
-            orm.Session, "after_soft_rollback", self.receive_after_soft_rollback
+        listeners = (
+            ("before_flush", self.receive_before_flush),
+            ("do_orm_execute", self.receive_do_orm_execute),
+            ("after_begin", self.receive_after_begin),
+            ("after_soft_rollback", self.receive_after_soft_rollback),
         )
+        for event_name, handler in listeners:
+            if not event.contains(orm.Session, event_name, handler):
+                event.listen(orm.Session, event_name, handler)
 
     def remove_listeners(self):
-        event.remove(orm.Session, "before_flush", self.receive_before_flush)
-        event.remove(orm.Session, "do_orm_execute", self.receive_do_orm_execute)
-        event.remove(orm.Session, "after_begin", self.receive_after_begin)
-        event.remove(
-            orm.Session, "after_soft_rollback", self.receive_after_soft_rollback
+        listeners = (
+            ("before_flush", self.receive_before_flush),
+            ("do_orm_execute", self.receive_do_orm_execute),
+            ("after_begin", self.receive_after_begin),
+            ("after_soft_rollback", self.receive_after_soft_rollback),
         )
+        for event_name, handler in listeners:
+            if event.contains(orm.Session, event_name, handler):
+                event.remove(orm.Session, event_name, handler)
 
     def register_triggers(self):
         register_triggers(self)
@@ -623,9 +652,43 @@ class PostgreSQLAudit:
     def init_app(self, app: Flask, db: SQLAlchemy, **kwargs):
         self.pg_audit_enabled = True
         self.Base: type[orm.DeclarativeBase] = db.Model  # type: ignore
+        requested_schema = self.schema_name or "public"
 
         state = _database_states.get(db)
-        if state is None:
+        if state is not None:
+            if requested_schema != state.schema_name:
+                raise ImproperlyConfigured(
+                    f"PostgreSQLAudit is already initialized on this database "
+                    f"for schema {state.schema_name!r}; cannot initialize it "
+                    f"for schema {requested_schema!r}. Create a separate "
+                    "SQLAlchemy instance or migrate the audit tables instead."
+                )
+            if self.actor_cls is not state.actor_cls:
+                raise ImproperlyConfigured(
+                    "PostgreSQLAudit is already initialized on this database "
+                    "with a different actor_cls."
+                )
+            if kwargs != state.kwargs:
+                raise ImproperlyConfigured(
+                    "PostgreSQLAudit is already initialized on this database "
+                    "with different init_app() keyword arguments."
+                )
+            if state.audit is not self:
+                old_audit = state.audit
+                if state.listeners_attached:
+                    still_used = any(
+                        other is not state
+                        and other.audit is old_audit
+                        and other.listeners_attached
+                        for other in _database_states.values()
+                    )
+                    if not still_used:
+                        old_audit.remove_listeners()
+                    state.listeners_attached = False
+                state.audit = self
+            self.Transaction = state.transaction_cls
+            self.Activity = state.activity_cls
+        else:
             self.Transaction = transaction_model_factory(
                 self.Base,
                 actor_cls=self.actor_cls,
@@ -643,20 +706,15 @@ class PostgreSQLAudit:
                 audit=self,
                 transaction_cls=self.Transaction,
                 activity_cls=self.Activity,
+                schema_name=requested_schema,
+                actor_cls=self.actor_cls,
+                kwargs=dict(kwargs),
             )
             _database_states[db] = state
-        else:
-            if state.audit is not self:
-                if state.listeners_attached:
-                    state.audit.remove_listeners()
-                    state.listeners_attached = False
-                state.audit = self
-            self.Transaction = state.transaction_cls
-            self.Activity = state.activity_cls
 
         self.pg_audit_classes = get_audit_models(self.Base.registry)
         _registry_audits[self.Base.registry] = self
-        inject_model_metadata(self.pg_audit_classes, schema=self.schema_name)
+        inject_model_metadata(self.pg_audit_classes, schema=requested_schema)
         for mapper in sorted(
             self.Base.registry.mappers,
             key=lambda m: len(list(m.iterate_to_root())),
@@ -664,12 +722,14 @@ class PostgreSQLAudit:
             if mapper.configured:
                 _configure_audit_mapper(mapper, mapper.class_)
 
-        entity_key = (self.schema_name, repr(sorted(self.options.items())))
+        entity_key = (requested_schema, repr(sorted(self.options.items())))
         if (
             not state.entities_initialized
             or state.entities_key != entity_key
             or state.entities_owner is not self
         ):
+            if state.entities_initialized and state.entities_owner is not None:
+                unregister_entities(state.entities_owner.pg_audit_entities)
             self.pg_audit_entities = OrderedSet()
             self.setup_db()
             state.entities_initialized = True
@@ -682,9 +742,11 @@ class PostgreSQLAudit:
 
         app.extensions["postgresql-audit"] = self
 
-    def _register_late_model(self, class_: type[Audit]) -> None:
+    def _register_late_model(
+        self, class_: type[Audit], mapper: orm.Mapper[t.Any] | None = None
+    ) -> None:
         self.pg_audit_classes.add(class_)
-        register_model_triggers(self, class_)
+        register_model_triggers(self, class_, mapper)
 
     def fetch_activity(self, obj: type[Audit] | Audit | t.Sequence[Audit]):
         stmt = (
