@@ -16,6 +16,7 @@ release.
 -   Make `document_staging.attach_listener()` idempotent so repeated registrations keep one global `before_flush` listener and use the latest actor getter.
 -   Find existing `DocumentStaging` `revision_<pk>` columns by database column name as well as key, so models with a custom column key no longer get a duplicate column.
 -   Stamp `submitted_*` and `cancelled_*` for all intermediate `DocumentStaging` transitions made before a flush, such as `DRAFT -> SUBMITTED -> CANCELLED` in one commit.
+-   Update README examples for `row_key`, empty JSONB data, JSON value types and `Docstatus` values, fix the `records` typo, and document the `__audit_args__` exclude and `jsonb_subtract_verbose` options.
 
 ## 1.2.2 (2026-12-21)
 
