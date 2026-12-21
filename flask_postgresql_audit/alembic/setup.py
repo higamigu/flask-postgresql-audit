@@ -13,11 +13,12 @@ from alembic_utils.reversible_op import CreateOp, DropOp, ReplaceOp, RevertOp
 from sqlalchemy import Connection, text
 from sqlalchemy.orm import Session
 
+from ..types import XID8
 from . import entities
 from .constraint import legacy_constraint_op
 from .entities import AUDIT_ENTITY_MARKER, AUDIT_FUNCTION_SIGNATURES
 from .schema import SchemaCreate, SchemaDrop
-from .xid8 import apply_xid8_type_changes, register_xid8_type
+from .xid8 import XID8AlterColumnOp, apply_xid8_type_changes, register_xid8_type
 
 if TYPE_CHECKING:
     from alembic_utils.replaceable_entity import ReplaceableEntity
@@ -124,6 +125,43 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
     return sorted(operation_list, key=_operation_bucket)
 
 
+def _op_uses_xid8(op: ops.MigrateOperation) -> bool:
+    if isinstance(op, XID8AlterColumnOp):
+        return True
+    if isinstance(op, ops.AlterColumnOp):
+        return isinstance(getattr(op, "existing_type", None), XID8) or isinstance(
+            getattr(op, "modify_type", None), XID8
+        )
+    if isinstance(op, ops.AddColumnOp):
+        return isinstance(getattr(getattr(op, "column", None), "type", None), XID8)
+    if isinstance(op, ops.DropColumnOp):
+        return isinstance(getattr(op, "existing_type", None), XID8)
+    if isinstance(op, ops.CreateTableOp):
+        return any(
+            isinstance(getattr(column, "type", None), XID8) for column in op.columns
+        )
+    if isinstance(op, ops.OpContainer):
+        return any(_op_uses_xid8(child) for child in op.ops)
+    return False
+
+
+def _add_xid8_import(directive: MigrationScript) -> None:
+    containers = (
+        getattr(directive, "upgrade_ops", None),
+        getattr(directive, "downgrade_ops", None),
+    )
+    if not any(
+        container is not None and any(_op_uses_xid8(op) for op in container.ops)
+        for container in containers
+    ):
+        return
+    imports = getattr(directive, "imports", None)
+    if imports is None:
+        imports = set()
+        directive.imports = imports
+    imports.add("import flask_postgresql_audit.types")
+
+
 def reorder_migration_ops(context, revision, directives: list[MigrationScript]):
     """
     Alembic directive listener that reorders operations into dependency order:
@@ -145,6 +183,7 @@ def reorder_migration_ops(context, revision, directives: list[MigrationScript]):
                 list(directive.downgrade_ops.ops)
             )
 
+        _add_xid8_import(directive)
 
     restore_blind_entities()
 
