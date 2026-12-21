@@ -18,7 +18,9 @@ _actor_id_getter: t.Callable[[], t.Any] = _default_actor_id
 def attach_listener(actor_id_getter: t.Callable[[], t.Any] = _default_actor_id):
     """Use one session listener for all DocumentStaging models in this process.
 
-    The latest registration supplies the actor getter.
+    The latest registration supplies the actor getter. Intermediate transition
+    stamping covers changes made through bump(), revise() and delete(); direct
+    docstatus assignments are stamped from the final transition only.
     """
     global _actor_id_getter
     _actor_id_getter = actor_id_getter
