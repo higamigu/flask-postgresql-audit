@@ -267,7 +267,9 @@ audit = PostgreSQLAudit(jsonb_subtract_verbose=True)
 
 This also affects `jsonb_diff()`. Because the option changes database
 function definitions, run `flask db migrate` and `flask db upgrade` after
-changing it. Unknown `PostgreSQLAudit` keyword arguments raise `TypeError`.
+changing it. Passing `False` keeps the default mode; if you previously passed
+`False` and relied on verbose mode, pass `True` and regenerate migrations.
+Unknown `PostgreSQLAudit` keyword arguments raise `TypeError`.
 
 ### Disabling auditing
 
