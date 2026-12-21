@@ -18,10 +18,12 @@ from flask_postgresql_audit.core import is_session_modified
 
 from .app import (
     Article,
+    CompositeKeyArticle,
     Counter,
     File,
     Folder,
     PublicThing,
+    StringKeyArticle,
     Tagged,
     Thing,
     UuidArticle,
@@ -411,6 +413,37 @@ class TestDeferredAuditColumns:
         rows = db.session.execute(audit.fetch_activity(loaded)).all()
         assert len(rows) == 1
         assert rows[0].verb == "insert"
+
+    def test_fetch_activity_matches_string_primary_key(self):
+        item = StringKeyArticle(id="abc", name="string-key")
+        db.session.add(item)
+        db.session.commit()
+        loaded = db.session.get(StringKeyArticle, "abc")
+        assert loaded is not None
+
+        rows = db.session.execute(audit.fetch_activity(loaded)).all()
+        assert len(rows) == 1
+        assert rows[0].verb == "insert"
+
+    def test_fetch_activity_matches_composite_key_in_column_order(self):
+        item = CompositeKeyArticle(a=1, b="z", name="composite-key")
+        db.session.add(item)
+        db.session.commit()
+        loaded = db.session.scalars(sa.select(CompositeKeyArticle)).one()
+        activity = db.session.scalars(
+            sa.select(audit.Activity).where(
+                audit.Activity.table_name == "composite_key_article"
+            )
+        ).one()
+        assert activity.row_key == ["1", "z"]
+
+        rows = db.session.execute(audit.fetch_activity(loaded)).all()
+        assert len(rows) == 1
+        assert rows[0].verb == "insert"
+
+    def test_fetch_activity_with_only_transient_objects_matches_nothing(self):
+        transient = Article(name="transient")
+        assert db.session.execute(audit.fetch_activity([transient])).all() == []
 
 
 class TestNonDefaultSchema:

@@ -10,8 +10,8 @@ release.
 -   Detect relationship changes and cascade deletes on non-audited parents whose foreign key lives on an audited child, so no-backref one-to-many updates keep their actor and client address attribution.
 -   Scope `audit.disable()` to the session passed to it so other sessions keep their triggers and transaction attribution, including transactions already open or started inside the block.
 -   Keep database triggers disabled after a savepoint rollback inside `audit.disable()`.
--   Give each `Audit` model its own `__audit_args__` dict, use one global mapper configuration listener, bind audit schema only in `init_app()`, and configure joined-table subclasses for their own tables.
--   Load `__audit_relid__` and `__audit_rowkey__` lazily so selecting audited models no longer runs `get_table_relid`/`get_pk_values` per row, and build `fetch_activity()` row keys from object identity.
+-   Give each `Audit` model its own `__audit_args__` dict, use one global mapper configuration listener, bind audit schema only in `init_app()`, and configure joined-table subclasses for their own tables. `Audit.__audit_schema__` no longer defaults to `""`, and the internal `Audit.__init_audit__` hook was removed.
+-   Load `__audit_relid__` and `__audit_rowkey__` lazily so selecting audited models no longer runs `get_table_relid`/`get_pk_values` per row, and build `fetch_activity()` row keys from object identity. Reading either column on a detached instance now raises `DetachedInstanceError`.
 -   Return no activity from `fetch_activity()` for an empty sequence without constructing an empty `or_()`.
 
 ## 1.2.2 (2026-12-21)

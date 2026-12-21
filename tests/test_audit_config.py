@@ -1,8 +1,11 @@
+import warnings
+
 import sqlalchemy as sa
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import orm
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import SADeprecationWarning
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from flask_postgresql_audit import Audit, PostgreSQLAudit, core
@@ -104,7 +107,9 @@ class TestAuditConfiguration:
             __mapper_args__ = {"polymorphic_identity": "child"}  # noqa: RUF012
 
         core.inject_model_metadata({Parent, Child}, schema="audit")
-        orm.configure_mappers()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SADeprecationWarning)
+            orm.configure_mappers()
 
         assert Parent.__audit_configured__ is True
         assert Child.__audit_configured__ is True
@@ -124,3 +129,48 @@ class TestAuditConfiguration:
         )
         assert "audit_parent" in parent_sql
         assert "audit_child" in child_sql
+
+    def test_joined_table_inheritance_configured_before_init_app(self, monkeypatch):
+        local_app = Flask(__name__)
+        local_app.config["SQLALCHEMY_DATABASE_URI"] = (
+            "postgresql+psycopg://postgres:postgres@localhost:5432/postgres"
+        )
+        local_db = SQLAlchemy()
+        local_audit = PostgreSQLAudit(schema_name="audit")
+
+        class Base(local_db.Model):  # ty: ignore[unsupported-base]
+            __abstract__ = True
+
+        class Parent(Base, Audit):
+            __tablename__ = "local_audit_parent"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            kind: Mapped[str] = mapped_column()
+            __mapper_args__ = {  # noqa: RUF012
+                "polymorphic_identity": "parent",
+                "polymorphic_on": "kind",
+            }
+
+        class Child(Parent):
+            __tablename__ = "local_audit_child"
+            id: Mapped[int] = mapped_column(
+                sa.ForeignKey("local_audit_parent.id"), primary_key=True
+            )
+            extra: Mapped[str | None]
+            __mapper_args__ = {"polymorphic_identity": "child"}  # noqa: RUF012
+
+        orm.configure_mappers()
+        local_db.init_app(local_app)
+        monkeypatch.setattr(local_audit, "setup_db", lambda: None)
+        monkeypatch.setattr(local_audit, "attach_listeners", lambda: None)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SADeprecationWarning)
+            local_audit.init_app(local_app, local_db)
+
+        child_prop = sa.inspect(Child).attrs["__audit_relid__"]
+        child_sql = str(
+            child_prop.expression.compile(
+                dialect=postgresql.dialect(),
+                compile_kwargs={"literal_binds": True},
+            )
+        )
+        assert "local_audit_child" in child_sql
