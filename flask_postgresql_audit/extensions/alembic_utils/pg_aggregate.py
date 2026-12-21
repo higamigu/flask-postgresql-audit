@@ -10,9 +10,20 @@ from sqlalchemy.orm import Session
 T = t.TypeVar("T", bound="ReplaceableEntity")
 
 
+def _preserve_argument_quotes(signature: str) -> str:
+    """Keep type quotes in arguments while unquoting the aggregate name."""
+    name, separator, arguments = signature.partition("(")
+    if not separator:
+        return signature.replace('"', "")
+    cleaned_name = name.replace('"', "")
+    return f"{cleaned_name}({arguments}"
+
+
 class PGAggregate(ReplaceableEntity):
     def __init__(self, schema: str, signature: str, definition: str):
+        clean_signature = " ".join(signature.split()).strip()
         super().__init__(schema, signature, definition)
+        self.signature = _preserve_argument_quotes(clean_signature)
         self.definition: str = strip_terminating_semicolon(definition)
 
     @property
@@ -85,15 +96,76 @@ class PGAggregate(ReplaceableEntity):
             SELECT  n.nspname AS function_schema
                 ,   p.proname AS function_name
                 ,   pg_get_function_arguments(p.oid) AS function_arguments
-                ,   format('CREATE AGGREGATE %s (SFUNC = %s, STYPE = %s%s%s%s%s)'
-                    , format('%s.%s(%s)', n.nspname, p.proname, pg_get_function_arguments(p.oid))
-                    , r.aggtransfn
-                    , r.aggtranstype::regtype
-                    , ', SORTOP = '    || NULLIF(r.aggsortop, 0)::regoper
-                    , ', INITCOND = '  || quote_nullable(r.agginitval)
-                    , ', FINALFUNC = ' || NULLIF(r.aggfinalfn, 0)
-                    , CASE WHEN r.aggfinalextra THEN ', FINALFUNC_EXTRA' END
-            --         add more to cover special cases like moving-aggregate etc.
+                ,   concat(
+                        'CREATE AGGREGATE '
+                        , format(
+                            '%s.%s(%s)'
+                            , n.nspname
+                            , p.proname
+                            , pg_get_function_arguments(p.oid)
+                        )
+                        , ' (SFUNC = ', r.aggtransfn::regproc::text
+                        , ', STYPE = ', r.aggtranstype::regtype::text
+                        , CASE WHEN r.aggtransspace <> 0
+                            THEN ', SSPACE = ' || r.aggtransspace ELSE '' END
+                        , CASE WHEN r.aggfinalfn <> 0
+                            THEN ', FINALFUNC = ' || r.aggfinalfn::regproc::text ELSE '' END
+                        , CASE WHEN r.aggfinalextra
+                            THEN ', FINALFUNC_EXTRA' ELSE '' END
+                        , CASE WHEN r.aggfinalfn <> 0 AND r.aggfinalmodify <> 'r'
+                            THEN ', FINALFUNC_MODIFY = ' ||
+                                CASE r.aggfinalmodify
+                                    WHEN 's' THEN 'SHAREABLE'
+                                    WHEN 'w' THEN 'READ_WRITE'
+                                    ELSE 'READ_ONLY'
+                                END
+                            ELSE '' END
+                        , CASE WHEN r.aggcombinefn <> 0
+                            THEN ', COMBINEFUNC = ' || r.aggcombinefn::regproc::text ELSE '' END
+                        , CASE WHEN r.aggserialfn <> 0
+                            THEN ', SERIALFUNC = ' || r.aggserialfn::regproc::text ELSE '' END
+                        , CASE WHEN r.aggdeserialfn <> 0
+                            THEN ', DESERIALFUNC = ' || r.aggdeserialfn::regproc::text ELSE '' END
+                        , CASE WHEN r.agginitval IS NOT NULL
+                            THEN ', INITCOND = ' || quote_literal(r.agginitval) ELSE '' END
+                        , CASE WHEN r.aggmtransfn <> 0
+                            THEN ', MSFUNC = ' || r.aggmtransfn::regproc::text ELSE '' END
+                        , CASE WHEN r.aggminvtransfn <> 0
+                            THEN ', MINVFUNC = ' || r.aggminvtransfn::regproc::text ELSE '' END
+                        , CASE WHEN r.aggmtranstype <> 0
+                            THEN ', MSTYPE = ' || r.aggmtranstype::regtype::text ELSE '' END
+                        , CASE WHEN r.aggmtransspace <> 0
+                            THEN ', MSSPACE = ' || r.aggmtransspace ELSE '' END
+                        , CASE WHEN r.aggmfinalfn <> 0
+                            THEN ', MFINALFUNC = ' || r.aggmfinalfn::regproc::text ELSE '' END
+                        , CASE WHEN r.aggmfinalextra
+                            THEN ', MFINALFUNC_EXTRA' ELSE '' END
+                        , CASE WHEN r.aggmfinalfn <> 0 AND r.aggmfinalmodify <> 'r'
+                            THEN ', MFINALFUNC_MODIFY = ' ||
+                                CASE r.aggmfinalmodify
+                                    WHEN 's' THEN 'SHAREABLE'
+                                    WHEN 'w' THEN 'READ_WRITE'
+                                    ELSE 'READ_ONLY'
+                                END
+                            ELSE '' END
+                        , CASE WHEN r.aggminitval IS NOT NULL
+                            THEN ', MINITCOND = ' || quote_literal(r.aggminitval) ELSE '' END
+                        , CASE WHEN r.aggsortop <> 0
+                            THEN ', SORTOP = OPERATOR(' ||
+                                (
+                                    SELECT format('%I.%s', opn.nspname, o.oprname)
+                                    FROM pg_operator o
+                                    JOIN pg_namespace opn ON opn.oid = o.oprnamespace
+                                    WHERE o.oid = r.aggsortop
+                                ) || ')'
+                            ELSE '' END
+                        , CASE p.proparallel
+                            WHEN 's' THEN ', PARALLEL = SAFE'
+                            WHEN 'r' THEN ', PARALLEL = RESTRICTED'
+                            ELSE '' END
+                        , CASE WHEN r.aggkind = 'h'
+                            THEN ', HYPOTHETICAL' ELSE '' END
+                        , ')'
                     ) AS create_statement
                 ,   t.typname AS return_type
                 ,   l.lanname AS function_language
