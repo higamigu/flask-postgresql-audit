@@ -18,7 +18,7 @@ release.
 -   Check `server_version_num` during `init_app()` and raise `ImproperlyConfigured` when the server is older than PostgreSQL 14. The check opens a database connection at `init_app()` (even with `default_schema=`) and is also repeated lazily on first audited write; it is skipped only if the database is unreachable at init, and the first-write repeat is skipped while Alembic is running.
 -   Fail fast with an `ImproperlyConfigured` error when the first audited write finds `pga_transaction.native_transaction_id` is not `xid8` (for example an unmigrated `bigint` column), pointing to the upgrade instructions; the check is skipped while Alembic is running.
 -   Expose `audit.is_enabled_for(session)` to report whether auditing is active for a specific session, reflecting both the context-wide `pg_audit_enabled` flag and per-session `disable()` blocks.
--   Treat `jsonb_subtract_verbose` by truthiness rather than key presence, so passing `False` leaves `jsonb_subtract()` and `jsonb_diff()` in their default mode instead of enabling FULL OUTER JOIN; pass `True` to keep verbose mode.
+-   Treat `jsonb_subtract_verbose` by truthiness rather than key presence, so passing `False` leaves `jsonb_subtract()` and `jsonb_diff()` in their default mode instead of enabling FULL OUTER JOIN; pass `True` to keep verbose mode. Existing functions keep the FULL OUTER JOIN until you regenerate and apply migrations.
 
 ## 1.2.3 (2026-12-21)
 

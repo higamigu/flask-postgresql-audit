@@ -366,6 +366,12 @@ logged). `init_app()` opens a database connection even when `default_schema=` is
 given, so startup can wait for libpq's connect timeout if the database host is
 unreachable.
 
+Starting with 1.3.0, `jsonb_subtract_verbose` is evaluated by truthiness;
+passing `False` leaves the default mode. If you previously passed `False` and
+relied on verbose mode, pass `True` and regenerate and apply migrations so the
+deployed `jsonb_subtract()` and `jsonb_diff()` functions keep the FULL OUTER
+JOIN.
+
 The old exclusion constraint allowed the same `native_transaction_id` to appear
 more than once when the rows were over an hour apart. This can happen after
 restoring a dump into a new cluster, which resets the transaction counter. The
