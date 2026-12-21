@@ -3,7 +3,13 @@ import logging
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.exc import DataError, IntegrityError, OperationalError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    Session,
+    mapped_column,
+    relationship,
+)
 
 from flask_postgresql_audit import Audit, core
 from flask_postgresql_audit.core import is_session_modified
@@ -162,6 +168,24 @@ class TestSessionModified:
 
 
 class TestNoBackrefCollection:
+    def test_passive_deletes_all_skips_cascade_tracking(self):
+        class Base(DeclarativeBase):
+            pass
+
+        class PassiveFolder(Base):
+            __tablename__ = "passive_folder"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            files: Mapped[list["PassiveFile"]] = relationship(passive_deletes="all")
+
+        class PassiveFile(Base, Audit):
+            __tablename__ = "passive_file"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            folder_id: Mapped[int | None] = mapped_column(
+                sa.ForeignKey("passive_folder.id")
+            )
+
+        assert core._has_audited_delete_cascade(PassiveFolder(id=1)) is False
+
     def test_non_audited_parent_collection_change_gets_transaction(self, audit_getters):
         with Session(db.engine) as session:
             folder = Folder(name="no-backref-folder")
@@ -607,6 +631,46 @@ class TestAuditDisable:
         finally:
             cleanup_audited_row(Article, existing_id)
             cleanup_audited_row(Article, disabled_id)
+
+    def test_rollback_inside_disable_does_not_start_transaction(self, audit_getters):
+        with Session(db.engine) as session, audit.disable(session):
+            session.execute(sa.text("SELECT 1"))
+            session.rollback()
+            assert not session.in_transaction()
+
+    def test_begin_after_rollback_inside_disable(self, audit_getters):
+        row_id = 880085
+        try:
+            with Session(db.engine) as session, audit.disable(session):
+                session.rollback()
+                with session.begin():
+                    session.add(Article(id=row_id, name="begin-after-rollback"))
+
+            with Session(db.engine) as session:
+                assert session.get(Article, row_id) is not None
+                activities = session.scalars(
+                    sa.select(audit.Activity).where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key == [str(row_id)],
+                    )
+                ).all()
+                assert activities == []
+        finally:
+            cleanup_audited_row(Article, row_id)
+
+    def test_write_after_rollback_and_disable_exit_is_audited(self, audit_getters):
+        row_id = 880086
+        try:
+            with Session(db.engine) as session, audit.disable(session):
+                session.rollback()
+
+            with Session(db.engine) as session:
+                session.add(Article(id=row_id, name="after-rollback-disable"))
+                session.commit()
+
+            assert_activity_has_transaction(Article, row_id)
+        finally:
+            cleanup_audited_row(Article, row_id)
 
     def test_failed_transaction_does_not_block_other_connections(self, audit_getters):
         row_id = 880031

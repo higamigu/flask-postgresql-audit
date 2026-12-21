@@ -151,10 +151,10 @@ def _resolve_session(
 def _relationship_affects_audit(
     prop: orm.RelationshipProperty[t.Any], mapper: orm.Mapper[t.Any]
 ) -> bool:
-    if prop.direction in (ONETOMANY, MANYTOMANY) and issubclass(
-        prop.mapper.class_, Audit
-    ):
-        return True
+    if prop.viewonly:
+        return False
+    if prop.direction is ONETOMANY:
+        return issubclass(prop.mapper.class_, Audit)
     if prop.direction is MANYTOMANY and prop.secondary is not None:
         return any(
             m.local_table is prop.secondary and issubclass(m.class_, Audit)
@@ -389,7 +389,11 @@ class PostgreSQLAudit:
             self._disable_connection(connection, session)
 
     def receive_after_soft_rollback(self, session: orm.Session, transaction):
-        if not self._is_enabled_for_session(session) and session.is_active:
+        if (
+            not self._is_enabled_for_session(session)
+            and session.in_transaction()
+            and session.is_active
+        ):
             self._disable_connection(session.connection(), session)
 
     def insert_transaction(self, session: orm.Session):
