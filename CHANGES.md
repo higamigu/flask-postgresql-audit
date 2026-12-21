@@ -3,6 +3,10 @@
 Here you can see the full list of changes between each Flask-PostgreSQL-Audit
 release.
 
+## Unreleased
+
+-   Order generated migration operations by dependency across upgrades and downgrades: drop audit triggers before tables, create or replace audit functions and triggers after tables, only reorder `flask_postgresql_audit` entities and `PGTrigger`s, and stop dropping schemas with `CASCADE`. Document `reorder_migration_ops` in the main README Usage section.
+
 ## 1.2.3 (2026-12-21)
 
 -   Ignore empty or invalid client addresses instead of letting PostgreSQL's `INET` parser abort the application's write; invalid values are logged and stored as `NULL`.

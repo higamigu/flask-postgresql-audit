@@ -81,6 +81,28 @@ article = Article(name="Some article")
 db.session.add(article)
 db.session.commit()
 ```
+Before generating migrations, wire `reorder_migration_ops` and
+`chain_revision_directives` into `alembic/env.py` so schema creation, tables,
+audit functions and triggers are emitted in dependency order:
+
+``` python
+from flask_postgresql_audit.alembic import (
+    chain_revision_directives,
+    reorder_migration_ops,
+)
+
+# Inside run_migrations_online():
+context.configure(
+    connection=connection,
+    target_metadata=target_metadata,
+    include_schemas=True,  # needed when using a custom schema_name
+    process_revision_directives=chain_revision_directives(
+        reorder_migration_ops,
+        process_revision_directives,
+    ),
+)
+```
+
 Then generate migration file
 ```
 flask db migrate -m "pg audit initial migration"
@@ -286,26 +308,8 @@ The `fetch_activity()` method works with:
 
 ### Migration dependency or trigger ordering issues?
 
-If Alembic migration generation creates triggers before tables or schema dependencies:
-
-Use `reorder_migration_ops` and `chain_revision_directives` in `alembic/env.py`:
-
-```python
-from flask_postgresql_audit.alembic import (
-    chain_revision_directives,
-    reorder_migration_ops,
-)
-
-context.configure(
-    connection=connection,
-    target_metadata=target_metadata,
-    include_schemas=True,
-    process_revision_directives=chain_revision_directives(
-        reorder_migration_ops,
-        process_revision_directives,
-    ),
-)
-```
+Make sure `reorder_migration_ops` and `chain_revision_directives` are wired
+into `alembic/env.py` as shown in [Usage](#usage).
 
 `reorder_migration_ops` also adds the required `USING` clauses when
 `native_transaction_id` is migrated between `bigint` and `xid8`. When the

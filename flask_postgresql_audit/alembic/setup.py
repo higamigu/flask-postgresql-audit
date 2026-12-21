@@ -6,13 +6,16 @@ from alembic.autogenerate.api import AutogenContext
 from alembic.operations import ops
 from alembic.operations.ops import MigrationScript
 from alembic.util import DispatchPriority
+from alembic_utils.pg_function import PGFunction
+from alembic_utils.pg_trigger import PGTrigger
 from alembic_utils.replaceable_entity import register_entities, registry
-from alembic_utils.reversible_op import CreateOp
+from alembic_utils.reversible_op import CreateOp, DropOp, ReplaceOp, RevertOp
 from sqlalchemy import Connection, text
 from sqlalchemy.orm import Session
 
 from . import entities
 from .constraint import legacy_constraint_op
+from .entities import AUDIT_ENTITY_MARKER, AUDIT_FUNCTION_SIGNATURES
 from .schema import SchemaCreate, SchemaDrop
 from .xid8 import apply_xid8_type_changes, register_xid8_type
 
@@ -76,57 +79,72 @@ def setup_db(audit: "PostgreSQLAudit"):
             ):
                 upgrade_ops.ops.append(constraint_op)
 
+            blind_cache = {}
             for ent in audit.pg_audit_entities:
-                if op := get_blind_migration_op(ent, connection):
+                if op := get_blind_migration_op(ent, connection, blind_cache):
                     _hide_registry_entity(ent)
                     upgrade_ops.ops.append(op)
 
 
+def _is_audit_entity(target: object) -> bool:
+    if isinstance(target, PGTrigger):
+        return True
+    if bool(getattr(target, AUDIT_ENTITY_MARKER, False)):
+        return True
+    return (
+        isinstance(target, PGFunction) and target.signature in AUDIT_FUNCTION_SIGNATURES
+    )
+
+
+def _operation_bucket(op: ops.MigrateOperation) -> int:
+    """Return the dependency bucket for an operation.
+
+    Both upgrade and downgrade operation lists are ordered the same way:
+    schema creation, trigger drops, table and other schema operations,
+    audit function creation/replacement, audit trigger creation/replacement,
+    audit function drops, schema drops.
+    """
+    if isinstance(op, SchemaCreate):
+        return 0
+    if isinstance(op, SchemaDrop):
+        return 6
+
+    target = getattr(op, "target", None)
+    is_audit_target = _is_audit_entity(target)
+    is_trigger = isinstance(target, PGTrigger)
+
+    if isinstance(op, DropOp) and is_audit_target:
+        return 1 if is_trigger else 5
+    if isinstance(op, (CreateOp, ReplaceOp, RevertOp)) and is_audit_target:
+        return 4 if is_trigger else 3
+    return 2
+
+
+def _reorder_ops(operation_list: list[ops.MigrateOperation]):
+    return sorted(operation_list, key=_operation_bucket)
+
+
 def reorder_migration_ops(context, revision, directives: list[MigrationScript]):
     """
-    Alembic directive listener that reorders upgrade operations into correct
-    dependency order:
+    Alembic directive listener that reorders operations into dependency order:
     1. Schema creation
-    2. Tables, indexes, foreign keys, etc.
-    3. Triggers & Replaceable audit entities
+    2. Trigger drops, before their tables are dropped
+    3. Table, index, constraint and unrelated entity operations
+    4. Audit functions, then audit triggers
+    5. Audit function drops
+    6. Schema drops
     """
     apply_xid8_type_changes(directives)
 
     for directive in directives:
-        if not hasattr(directive, "upgrade_ops") or directive.upgrade_ops is None:
-            continue
-
-        upgrade_ops = directive.upgrade_ops.ops
-
-        schema_ops = []
-        trigger_ops = []
-        other_ops = []
-
-        for op in upgrade_ops:
-            if isinstance(op, SchemaCreate):
-                schema_ops.append(op)
-            elif isinstance(op, CreateOp):
-                trigger_ops.append(op)
-            else:
-                other_ops.append(op)
-
-        # Reassemble the ops sequence in strict dependency order
-        directive.upgrade_ops.ops = schema_ops + other_ops + trigger_ops
+        if hasattr(directive, "upgrade_ops") and directive.upgrade_ops is not None:
+            directive.upgrade_ops.ops = _reorder_ops(list(directive.upgrade_ops.ops))
 
         if hasattr(directive, "downgrade_ops") and directive.downgrade_ops is not None:
-            downgrade_ops = directive.downgrade_ops.ops
-            d_schema_ops = []
-            d_trigger_ops = []
-            d_other_ops = []
-            for op in downgrade_ops:
-                target = getattr(op, "target", None)
-                if isinstance(op, SchemaDrop):
-                    d_schema_ops.append(op)
-                elif target is not None:
-                    d_trigger_ops.append(op)
-                else:
-                    d_other_ops.append(op)
-            directive.downgrade_ops.ops = d_trigger_ops + d_other_ops + d_schema_ops
+            directive.downgrade_ops.ops = _reorder_ops(
+                list(directive.downgrade_ops.ops)
+            )
+
 
     restore_blind_entities()
 
@@ -169,9 +187,20 @@ def register_triggers(audit: "PostgreSQLAudit"):
         audit.pg_audit_entities.add(entities.trigger_delete_factory(**ctx))
 
 
-def get_blind_migration_op(entity: "ReplaceableEntity", connection: Connection):
-    session = Session(bind=connection)
-    db_ents: list[ReplaceableEntity] = entity.from_database(session, entity.schema)
+def get_blind_migration_op(
+    entity: "ReplaceableEntity",
+    connection: Connection,
+    cache: dict[tuple[type, str], list["ReplaceableEntity"]] | None = None,
+):
+    if cache is None:
+        cache = {}
+
+    key = (type(entity), entity.schema)
+    db_ents = cache.get(key)
+    if db_ents is None:
+        session = Session(bind=connection)
+        db_ents = entity.from_database(session, entity.schema)
+        cache[key] = db_ents
 
     for db_ent in db_ents:
         if entity.identity == db_ent.identity:

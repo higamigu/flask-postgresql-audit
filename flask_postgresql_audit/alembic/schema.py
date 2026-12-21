@@ -41,7 +41,7 @@ def create_schema(operations: Operations, operation: SchemaCreate):
 
 @Operations.implementation_for(SchemaDrop)
 def drop_schema(operations: Operations, operation: SchemaDrop):
-    stmt = f'DROP SCHEMA "{operation.schema_name}" CASCADE;'
+    stmt = f'DROP SCHEMA "{operation.schema_name}";'
     operations.execute(text(stmt))
 
 
