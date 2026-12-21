@@ -19,12 +19,15 @@ from flask_postgresql_audit.core import is_session_modified
 
 from .app import (
     Article,
+    CascadeChild,
+    CascadeParent,
     CompositeKeyArticle,
     Counter,
     File,
     Folder,
     JtiChild,
     JtiParent,
+    NullifyChild,
     PublicThing,
     RenamedPkChild,
     StringKeyArticle,
@@ -49,9 +52,10 @@ def cleanup_audited_row(model_cls: type[Audit], row_id: int) -> None:
     schema_name = model_table.schema or "public"
     row_key = [str(row_id)]
 
-    with Session(db.engine) as session:
-        session.execute(sa.delete(model_table).where(model_table.c.id == row_id))
-        rows = session.execute(
+    with db.engine.begin() as connection:
+        connection.execute(sa.text("SET LOCAL flask_pga.enable_audit = 'false'"))
+        connection.execute(sa.delete(model_table).where(model_table.c.id == row_id))
+        rows = connection.execute(
             sa.select(activity.c.id, activity.c.transaction_id).where(
                 activity.c.schema_name == schema_name,
                 activity.c.table_name == model_cls.__tablename__,
@@ -59,16 +63,17 @@ def cleanup_audited_row(model_cls: type[Audit], row_id: int) -> None:
             )
         ).all()
         if rows:
-            session.execute(
+            connection.execute(
                 sa.delete(activity).where(activity.c.id.in_([row.id for row in rows]))
             )
         tx_ids = {row.transaction_id for row in rows if row.transaction_id is not None}
         if tx_ids:
-            session.execute(
+            connection.execute(
                 sa.delete(activity).where(activity.c.transaction_id.in_(tx_ids))
             )
-            session.execute(sa.delete(transaction).where(transaction.c.id.in_(tx_ids)))
-        session.commit()
+            connection.execute(
+                sa.delete(transaction).where(transaction.c.id.in_(tx_ids))
+            )
 
 
 def assert_activity_has_transaction(model_cls: type[Audit], row_id: int) -> None:
@@ -354,6 +359,185 @@ class TestNoBackrefCollection:
                     sa.delete(Folder.__table__).where(Folder.id == folder_id)
                 )
                 session.commit()
+
+
+class TestRawAndCascadeAttribution:
+    def test_session_raw_sql_statements_keep_attribution(self, audit_getters):
+        row_id = 882001
+        try:
+            with Session(db.engine) as session:
+                session.execute(
+                    sa.text("INSERT INTO article (id, name) VALUES (:id, :name)"),
+                    {"id": row_id, "name": "raw-insert"},
+                )
+                session.commit()
+            with Session(db.engine) as session:
+                session.execute(
+                    sa.text("UPDATE article SET name = :name WHERE id = :id"),
+                    {"id": row_id, "name": "raw-update"},
+                )
+                session.commit()
+            with Session(db.engine) as session:
+                session.execute(
+                    sa.text("DELETE FROM article WHERE id = :id"),
+                    {"id": row_id},
+                )
+                session.commit()
+
+            with Session(db.engine) as session:
+                activities = session.scalars(
+                    sa.select(audit.Activity)
+                    .where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key == [str(row_id)],
+                    )
+                    .order_by(audit.Activity.id)
+                ).all()
+                assert [activity.verb for activity in activities] == [
+                    "insert",
+                    "update",
+                    "delete",
+                ]
+                for activity in activities:
+                    assert activity.transaction_id is not None
+                    transaction = session.get(
+                        audit.Transaction, activity.transaction_id
+                    )
+                    assert transaction is not None
+                    assert transaction.actor_id == "test_actor"
+                    assert str(transaction.client_addr) == "127.0.0.1"
+        finally:
+            cleanup_audited_row(Article, row_id)
+
+    def test_core_connection_raw_sql_gets_placeholder_transaction(self):
+        row_id = 882002
+        try:
+            with db.engine.begin() as connection:
+                connection.execute(
+                    sa.text("INSERT INTO article (id, name) VALUES (:id, :name)"),
+                    {"id": row_id, "name": "raw-core"},
+                )
+
+            with Session(db.engine) as session:
+                activity = session.scalars(
+                    sa.select(audit.Activity).where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key == [str(row_id)],
+                    )
+                ).one()
+                assert activity.transaction_id is not None
+                transaction = session.get(audit.Transaction, activity.transaction_id)
+                assert transaction is not None
+                assert transaction.actor_id is None
+                assert transaction.client_addr is None
+        finally:
+            cleanup_audited_row(Article, row_id)
+
+    def test_orm_delete_non_audited_parent_cascade_keeps_attribution(
+        self, audit_getters
+    ):
+        parent_id = 883001
+        cascade_id = 883011
+        nullify_id = 883012
+        try:
+            with Session(db.engine) as session:
+                session.add(CascadeParent(id=parent_id, name="parent"))
+                session.flush()
+                session.add_all(
+                    [
+                        CascadeChild(
+                            id=cascade_id, parent_id=parent_id, name="cascade"
+                        ),
+                        NullifyChild(
+                            id=nullify_id, parent_id=parent_id, name="nullify"
+                        ),
+                    ]
+                )
+                session.commit()
+
+            with Session(db.engine) as session:
+                parent = session.get(CascadeParent, parent_id)
+                assert parent is not None
+                session.delete(parent)
+                session.commit()
+
+            with Session(db.engine) as session:
+                for model, row_id, expected_verb in (
+                    (CascadeChild, cascade_id, "delete"),
+                    (NullifyChild, nullify_id, "update"),
+                ):
+                    activities = session.scalars(
+                        sa.select(audit.Activity)
+                        .where(
+                            audit.Activity.table_name == model.__tablename__,
+                            audit.Activity.row_key == [str(row_id)],
+                        )
+                        .order_by(audit.Activity.id)
+                    ).all()
+                    assert activities[-1].verb == expected_verb
+                    for activity in activities:
+                        assert activity.transaction_id is not None
+                        transaction = session.get(
+                            audit.Transaction, activity.transaction_id
+                        )
+                        assert transaction is not None
+                        assert transaction.actor_id == "test_actor"
+                        assert str(transaction.client_addr) == "127.0.0.1"
+        finally:
+            cleanup_audited_row(CascadeChild, cascade_id)
+            cleanup_audited_row(NullifyChild, nullify_id)
+
+    def test_core_delete_non_audited_parent_cascade_gets_placeholder(self):
+        parent_id = 884001
+        cascade_id = 884011
+        nullify_id = 884012
+        try:
+            with Session(db.engine) as session:
+                session.add(CascadeParent(id=parent_id, name="parent"))
+                session.flush()
+                session.add_all(
+                    [
+                        CascadeChild(
+                            id=cascade_id, parent_id=parent_id, name="cascade"
+                        ),
+                        NullifyChild(
+                            id=nullify_id, parent_id=parent_id, name="nullify"
+                        ),
+                    ]
+                )
+                session.commit()
+
+            with db.engine.begin() as connection:
+                connection.execute(
+                    sa.text("DELETE FROM cascade_parent WHERE id = :id"),
+                    {"id": parent_id},
+                )
+
+            with Session(db.engine) as session:
+                for model, row_id, expected_verb in (
+                    (CascadeChild, cascade_id, "delete"),
+                    (NullifyChild, nullify_id, "update"),
+                ):
+                    activity = session.scalars(
+                        sa.select(audit.Activity)
+                        .where(
+                            audit.Activity.table_name == model.__tablename__,
+                            audit.Activity.row_key == [str(row_id)],
+                        )
+                        .order_by(audit.Activity.id.desc())
+                    ).first()
+                    assert activity is not None
+                    assert activity.verb == expected_verb
+                    assert activity.transaction_id is not None
+                    transaction = session.get(
+                        audit.Transaction, activity.transaction_id
+                    )
+                    assert transaction is not None
+                    assert transaction.actor_id is None
+                    assert transaction.client_addr is None
+        finally:
+            cleanup_audited_row(CascadeChild, cascade_id)
+            cleanup_audited_row(NullifyChild, nullify_id)
 
 
 class TestNewRowsWithoutTrackedChanges:

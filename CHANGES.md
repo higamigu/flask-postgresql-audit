@@ -22,6 +22,8 @@ release.
 -   Make `fetch_activity()` compute row keys from instance identity so newly flushed, detached, expired and deleted instances work; append `schema_name`, `row_key` and `transaction_id` as additional columns at the end of its projection, and raise `TypeError` for strings, bytes, non-`Audit` models/instances, or invalid sequences.
 -   Include inherited-table activity when `fetch_activity()` is called with a joined-table subclass model or instance, matching each table's row key and schema; base-class queries keep returning only the base table's activity.
 -   Validate `__audit_args__` when registering audit triggers and checking modifications: reject unsupported keys, require `exclude` to be a non-string iterable of strings, and verify every excluded name is a database column on the audited model or an inherited table, raising `ImproperlyConfigured` instead of silently auditing sensitive columns. Column checks also run before autogenerate and audited ORM writes, with a note to regenerate migrations after fixing `exclude`.
+-   Create `pga_transaction` rows for all Session writes, including raw DML executed through `session.execute()`, so actor and client address attribution are preserved; writes through Core connections or other database clients get a placeholder `pga_transaction` row from the audit trigger with `actor_id` and `client_addr` set to `NULL` instead of a `NULL` `transaction_id`.
+-   Preserve transaction attribution for database-level `ON DELETE CASCADE` and `SET NULL` changes on audited child tables of non-audited parents, using Session transaction rows for ORM deletes and placeholder rows for Core/database-client deletes.
 
 ## 1.2.3 (2026-12-21)
 
