@@ -177,6 +177,15 @@ audit = PostgreSQLAudit(schema_name="audit")
 
 ...
 ```
+Quote schema names that need it (for example mixed-case or hyphenated names) as
+normal PostgreSQL identifiers; embedded double quotes in `schema_name` are not
+supported.
+
+When `schema_name` is omitted, `init_app()` resolves the default schema from
+`current_schema()` using the default engine's `search_path` (falling back to
+`public`). Models without an explicit `__table_args__["schema"]` use the same
+resolved default schema for triggers and `fetch_activity()`.
+
 And then you need to tell alembic to track other than `public` schema by adding following line in `alembic/env.py`
 ``` python
 ...

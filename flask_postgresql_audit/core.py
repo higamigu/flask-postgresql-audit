@@ -16,6 +16,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, PendingRollbackError, SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm.interfaces import MANYTOMANY, ONETOMANY
+from sqlalchemy.sql.elements import quoted_name
 from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.util import OrderedSet, WeakSequence
 
@@ -143,10 +144,6 @@ def get_audit_models(registry: orm.registry):
 def _qualified_table_name(table: sa.Table) -> str:
     parts = [table.name] if not table.schema else [table.schema, table.name]
     return ".".join(f'"{str(part).replace(chr(34), chr(34) * 2)}"' for part in parts)
-
-
-def _table_schema(table: sa.Table) -> str:
-    return table.schema or "public"
 
 
 def _audit_properties_for(
@@ -479,10 +476,17 @@ class PostgreSQLAudit:
         actor_id_getter: t.Callable[[], t.Any] = _default_actor_id,
         client_address_getter: t.Callable[[], t.Any] = _default_client_addr,
         schema_name: str | None = None,
+        default_schema: str | None = None,
         **kw,
     ):
+        if schema_name is not None and '"' in schema_name:
+            raise ValueError(
+                "schema_name cannot contain embedded double quotes because "
+                "alembic_utils cannot safely represent them"
+            )
         self._actor_cls = actor_cls
         self.schema_name = schema_name
+        self._default_schema_override = default_schema
 
         self.get_actor_id = actor_id_getter
         self.get_client_addr = client_address_getter
@@ -493,24 +497,36 @@ class PostgreSQLAudit:
         self._resolved_default_schema: str | None = None
 
     def _fetch_default_schema(self, app: Flask, db: SQLAlchemy) -> str | None:
+        if self._default_schema_override is not None:
+            return self._default_schema_override
         try:
             with app.app_context(), db.engine.connect() as connection:
                 schema = connection.scalar(sa.text("SELECT current_schema()"))
+                connection.detach()
         except (SQLAlchemyError, OSError, RuntimeError) as exc:
-            logger.debug("Could not resolve current_schema(); using public: %s", exc)
+            logger.warning(
+                "Could not resolve current_schema(); using public as the "
+                "default schema: %s",
+                exc,
+            )
             return None
         if isinstance(schema, str) and schema:
             return schema
+        logger.warning(
+            "current_schema() returned no schema; using public as the default schema"
+        )
         return None
 
     def _resolve_default_schema(self) -> str:
         if self._resolved_default_schema is not None:
             return self._resolved_default_schema
+        if self._default_schema_override is not None:
+            self._resolved_default_schema = self._default_schema_override
+            return self._resolved_default_schema
         if self._app is not None and self._db is not None:
             schema = self._fetch_default_schema(self._app, self._db)
-            if schema is not None:
-                self._resolved_default_schema = schema
-                return schema
+            self._resolved_default_schema = schema or "public"
+            return self._resolved_default_schema
         return "public"
 
     def _audit_schema_name(self) -> str:
@@ -529,7 +545,7 @@ class PostgreSQLAudit:
             "activity_id_seq_literal": quote_sql_literal(
                 f"{schema_prefix}pga_activity_id_seq"
             ),
-            "revoke_cmd": f"REVOKE ALL ON {schema_prefix}activity FROM public;",
+            "revoke_cmd": f"REVOKE ALL ON {schema_prefix}pga_activity FROM public;",
         }
         if "jsonb_subtract_verbose" in self.options:
             ctx["jsonb_subtract_join_type"] = "FULL"
@@ -537,8 +553,9 @@ class PostgreSQLAudit:
 
     @property
     def func(self) -> "_FunctionGenerator":
-        if self.schema_name and self.schema_name != "public":
-            return getattr(sa.func, self.schema_name)
+        schema_name = self._audit_schema_name()
+        if schema_name and schema_name != "public":
+            return getattr(sa.func, quoted_name(schema_name, True))
         return sa.func
 
     def _disable_connection(
@@ -709,11 +726,11 @@ class PostgreSQLAudit:
 
     def init_app(self, app: Flask, db: SQLAlchemy, **kwargs):
         base: type[orm.DeclarativeBase] = db.Model  # type: ignore
-        default_schema = None
-        if self.schema_name is None:
-            default_schema = (
-                self._resolved_default_schema or self._fetch_default_schema(app, db)
-            )
+        default_schema = (
+            self._resolved_default_schema
+            or self._default_schema_override
+            or self._fetch_default_schema(app, db)
+        )
         requested_schema = self.schema_name or default_schema or "public"
 
         state = _database_states.get(db)
@@ -741,8 +758,7 @@ class PostgreSQLAudit:
         self.Base = base
         self._app = app
         self._db = db
-        if default_schema is not None:
-            self._resolved_default_schema = default_schema
+        self._resolved_default_schema = default_schema or "public"
         if state is not None:
             if state.audit is not self:
                 old_audit = state.audit
