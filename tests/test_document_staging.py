@@ -1,8 +1,40 @@
 import pytest
+import sqlalchemy as sa
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.orm import Mapped, mapped_column
 
-from flask_postgresql_audit.extensions.document_staging import Docstatus
+from flask_postgresql_audit.extensions.document_staging import (
+    Docstatus,
+    DocumentStaging,
+)
 
 from .app import Document, db
+
+
+class TestDocumentStagingExplicitRevision:
+    def test_explicit_revision_column_maps(self):
+        local_db = SQLAlchemy()
+
+        class ExplicitRevisionDocument(
+            local_db.Model,  # ty: ignore[unsupported-base]
+            DocumentStaging,
+        ):
+            __tablename__ = "explicit_revision_document"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            title: Mapped[str]
+            revision_id: Mapped[int | None] = mapped_column(
+                index=True, comment="revision link"
+            )
+
+        column = ExplicitRevisionDocument.__table__.c["revision_id"]
+        assert column.index is True
+        assert column.comment == "revision link"
+        fk_names = [
+            constraint.name
+            for constraint in ExplicitRevisionDocument.__table__.constraints
+            if isinstance(constraint, sa.ForeignKeyConstraint)
+        ]
+        assert fk_names == ["explicit_revision_document_revision_fkey"]
 
 
 @pytest.mark.usefixtures("test_client")
