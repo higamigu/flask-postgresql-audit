@@ -552,6 +552,98 @@ class TestRawAndCascadeAttribution:
         finally:
             engine.dispose()
 
+    def test_unbound_session_for_other_sqlite_bind_is_untouched(self):
+        engine = sa.create_engine("sqlite://")
+
+        class Base(DeclarativeBase):
+            pass
+
+        class Note(Base):
+            __tablename__ = "unbound_sqlite_note"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            name: Mapped[str | None]
+
+        Base.metadata.create_all(engine)
+        try:
+            with Session(binds={Note: engine}) as session:
+                session.add(Note(id=1, name="before"))
+                session.flush()
+                session.execute(
+                    sa.update(Note).where(Note.id == 1).values(name="after")
+                )
+                session.commit()
+
+            with engine.connect() as connection:
+                assert (
+                    connection.scalar(
+                        sa.text("SELECT name FROM unbound_sqlite_note WHERE id = 1")
+                    )
+                    == "after"
+                )
+        finally:
+            engine.dispose()
+
+    def test_mixed_bind_session_audits_only_main_postgres_bind(self, audit_getters):
+        sqlite_engine = sa.create_engine("sqlite://")
+
+        class OtherBase(DeclarativeBase):
+            pass
+
+        class OtherNote(OtherBase):
+            __tablename__ = "mixed_bind_sqlite_note"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            name: Mapped[str | None]
+
+        OtherBase.metadata.create_all(sqlite_engine)
+        row_id = 889001
+        try:
+            with Session(
+                binds={
+                    audit.Transaction: db.engine,
+                    Article: db.engine,
+                    OtherNote: sqlite_engine,
+                }
+            ) as session:
+                session.add(OtherNote(id=1, name="other"))
+                session.commit()
+
+                with db.engine.connect() as connection:
+                    count_before = connection.scalar(
+                        sa.select(sa.func.count()).select_from(
+                            audit.Transaction.__table__
+                        )
+                    )
+                assert count_before is not None
+
+                session.add(Article(id=row_id, name="mixed-main"))
+                session.commit()
+
+            with db.engine.connect() as connection:
+                count_after = connection.scalar(
+                    sa.select(sa.func.count()).select_from(audit.Transaction.__table__)
+                )
+            assert count_after == count_before + 1
+
+            with Session(db.engine) as session:
+                activity = session.scalars(
+                    sa.select(audit.Activity).where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key == [str(row_id)],
+                    )
+                ).one()
+                assert activity.transaction_id is not None
+                transaction = session.get(audit.Transaction, activity.transaction_id)
+                assert transaction is not None
+                assert transaction.actor_id == "test_actor"
+                assert str(transaction.client_addr) == "127.0.0.1"
+        finally:
+            cleanup_audited_row(Article, row_id)
+            sqlite_engine.dispose()
+
+    def test_deeply_nested_cte_scanner_fails_safe(self):
+        sql = "WITH x AS (" * 1200 + "SELECT 1" + ")" * 1200 + " SELECT 1"
+        assert core._is_dml_statement(sa.text(sql)) is True
+
     def test_old_transaction_row_is_not_reused_or_overwritten(self, audit_getters):
         core_id = 888001
         session_id = 888002
