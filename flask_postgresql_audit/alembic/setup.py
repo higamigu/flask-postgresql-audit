@@ -12,7 +12,11 @@ from alembic.operations.ops import MigrationScript
 from alembic.util import DispatchPriority
 from alembic_utils.pg_function import PGFunction
 from alembic_utils.pg_trigger import PGTrigger
-from alembic_utils.replaceable_entity import register_entities, registry
+from alembic_utils.replaceable_entity import (
+    ReplaceableEntity,
+    register_entities,
+    registry,
+)
 from alembic_utils.reversible_op import CreateOp, DropOp, ReplaceOp, RevertOp
 from sqlalchemy import Connection, MetaData, text
 from sqlalchemy.orm import Mapper, Session
@@ -26,8 +30,6 @@ from .schema import SchemaCreate, SchemaDrop
 from .xid8 import XID8AlterColumnOp, apply_xid8_type_changes, register_xid8_type
 
 if TYPE_CHECKING:
-    from alembic_utils.replaceable_entity import ReplaceableEntity
-
     from ..core import Audit, PostgreSQLAudit
 
 
@@ -208,6 +210,20 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
     return sorted(operation_list, key=_operation_bucket)
 
 
+def _sanitize_entity_variable_names(container: ops.OpContainer) -> None:
+    for op in container.ops:
+        if isinstance(op, ops.OpContainer):
+            _sanitize_entity_variable_names(op)
+            continue
+        target = getattr(op, "target", None)
+        if not isinstance(target, ReplaceableEntity):
+            continue
+        entities.apply_safe_variable_name(target)
+        version_to_replace = getattr(target, "_version_to_replace", None)
+        if isinstance(version_to_replace, ReplaceableEntity):
+            entities.apply_safe_variable_name(version_to_replace)
+
+
 def _op_uses_xid8(op: ops.MigrateOperation) -> bool:
     if isinstance(op, XID8AlterColumnOp):
         return True
@@ -264,9 +280,11 @@ def reorder_migration_ops(context, revision, directives: list[MigrationScript]):
 
     for directive in directives:
         if hasattr(directive, "upgrade_ops") and directive.upgrade_ops is not None:
+            _sanitize_entity_variable_names(directive.upgrade_ops)
             directive.upgrade_ops.ops = _reorder_ops(list(directive.upgrade_ops.ops))
 
         if hasattr(directive, "downgrade_ops") and directive.downgrade_ops is not None:
+            _sanitize_entity_variable_names(directive.downgrade_ops)
             directive.downgrade_ops.ops = _reorder_ops(
                 list(directive.downgrade_ops.ops)
             )

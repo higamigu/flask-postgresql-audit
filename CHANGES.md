@@ -13,7 +13,7 @@ release.
 -   Configure joined-table inherited audit column properties on each mapper without replacing inherited ORM attributes or emitting `SADeprecationWarning`.
 -   Discover `Audit` models defined after `init_app()` (including single-table subclasses and non-public table schemas) and configure their schema metadata, deferred audit properties, triggers and Alembic entities automatically.
 -   Quote schema and table identifiers and PostgreSQL array literals across templates, audit entities, schema DDL and revoke statements, and quote sequence names inside `nextval()`, so mixed-case, hyphenated and reserved schema names work. Schema names containing embedded double quotes are rejected because alembic_utils cannot represent them safely.
--   Resolve the default PostgreSQL schema with `current_schema()` for models without an explicit table schema in audit metadata, trigger registration and `fetch_activity()` instead of assuming `public`. When `schema_name` is `None`, audit functions and tables use the default schema resolved at `init_app()` from the default engine's `search_path` (falling back to `public`).
+-   Resolve the default PostgreSQL schema with `current_schema()` for models without an explicit table schema in audit metadata, trigger registration and `fetch_activity()` instead of assuming `public`. When `schema_name` is `None`, audit functions and tables use the default schema resolved at `init_app()` from the default engine's `search_path` (falling back to `public`); pass `default_schema="public"` (or set `schema_name="public"`) to keep the previous placement.
 
 ## 1.2.3 (2026-12-21)
 

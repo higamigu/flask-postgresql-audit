@@ -26,15 +26,23 @@ def _safe_variable_name(entity) -> str:
     if isinstance(entity, PGTrigger):
         _, _, entity_name = entity.on_entity.lower().partition(".")
         entity_name = re.sub(r"\W", "_", entity_name)
-        return f"{schema_name}_{entity_name}_{object_name}"
-    return f"{schema_name}_{object_name}"
+        name = f"{schema_name}_{entity_name}_{object_name}"
+    else:
+        name = f"{schema_name}_{object_name}"
+    if name and name[0].isdigit():
+        name = f"_{name}"
+    return name
+
+
+def apply_safe_variable_name(entity):
+    entity.to_variable_name = lambda entity=entity: _safe_variable_name(entity)
+    return entity
 
 
 def _audit_entity(entity):
     """Mark entities created by this package so migration ops can recognize them."""
     setattr(entity, AUDIT_ENTITY_MARKER, True)
-    entity.to_variable_name = lambda entity=entity: _safe_variable_name(entity)
-    return entity
+    return apply_safe_variable_name(entity)
 
 
 def create_activity_factory(**context):

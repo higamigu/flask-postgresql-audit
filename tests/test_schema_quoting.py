@@ -74,7 +74,7 @@ class TestQuotedSchemaNames:
 
     def test_excluded_columns_array_literal(self):
         assert postgres_array_literal([]) == "'{}'"
-        assert postgres_array_literal(["secret"]) == "'{\"secret\"}'"
+        assert postgres_array_literal(["secret"]) == "'{secret}'"
         assert postgres_array_literal(["null", "NULL"]) == '\'{"null","NULL"}\''
         literal = postgres_array_literal(["weird name", 'a"b', "a'b", "a,b"])
         assert literal.startswith("'") and literal.endswith("'")
@@ -417,7 +417,9 @@ with context.begin_transaction():
 """
         )
 
-        def run_alembic(name: str) -> None:
+        def run_alembic(
+            name: str, *, rev_id: str = "1", message: str = "quoted schema"
+        ) -> None:
             config = Config(cfg_dir / "alembic.ini")
             config.set_main_option("script_location", str(cfg_dir))
             config.set_main_option(
@@ -430,8 +432,8 @@ with context.begin_transaction():
                     command.revision(
                         config,
                         autogenerate=True,
-                        rev_id="1",
-                        message="quoted schema",
+                        rev_id=rev_id,
+                        message=message,
                     )
                 elif name == "upgrade":
                     command.upgrade(config, "head")
@@ -455,6 +457,23 @@ with context.begin_transaction():
                 )
                 assert table_name in inspector.get_table_names(schema="public")
 
+                with local_db.engine.begin() as connection:
+                    connection.execute(
+                        sa.text(
+                            'CREATE OR REPLACE FUNCTION "Audit-Log".get_setting('
+                            "setting text, fallback text) RETURNS text AS $$ "
+                            "SELECT coalesce(nullif(current_setting(setting, 't'), "
+                            "''), fallback) || '' $$ LANGUAGE SQL"
+                        )
+                    )
+                run_alembic("revision", rev_id="2", message="change function")
+                generated_path = next((cfg_dir / "versions").glob("2_*.py"))
+                generated = generated_path.read_text()
+                compile(generated, str(generated_path), "exec")
+                assert "audit_log_get_setting" in generated
+                assert "audit-log_" not in generated
+
+                run_alembic("upgrade")
                 run_alembic("downgrade")
                 inspector = sa.inspect(local_db.engine)
                 assert schema not in inspector.get_schema_names()
