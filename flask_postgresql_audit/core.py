@@ -13,7 +13,7 @@ from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event, orm
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import DBAPIError, PendingRollbackError
+from sqlalchemy.exc import DBAPIError, PendingRollbackError, SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm.interfaces import MANYTOMANY, ONETOMANY
 from sqlalchemy.sql.functions import FunctionElement
@@ -26,7 +26,7 @@ from .alembic.setup import (
     unregister_entities,
 )
 from .models import activity_model_factory, transaction_model_factory
-from .utils import load_template
+from .utils import load_template, quote_identifier, quote_sql_literal
 
 logger = logging.getLogger(__name__)
 
@@ -244,7 +244,7 @@ def _on_mapper_instrument_class(mapper: orm.Mapper[t.Any], class_: type[t.Any]) 
     audit = _registry_audits.get(registry) if registry is not None else None
 
     if audit is not None:
-        class_.__audit_schema__ = audit.schema_name or "public"
+        class_.__audit_schema__ = audit._audit_schema_name()
         _install_audit_properties_early(mapper, class_)
         class_.__audit_configured__ = True
         audit._register_late_model(class_, mapper)
@@ -488,12 +488,49 @@ class PostgreSQLAudit:
         self.get_client_addr = client_address_getter
 
         self.options = kw
+        self._app: Flask | None = None
+        self._db: SQLAlchemy | None = None
+        self._resolved_default_schema: str | None = None
+
+    def _fetch_default_schema(self, app: Flask, db: SQLAlchemy) -> str | None:
+        try:
+            with app.app_context(), db.engine.connect() as connection:
+                schema = connection.scalar(sa.text("SELECT current_schema()"))
+        except (SQLAlchemyError, OSError, RuntimeError) as exc:
+            logger.debug("Could not resolve current_schema(); using public: %s", exc)
+            return None
+        if isinstance(schema, str) and schema:
+            return schema
+        return None
+
+    def _resolve_default_schema(self) -> str:
+        if self._resolved_default_schema is not None:
+            return self._resolved_default_schema
+        if self._app is not None and self._db is not None:
+            schema = self._fetch_default_schema(self._app, self._db)
+            if schema is not None:
+                self._resolved_default_schema = schema
+                return schema
+        return "public"
+
+    def _audit_schema_name(self) -> str:
+        return self.schema_name or self._resolve_default_schema()
+
+    def _resolve_table_schema(self, table: sa.Table) -> str:
+        return table.schema or self._resolve_default_schema()
 
     @property
     def context(self):
-        ctx = {"schema_name": self.schema_name or "public"}
-        ctx["schema_prefix"] = f"{ctx['schema_name']}."
-        ctx["revoke_cmd"] = f"REVOKE ALL ON {ctx['schema_prefix']}activity FROM public;"
+        schema_name = self._audit_schema_name()
+        schema_prefix = f"{quote_identifier(schema_name, schema=True)}."
+        ctx = {
+            "schema_name": schema_name,
+            "schema_prefix": schema_prefix,
+            "activity_id_seq_literal": quote_sql_literal(
+                f"{schema_prefix}pga_activity_id_seq"
+            ),
+            "revoke_cmd": f"REVOKE ALL ON {schema_prefix}activity FROM public;",
+        }
         if "jsonb_subtract_verbose" in self.options:
             ctx["jsonb_subtract_join_type"] = "FULL"
         return ctx
@@ -672,7 +709,12 @@ class PostgreSQLAudit:
 
     def init_app(self, app: Flask, db: SQLAlchemy, **kwargs):
         base: type[orm.DeclarativeBase] = db.Model  # type: ignore
-        requested_schema = self.schema_name or "public"
+        default_schema = None
+        if self.schema_name is None:
+            default_schema = (
+                self._resolved_default_schema or self._fetch_default_schema(app, db)
+            )
+        requested_schema = self.schema_name or default_schema or "public"
 
         state = _database_states.get(db)
         requested_actor = self._resolve_actor_cls(base)
@@ -697,6 +739,10 @@ class PostgreSQLAudit:
 
         self.pg_audit_enabled = True
         self.Base = base
+        self._app = app
+        self._db = db
+        if default_schema is not None:
+            self._resolved_default_schema = default_schema
         if state is not None:
             if state.audit is not self:
                 old_audit = state.audit
@@ -739,7 +785,7 @@ class PostgreSQLAudit:
 
         self.pg_audit_classes = get_audit_models(self.Base.registry)
         _registry_audits[self.Base.registry] = self
-        inject_model_metadata(self.pg_audit_classes, schema=requested_schema)
+        inject_model_metadata(self.pg_audit_classes, schema=self._audit_schema_name())
         for mapper in sorted(
             self.Base.registry.mappers,
             key=lambda m: len(list(m.iterate_to_root())),
@@ -796,7 +842,7 @@ class PostgreSQLAudit:
             table = class_.__table__
             stmt = stmt.filter(
                 self.Activity.table_name == table.name,
-                self.Activity.schema_name == _table_schema(table),
+                self.Activity.schema_name == self._resolve_table_schema(table),
             )
 
         else:
@@ -818,7 +864,8 @@ class PostgreSQLAudit:
                     conditions.append(
                         sa.and_(
                             self.Activity.table_name == table.name,
-                            self.Activity.schema_name == _table_schema(table),
+                            self.Activity.schema_name
+                            == self._resolve_table_schema(table),
                             self.Activity.row_key.in_(row_keys),
                         )
                     )

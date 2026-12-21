@@ -1,7 +1,7 @@
 from alembic_utils.pg_function import PGFunction
 from alembic_utils.pg_trigger import PGTrigger
 
-from ..utils import parse_template
+from ..utils import parse_template, quote_sql_literal
 
 AUDIT_ENTITY_MARKER = "_pg_audit_entity"
 
@@ -25,6 +25,10 @@ def _audit_entity(entity):
 
 
 def create_activity_factory(**context):
+    context.setdefault(
+        "activity_id_seq_literal",
+        quote_sql_literal(f"{context.get('schema_prefix', '')}pga_activity_id_seq"),
+    )
     sql = parse_template("create_activity.sql", **context)
     return _audit_entity(
         PGFunction(

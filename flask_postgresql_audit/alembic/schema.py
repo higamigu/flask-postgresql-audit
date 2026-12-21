@@ -1,3 +1,5 @@
+import json
+
 from alembic.autogenerate import renderers
 from alembic.autogenerate.api import AutogenContext
 from alembic.operations import MigrateOperation, Operations
@@ -40,11 +42,16 @@ class SchemaDrop(SchemaOperation):
 # Implementations #
 
 
+def _quoted_schema_name(schema_name: str) -> str:
+    return '"' + schema_name.replace('"', '""') + '"'
+
+
 @Operations.implementation_for(SchemaCreate)
 def create_schema(operations: Operations, operation: SchemaCreate):
+    quoted = _quoted_schema_name(operation.schema_name)
     stmt = f"""
-        CREATE SCHEMA "{operation.schema_name}";
-        REVOKE ALL ON SCHEMA "{operation.schema_name}" FROM public;
+        CREATE SCHEMA {quoted};
+        REVOKE ALL ON SCHEMA {quoted} FROM public;
     """
     operations.execute(text(stmt))
 
@@ -52,7 +59,8 @@ def create_schema(operations: Operations, operation: SchemaCreate):
 @Operations.implementation_for(SchemaDrop)
 def drop_schema(operations: Operations, operation: SchemaDrop):
     cascade = " CASCADE" if operation.cascade else ""
-    stmt = f'DROP SCHEMA "{operation.schema_name}"{cascade};'
+    quoted = _quoted_schema_name(operation.schema_name)
+    stmt = f"DROP SCHEMA {quoted}{cascade};"
     operations.execute(text(stmt))
 
 
@@ -61,11 +69,11 @@ def drop_schema(operations: Operations, operation: SchemaDrop):
 
 @renderers.dispatch_for(SchemaCreate)
 def render_create_schema(autogen_context: AutogenContext, op: SchemaCreate) -> str:
-    return f'op.create_schema("{op.schema_name}")'
+    return f"op.create_schema({json.dumps(op.schema_name)})"
 
 
 @renderers.dispatch_for(SchemaDrop)
 def render_drop_schema(autogen_context: AutogenContext, op: SchemaDrop) -> str:
     if op.cascade:
-        return f'op.drop_schema("{op.schema_name}", cascade=True)'
-    return f'op.drop_schema("{op.schema_name}")'
+        return f"op.drop_schema({json.dumps(op.schema_name)}, cascade=True)"
+    return f"op.drop_schema({json.dumps(op.schema_name)})"

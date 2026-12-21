@@ -18,6 +18,7 @@ from sqlalchemy import Connection, MetaData, text
 from sqlalchemy.orm import Mapper, Session
 
 from ..types import XID8
+from ..utils import postgres_array_literal
 from . import entities
 from .constraint import legacy_constraint_op
 from .entities import AUDIT_ENTITY_MARKER, AUDIT_FUNCTION_SIGNATURES
@@ -324,8 +325,8 @@ def _trigger_context(
     exclude = cls.__audit_args__.get("exclude", [])
     return dict(
         table_name=table.name,
-        table_schema=table.schema or "public",
-        excluded_columns="'{" + ",".join(exclude) + "}'",
+        table_schema=audit._resolve_table_schema(table),
+        excluded_columns=postgres_array_literal(exclude),
         **audit.context,
     )
 
