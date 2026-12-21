@@ -502,8 +502,31 @@ class TestDeferredAuditColumns:
         assert loaded.__audit_rowkey__ == ["3"]
 
         rows = db.session.execute(audit.fetch_activity(loaded)).all()
-        assert len(rows) == 1
-        assert rows[0].verb == "insert"
+        assert len(rows) == 2
+        assert {row.table_name for row in rows} == {"jti_parent", "jti_renamed_child"}
+
+    def test_fetch_activity_for_joined_table_includes_inherited_tables(self):
+        child = JtiChild(id=41, kind="jti_child", name="before", extra="before")
+        db.session.add(child)
+        db.session.commit()
+
+        rows = db.session.execute(audit.fetch_activity(child)).all()
+        assert {row.table_name for row in rows} == {"jti_parent", "jti_child"}
+        assert {row.row_key[0] for row in rows} == {"41"}
+        assert {row.schema_name for row in rows} == {"public"}
+
+        class_rows = db.session.execute(audit.fetch_activity(JtiChild)).all()
+        assert {row.table_name for row in class_rows} == {"jti_parent", "jti_child"}
+
+        parent_rows = db.session.execute(audit.fetch_activity(JtiParent)).all()
+        assert parent_rows
+        assert {row.table_name for row in parent_rows} == {"jti_parent"}
+
+        child.name = "after"
+        db.session.commit()
+        rows = db.session.execute(audit.fetch_activity(child)).all()
+        parent_verbs = {row.verb for row in rows if row.table_name == "jti_parent"}
+        assert "update" in parent_verbs
 
 
 class TestFetchActivityInputsAndProjection:

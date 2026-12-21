@@ -165,7 +165,7 @@ stmt = audit.fetch_activity([article1, article2])
 activities = db.session.execute(stmt).all()
 ```
 
-The returned statement is a SQLAlchemy `select` object that joins `Activity` and `Transaction` tables, ordered by activity ID descending. It selects `id`, `verb`, `schema_name`, `table_name`, `row_key`, the activity and transaction timestamps, transaction address and actor, `transaction_id`, `old_data`, and `changed_data`. Row keys are computed from primary key values, so newly flushed, detached, expired, and deleted instances can be queried without reloading. Passing a string, bytes, a non-`Audit` model or instance, or a sequence containing non-`Audit` values raises `TypeError`. You can further customize or execute this statement.
+The returned statement is a SQLAlchemy `select` object that joins `Activity` and `Transaction` tables, ordered by activity ID descending. It selects `id`, `verb`, `schema_name`, `table_name`, `row_key`, the activity and transaction timestamps, transaction address and actor, `transaction_id`, `old_data`, and `changed_data`. Row keys are computed from primary key values, so newly flushed, detached, expired, and deleted instances can be queried without reloading. For joined-table inheritance, querying a subclass model or instance includes activity for its own table and every inherited table in its mapper chain. Passing a string, bytes, a non-`Audit` model or instance, or a sequence containing non-`Audit` values raises `TypeError`. You can further customize or execute this statement.
 
 ## Different Schema
 You can isolate `pg_audit` objects entirely to a different schema by doing
