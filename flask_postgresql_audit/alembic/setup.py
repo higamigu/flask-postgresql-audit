@@ -113,13 +113,13 @@ def compare_audit_schema(
             if audit is not None:
                 break
     if audit is None:
-        registered_audits = list(
-            {
-                id(audit): audit
-                for metadata_audit_ref in _metadata_audits.values()
-                if (audit := metadata_audit_ref()) is not None
-            }.values()
-        )
+        registered_audits: list[PostgreSQLAudit] = []
+        seen_audit_ids: set[int] = set()
+        for metadata_audit_ref in _metadata_audits.values():
+            candidate = metadata_audit_ref()
+            if candidate is not None and id(candidate) not in seen_audit_ids:
+                seen_audit_ids.add(id(candidate))
+                registered_audits.append(candidate)
         for item in metadata_items:
             matches = [
                 candidate
@@ -137,6 +137,11 @@ def compare_audit_schema(
                 "using the only registered PostgreSQLAudit"
             )
     if audit is None:
+        if _metadata_audits:
+            logger.warning(
+                "Ambiguous or unknown target metadata for PostgreSQLAudit; "
+                "skipping audit comparator"
+            )
         return
 
     if connection := autogen_context.connection:
