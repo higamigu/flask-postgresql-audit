@@ -184,9 +184,10 @@ supported.
 When `schema_name` is omitted, `init_app()` resolves the default schema from
 `current_schema()` using the default engine's `search_path` (falling back to
 `public`). Pass `default_schema="public"` (or set `schema_name="public"`) to
-keep audit functions and tables in `public`. Models without an explicit
-`__table_args__["schema"]` use the same resolved default schema for triggers
-and `fetch_activity()`.
+keep audit functions and tables in `public`; old `public.*` audit functions are
+not removed automatically when the default schema changes. Models without an
+explicit `__table_args__["schema"]` use the same resolved default schema for
+triggers and `fetch_activity()`.
 
 And then you need to tell alembic to track other than `public` schema by adding following line in `alembic/env.py`
 ``` python

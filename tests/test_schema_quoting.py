@@ -527,8 +527,17 @@ class TestAuditFunctionNamespace:
         audit = PostgreSQLAudit(schema_name="audit")
         expression = audit.func.jsonb_diff(1, 2, type_=postgresql.JSONB)
         assert isinstance(expression.type, postgresql.JSONB)
+        assert isinstance(expression.comparator, postgresql.JSONB.Comparator)
         statement = sa.select(expression).compile(dialect=postgresql.dialect())
         assert "audit.jsonb_diff(" in str(statement)
+
+        key_check = sa.select(expression.has_key("k")).compile(
+            dialect=postgresql.dialect()
+        )
+        assert "?" in str(key_check)
+        assert "->>" in str(
+            sa.select(expression["k"].astext).compile(dialect=postgresql.dialect())
+        )
 
     def test_func_property_keeps_unquoted_function_name(self):
         audit = PostgreSQLAudit(schema_name="audit")

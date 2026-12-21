@@ -108,11 +108,13 @@ class _QuotedSchemaFunction(FunctionElement):
         *args: t.Any,
         type_: t.Any = None,
     ):
-        super().__init__(*args)
+        # Set attributes before super().__init__ so SQLAlchemy selects the
+        # comparator/operator handlers for the requested return type.
         self.schema_name = schema_name
         self.function_name = function_name
         self.name = function_name
         self.type = sqltypes.to_instance(type_)
+        super().__init__(*args)
 
     def _gen_cache_key(self, anon_map, bindparams):
         return (
@@ -574,9 +576,11 @@ class PostgreSQLAudit:
         try:
             with app.app_context(), db.engine.connect() as connection:
                 schema = connection.scalar(sa.text("SELECT current_schema()"))
+                # Do not return a startup-inspected connection to the pool;
+                # it could be inherited across fork by a preloaded worker.
                 connection.detach()
         except (SQLAlchemyError, OSError, RuntimeError) as exc:
-            logger.error(
+            logger.warning(
                 "Could not resolve current_schema(); falling back to public. "
                 "Pass default_schema= explicitly if the default schema is not "
                 "public: %s",
@@ -585,14 +589,14 @@ class PostgreSQLAudit:
             return None
         if isinstance(schema, str) and schema:
             if '"' in schema or "\\" in schema:
-                logger.error(
+                logger.warning(
                     "current_schema() returned unsupported schema %r containing "
                     "double quotes or backslashes; falling back to public",
                     schema,
                 )
                 return None
             return schema
-        logger.error(
+        logger.warning(
             "current_schema() returned no schema; falling back to public. "
             "Pass default_schema= explicitly if the default schema is not public"
         )
