@@ -3,6 +3,10 @@
 Here you can see the full list of changes between each Flask-PostgreSQL-Audit
 release.
 
+## Unreleased
+
+-   Raise the minimum supported PostgreSQL version from 13 to 14, and cover PostgreSQL 14 and the audit schema in the tox matrix and CI.
+
 ## 1.2.1 (2026-12-21)
 
 -   Register the `XID8` type when `flask_postgresql_audit` is imported rather than in `init_app`, so generated migrations that use `postgresql.XID8()` load in processes that never call `init_app`.
