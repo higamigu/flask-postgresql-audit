@@ -13,6 +13,9 @@ release.
 -   Give each `Audit` model its own `__audit_args__` dict, use one global mapper configuration listener, bind audit schema only in `init_app()`, and configure joined-table subclasses for their own tables. `Audit.__audit_schema__` no longer defaults to `""`, and the internal `Audit.__init_audit__` hook was removed.
 -   Load `__audit_relid__` and `__audit_rowkey__` lazily so selecting audited models no longer runs `get_table_relid`/`get_pk_values` per row, and build `fetch_activity()` row keys from object identity. Reading either column on a detached instance now raises `DetachedInstanceError`.
 -   Return no activity from `fetch_activity()` for an empty sequence without constructing an empty `or_()`.
+-   Make `DocumentStaging.attach_listener()` idempotent so repeated registrations keep one global `before_flush` listener and use the latest actor getter.
+-   Find existing `DocumentStaging` `revision_<pk>` columns by database column name as well as key, so models with a custom column key no longer get a duplicate column.
+-   Stamp `submitted_*` and `cancelled_*` for all intermediate `DocumentStaging` transitions made before a flush, such as `DRAFT -> SUBMITTED -> CANCELLED` in one commit.
 
 ## 1.2.2 (2026-12-21)
 
