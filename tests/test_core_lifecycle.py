@@ -1,9 +1,9 @@
 import warnings
 
 import sqlalchemy as sa
+from alembic_utils.replaceable_entity import registry as alembic_registry
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
-from alembic_utils.replaceable_entity import registry as alembic_registry
 from sqlalchemy import orm
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import SADeprecationWarning
@@ -239,6 +239,7 @@ class TestLateAuditModels:
         original_entities = alembic_registry._entities.copy()
 
         try:
+
             class Base(db.Model):  # ty: ignore[unsupported-base]
                 __abstract__ = True
 
