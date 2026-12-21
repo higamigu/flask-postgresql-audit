@@ -154,6 +154,16 @@ class TestPGAggregate:
             );
             """,
             f"""
+            CREATE OR REPLACE AGGREGATE {prefix}probe_ordered_ro(
+                float8, float8 ORDER BY anyelement
+            ) (
+                SFUNC = ordered_set_transition_multi,
+                STYPE = internal,
+                FINALFUNC = percentile_disc_final,
+                FINALFUNC_MODIFY = READ_ONLY
+            );
+            """,
+            f"""
             CREATE OR REPLACE AGGREGATE {prefix}probe_hypothetical(
                 VARIADIC "any" ORDER BY VARIADIC "any"
             ) (
@@ -206,7 +216,14 @@ class TestPGAggregate:
                 " ORDER BY double precision)"
             )
             assert "FINALFUNC = percentile_disc_final" in ordered.definition
-            assert "FINALFUNC_MODIFY = READ_WRITE" in ordered.definition
+
+            ordered_ro = found["probe_ordered_ro"]
+            assert ordered_ro.signature == (
+                "probe_ordered_ro(double precision, double precision"
+                " ORDER BY anyelement)"
+            )
+            assert "FINALFUNC = percentile_disc_final" in ordered_ro.definition
+            assert "FINALFUNC_MODIFY = READ_ONLY" in ordered_ro.definition
 
             hypothetical = found["probe_hypothetical"]
             assert hypothetical.signature == (
@@ -221,11 +238,29 @@ class TestPGAggregate:
                 internal,
                 serial,
                 ordered,
+                ordered_ro,
                 hypothetical,
             ):
                 for statement in aggregate.to_sql_statement_create_or_replace():
                     db.session.execute(statement)
             db.session.commit()
+
+            recreated = PGAggregate.from_database(db.session, schema=schema)  # type: ignore
+            recreated_defs = {
+                a.signature: a.definition for a in recreated if a.schema == schema
+            }
+            for aggregate in (
+                combine,
+                moving,
+                internal,
+                serial,
+                ordered,
+                ordered_ro,
+                hypothetical,
+            ):
+                assert recreated_defs[aggregate.signature] == aggregate.definition, (
+                    aggregate.signature
+                )
         finally:
             for signature in (
                 "probe_combine(int4)",
@@ -233,6 +268,7 @@ class TestPGAggregate:
                 "probe_internal(anynonarray)",
                 "probe_serial(numeric)",
                 "probe_ordered(float8, float8 ORDER BY float8)",
+                "probe_ordered_ro(float8, float8 ORDER BY anyelement)",
                 'probe_hypothetical(VARIADIC "any" ORDER BY VARIADIC "any")',
             ):
                 db.session.execute(

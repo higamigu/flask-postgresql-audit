@@ -112,7 +112,8 @@ class PGAggregate(ReplaceableEntity):
                             THEN ', FINALFUNC = ' || r.aggfinalfn::regproc::text ELSE '' END
                         , CASE WHEN r.aggfinalextra
                             THEN ', FINALFUNC_EXTRA' ELSE '' END
-                        , CASE WHEN r.aggfinalfn <> 0 AND r.aggfinalmodify <> 'r'
+                        , CASE WHEN r.aggfinalfn <> 0
+                            AND r.aggfinalmodify <> CASE WHEN r.aggkind = 'n' THEN 'r' ELSE 'w' END
                             THEN ', FINALFUNC_MODIFY = ' ||
                                 CASE r.aggfinalmodify
                                     WHEN 's' THEN 'SHAREABLE'

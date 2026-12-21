@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
 from alembic.operations import ops
 from alembic_utils.pg_function import PGFunction
 from alembic_utils.pg_trigger import PGTrigger
@@ -180,3 +181,186 @@ class TestSchemaDrop:
         assert len(statements) == 1
         assert "CASCADE" not in str(statements[0])
         assert "DROP SCHEMA" in str(statements[0])
+
+    def test_drop_schema_can_opt_in_to_cascade(self):
+        statements = []
+        fake_operations = SimpleNamespace(execute=statements.append)
+
+        drop_schema(cast(Any, fake_operations), SchemaDrop("audit", cascade=True))
+
+        assert len(statements) == 1
+        assert "DROP SCHEMA" in str(statements[0])
+        assert "CASCADE" in str(statements[0])
+
+
+class TestAuditEntityDetection:
+    def test_audit_function_fallback_respects_schema(self, monkeypatch):
+        from flask_postgresql_audit.alembic import setup as setup_module
+
+        monkeypatch.setattr(setup_module, "_audit_schemas", {"audit"})
+        user_func = PGFunction(
+            schema="public",
+            signature="jsonb_diff(arg1 jsonb, arg2 jsonb)",
+            definition="RETURNS jsonb LANGUAGE SQL AS $$ SELECT '{}'::jsonb $$",
+        )
+        create_table = ops.CreateTableOp("foo", [], schema="public")
+
+        directive = _reorder(
+            upgrade=[CreateOp(user_func), create_table],
+        )
+
+        assert [type(op) for op in directive.upgrade_ops.ops] == [
+            CreateOp,
+            ops.CreateTableOp,
+        ]
+        assert directive.upgrade_ops.ops[0].target is user_func
+
+    def test_audit_function_fallback_reorders_matching_schema(self, monkeypatch):
+        from flask_postgresql_audit.alembic import setup as setup_module
+
+        monkeypatch.setattr(setup_module, "_audit_schemas", {"audit"})
+        audit_func = PGFunction(
+            schema="audit",
+            signature="jsonb_diff(arg1 jsonb, arg2 jsonb)",
+            definition="RETURNS jsonb LANGUAGE SQL AS $$ SELECT '{}'::jsonb $$",
+        )
+        create_table = ops.CreateTableOp("foo", [], schema="audit")
+
+        directive = _reorder(
+            upgrade=[CreateOp(audit_func), create_table],
+        )
+
+        assert [type(op) for op in directive.upgrade_ops.ops] == [
+            ops.CreateTableOp,
+            CreateOp,
+        ]
+        assert directive.upgrade_ops.ops[1].target is audit_func
+
+
+class TestXid8RenderItem:
+    def _context(self, opts=None):
+        from alembic.autogenerate.api import AutogenContext
+        from alembic.migration import MigrationContext
+
+        base_opts = {
+            "alembic_module_prefix": "op.",
+            "sqlalchemy_module_prefix": "sa.",
+            "user_module_prefix": None,
+        }
+        base_opts.update(opts or {})
+        return AutogenContext(
+            MigrationContext.configure(dialect_name="postgresql"),
+            opts=base_opts,
+        )
+
+    def test_wrapper_adds_import_without_reorder_hook(self):
+        from alembic.autogenerate import render
+
+        from flask_postgresql_audit.alembic.setup import _install_xid8_render_item
+        from flask_postgresql_audit.types import XID8
+
+        context = self._context()
+        _install_xid8_render_item(context)
+
+        rendered = render._repr_type(XID8(), context)
+
+        assert rendered == "flask_postgresql_audit.types.XID8()"
+        assert "import flask_postgresql_audit.types" in context.imports
+
+    def test_wrapper_preserves_existing_render_item(self):
+        from alembic.autogenerate import render
+
+        from flask_postgresql_audit.alembic.setup import _install_xid8_render_item
+        from flask_postgresql_audit.types import XID8
+
+        calls = []
+
+        def user_render_item(type_, obj, context):
+            calls.append((type_, obj))
+            return False
+
+        context = self._context({"render_item": user_render_item})
+        _install_xid8_render_item(context)
+
+        rendered = render._repr_type(XID8(), context)
+
+        assert rendered == "flask_postgresql_audit.types.XID8()"
+        assert len(calls) == 1
+        assert calls[0][0] == "type"
+        assert isinstance(calls[0][1], XID8)
+        assert "import flask_postgresql_audit.types" in context.imports
+
+
+@pytest.mark.usefixtures("test_client")
+def test_dropping_audited_table_ops_apply_and_reverse_on_database():
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    from tests.app import audit, db
+
+    schema = "public"
+    table_name = "pga_ordering_probe"
+    prefix = audit.context["schema_prefix"]
+    trigger = PGTrigger(
+        schema=schema,
+        signature="audit_trigger_insert",
+        on_entity=f"{schema}.{table_name}",
+        definition=(
+            f"AFTER INSERT ON {schema}.{table_name} FOR EACH ROW "
+            f"EXECUTE PROCEDURE {prefix}create_activity()"
+        ),
+    )
+    create_table = ops.CreateTableOp(
+        table_name,
+        [sa.Column("id", sa.Integer, primary_key=True), sa.Column("name", sa.Text)],
+        schema=schema,
+    )
+
+    connection = db.session.connection()
+    connection.execute(sa.text(f"DROP TABLE IF EXISTS {schema}.{table_name} CASCADE"))
+    connection.execute(
+        sa.text(f"CREATE TABLE {schema}.{table_name} (id integer PRIMARY KEY)")
+    )
+    connection.execute(trigger.to_sql_statement_create())
+
+    directive = cast(
+        Any,
+        SimpleNamespace(
+            upgrade_ops=ops.UpgradeOps(
+                ops=[
+                    ops.DropTableOp(table_name, schema=schema),
+                    DropOp(trigger),
+                ]
+            ),
+            downgrade_ops=ops.DowngradeOps(ops=[CreateOp(trigger), create_table]),
+            imports=set(),
+        ),
+    )
+    reorder_migration_ops(None, None, [directive])
+
+    operations = Operations(MigrationContext.configure(connection))
+    for operation in directive.upgrade_ops.ops:
+        operations.invoke(operation)
+
+    inspector = sa.inspect(connection)
+    assert table_name not in inspector.get_table_names(schema=schema)
+
+    for operation in directive.downgrade_ops.ops:
+        operations.invoke(operation)
+
+    inspector = sa.inspect(connection)
+    assert table_name in inspector.get_table_names(schema=schema)
+    trigger_count = connection.scalar(
+        sa.text(
+            """
+            SELECT count(*) FROM pg_trigger
+            WHERE tgname = 'audit_trigger_insert'
+              AND tgrelid = to_regclass(:table_name)
+            """
+        ),
+        {"table_name": f"{schema}.{table_name}"},
+    )
+    assert trigger_count == 1
+
+    connection.execute(sa.text(f"DROP TABLE IF EXISTS {schema}.{table_name} CASCADE"))

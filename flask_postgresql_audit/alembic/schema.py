@@ -23,6 +23,16 @@ class SchemaCreate(SchemaOperation):
 
 @Operations.register_operation("drop_schema", "invoke_for_schema")
 class SchemaDrop(SchemaOperation):
+    def __init__(self, schema_name, cascade: bool = False) -> None:
+        super().__init__(schema_name)
+        self.cascade = cascade
+
+    @classmethod
+    def invoke_for_schema(
+        cls, operations: Operations, schema_name: str, cascade: bool = False
+    ):
+        return operations.invoke(cls(schema_name, cascade=cascade))
+
     def reverse(self) -> MigrateOperation:
         return SchemaCreate(self.schema_name)
 
@@ -41,7 +51,8 @@ def create_schema(operations: Operations, operation: SchemaCreate):
 
 @Operations.implementation_for(SchemaDrop)
 def drop_schema(operations: Operations, operation: SchemaDrop):
-    stmt = f'DROP SCHEMA "{operation.schema_name}";'
+    cascade = " CASCADE" if operation.cascade else ""
+    stmt = f'DROP SCHEMA "{operation.schema_name}"{cascade};'
     operations.execute(text(stmt))
 
 
@@ -55,4 +66,6 @@ def render_create_schema(autogen_context: AutogenContext, op: SchemaCreate) -> s
 
 @renderers.dispatch_for(SchemaDrop)
 def render_drop_schema(autogen_context: AutogenContext, op: SchemaDrop) -> str:
+    if op.cascade:
+        return f'op.drop_schema("{op.schema_name}", cascade=True)'
     return f'op.drop_schema("{op.schema_name}")'

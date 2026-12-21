@@ -48,11 +48,32 @@ def _hide_registry_entity(entity: "ReplaceableEntity") -> None:
         _blind_entities.append(hidden)
 
 
+def _install_xid8_render_item(autogen_context: AutogenContext) -> None:
+    """Ensure migrations import the package even without reorder_migration_ops."""
+    existing = autogen_context.opts.get("render_item")
+    if getattr(existing, "_pg_audit_xid8_wrapper", False):
+        return
+
+    def render_item(type_: str, obj: object, ctx: AutogenContext):
+        if type_ == "type" and isinstance(obj, XID8):
+            ctx.imports.add("import flask_postgresql_audit.types")
+        if callable(existing):
+            return existing(type_, obj, ctx)
+        return False
+
+    render_item._pg_audit_xid8_wrapper = True  # ty: ignore[missing-attribute]
+    autogen_context.opts["render_item"] = render_item
+
+
+_audit_schemas: set[str] = set()
+
+
 def setup_db(audit: "PostgreSQLAudit"):
     register_xid8_type()
     register_core_entities(audit)
     register_triggers(audit)
     register_entities(audit.pg_audit_entities)
+    _audit_schemas.add(audit.context["schema_name"])
 
     @comparators.dispatch_for("schema", priority=DispatchPriority.FIRST)
     def compare_audit_schema(
@@ -61,6 +82,7 @@ def setup_db(audit: "PostgreSQLAudit"):
         schemas: set[None] | set[str | None],
     ) -> None:
         restore_blind_entities()
+        _install_xid8_render_item(autogen_context)
 
         if connection := autogen_context.connection:
             check_schema = """
@@ -92,9 +114,9 @@ def _is_audit_entity(target: object) -> bool:
         return True
     if bool(getattr(target, AUDIT_ENTITY_MARKER, False)):
         return True
-    return (
-        isinstance(target, PGFunction) and target.signature in AUDIT_FUNCTION_SIGNATURES
-    )
+    if isinstance(target, PGFunction) and target.signature in AUDIT_FUNCTION_SIGNATURES:
+        return not _audit_schemas or target.schema in _audit_schemas
+    return False
 
 
 def _operation_bucket(op: ops.MigrateOperation) -> int:
