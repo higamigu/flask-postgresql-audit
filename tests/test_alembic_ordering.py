@@ -290,6 +290,20 @@ class TestXid8RenderItem:
         assert isinstance(calls[0][1], XID8)
         assert "import flask_postgresql_audit.types" in context.imports
 
+    def test_wrapper_overrides_custom_user_module_prefix(self):
+        from alembic.autogenerate import render
+
+        from flask_postgresql_audit.alembic.setup import _install_xid8_render_item
+        from flask_postgresql_audit.types import XID8
+
+        context = self._context({"user_module_prefix": "custom."})
+        _install_xid8_render_item(context)
+
+        rendered = render._repr_type(XID8(), context)
+
+        assert rendered == "flask_postgresql_audit.types.XID8()"
+        assert "import flask_postgresql_audit.types" in context.imports
+
 
 @pytest.mark.usefixtures("test_client")
 def test_dropping_audited_table_ops_apply_and_reverse_on_database():

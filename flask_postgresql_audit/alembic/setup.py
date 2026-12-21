@@ -55,10 +55,15 @@ def _install_xid8_render_item(autogen_context: AutogenContext) -> None:
         return
 
     def render_item(type_: str, obj: object, ctx: AutogenContext):
-        if type_ == "type" and isinstance(obj, XID8):
+        is_xid8 = type_ == "type" and isinstance(obj, XID8)
+        if is_xid8:
             ctx.imports.add("import flask_postgresql_audit.types")
         if callable(existing):
-            return existing(type_, obj, ctx)
+            rendered = existing(type_, obj, ctx)
+            if rendered is not False:
+                return rendered
+        if is_xid8:
+            return "flask_postgresql_audit.types.XID8()"
         return False
 
     render_item._pg_audit_xid8_wrapper = True  # ty: ignore[missing-attribute]
@@ -193,6 +198,11 @@ def reorder_migration_ops(context, revision, directives: list[MigrationScript]):
     4. Audit functions, then audit triggers
     5. Audit function drops
     6. Schema drops
+
+    Only audit entities and ``PGTrigger``s are reordered. Other
+    ``alembic_utils`` entities keep their generated order, so a user entity
+    that calls an audit function in the same migration must be registered or
+    ordered after the audit entities.
     """
     apply_xid8_type_changes(directives)
 
