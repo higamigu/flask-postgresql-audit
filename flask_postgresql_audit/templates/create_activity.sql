@@ -9,7 +9,7 @@ BEGIN
         SELECT id
         FROM ${schema_prefix}pga_transaction
         WHERE native_transaction_id = pg_current_xact_id()
-            AND issued_at >= (NOW() - INTERVAL '1 day')
+            AND issued_at >= (NOW() AT TIME ZONE 'UTC')
         ORDER BY issued_at DESC
         LIMIT 1
     );
@@ -58,6 +58,7 @@ BEGIN
                 INTO _transaction_id
                 FROM ${schema_prefix}pga_transaction
                 WHERE native_transaction_id = pg_current_xact_id()
+                    AND issued_at >= (NOW() AT TIME ZONE 'UTC')
                 ORDER BY issued_at DESC
                 LIMIT 1;
             END IF;

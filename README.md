@@ -234,10 +234,14 @@ audit = PostgreSQLAudit(actor_id_getter=actor_id_getter)
 
 Auditing creates `pga_transaction` rows for ORM `Session` writes and raw DML
 executed through `session.execute()`, preserving actor and client address
-attribution. Writes through Core connections or other database clients create a
-placeholder `pga_transaction` row with `actor_id` and `client_addr` set to
-`NULL`, so their activities still have a non-null `transaction_id`.
-Database-level `ON DELETE CASCADE` and `SET NULL` changes on audited child
+attribution. Writes through `session.connection().execute()`, Core connections,
+other database clients, or statement shapes the listener does not classify as
+DML create a placeholder `pga_transaction` row with `actor_id` and
+`client_addr` set to `NULL`, so their activities still have a non-null
+`transaction_id`. If an ORM `Session` write later in the same transaction
+upgrades a placeholder row, that row receives the Session's actor and client
+address, and earlier Core activities in the transaction are attributed to it as
+well. Database-level `ON DELETE CASCADE` and `SET NULL` changes on audited child
 tables follow the same rules. A `pga_transaction` row is created for each
 `Session` transaction that performs a DML statement or flush, even if no audited
 table changes. Regenerate and apply migrations so `create_activity()` uses the
@@ -403,7 +407,10 @@ the database triggers are updated.
 Starting with 1.3.0, placeholder `pga_transaction` rows for Core/database-client
 writes and database-level cascades are created by an updated `create_activity()`
 trigger. Regenerate and apply migrations to deploy the new function; until then
-those writes keep a `NULL` `transaction_id`.
+those writes keep a `NULL` `transaction_id`. Session transaction inserts now use
+`ON CONFLICT DO UPDATE` to upgrade placeholder rows in the same transaction, so
+the application database role needs `UPDATE` on `pga_transaction` in addition
+to `INSERT` and `SELECT` on the columns used by the conflict condition.
 
 The old exclusion constraint allowed the same `native_transaction_id` to appear
 more than once when the rows were over an hour apart. This can happen after
@@ -420,9 +427,9 @@ HAVING count(*) > 1;
 
 For the same reason, avoid restoring audit tables into a fresh cluster with
 `pg_dump`/`pg_restore` and then continuing to write to them: new transaction
-IDs can collide with old rows, and those activities are recorded without a
-`transaction_id`. `pg_upgrade` keeps the transaction counter and is not
-affected.
+IDs can collide with old rows, and those activities are recorded with a `NULL`
+`transaction_id` while the old transaction row is left unchanged. `pg_upgrade`
+keeps the transaction counter and is not affected.
 
 ## Extensions
 

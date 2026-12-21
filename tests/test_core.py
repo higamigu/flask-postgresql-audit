@@ -520,6 +520,87 @@ class TestRawAndCascadeAttribution:
             cleanup_audited_row(Article, first_id)
             cleanup_audited_row(Article, second_id)
 
+    def test_unrelated_sqlite_session_is_not_audited(self):
+        engine = sa.create_engine("sqlite://")
+
+        class Base(DeclarativeBase):
+            pass
+
+        class Note(Base):
+            __tablename__ = "raw_sqlite_note"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            name: Mapped[str | None]
+
+        Base.metadata.create_all(engine)
+        try:
+            with Session(engine) as session:
+                session.add(Note(id=1, name="before"))
+                session.flush()
+                session.execute(
+                    sa.text("UPDATE raw_sqlite_note SET name = :name WHERE id = :id"),
+                    {"name": "after", "id": 1},
+                )
+                session.commit()
+
+            with engine.connect() as connection:
+                assert (
+                    connection.scalar(
+                        sa.text("SELECT name FROM raw_sqlite_note WHERE id = 1")
+                    )
+                    == "after"
+                )
+        finally:
+            engine.dispose()
+
+    def test_old_transaction_row_is_not_reused_or_overwritten(self, audit_getters):
+        core_id = 888001
+        session_id = 888002
+        prefix = audit.context["schema_prefix"]
+        with db.engine.connect() as connection:
+            transaction = connection.begin()
+            try:
+                inserted = connection.execute(
+                    sa.text(
+                        "INSERT INTO "
+                        f"{prefix}pga_transaction "
+                        "(native_transaction_id, issued_at, actor_id, client_addr) "
+                        "VALUES (pg_current_xact_id(), "
+                        "(NOW() AT TIME ZONE 'UTC') - INTERVAL '400 days', "
+                        "NULL, NULL) RETURNING id, issued_at"
+                    )
+                ).one()
+                old_tx_id = inserted.id
+                old_issued_at = inserted.issued_at
+
+                connection.execute(
+                    sa.text("INSERT INTO article (id, name) VALUES (:id, :name)"),
+                    {"id": core_id, "name": "core-old-tx"},
+                )
+                with Session(bind=connection) as session:
+                    session.add(Article(id=session_id, name="session-old-tx"))
+                    session.flush()
+
+                activity = audit.Activity.__table__
+                for row_id in (core_id, session_id):
+                    transaction_id = connection.execute(
+                        sa.select(activity.c.transaction_id).where(
+                            activity.c.table_name == "article",
+                            activity.c.row_key == [str(row_id)],
+                        )
+                    ).scalar_one()
+                    assert transaction_id is None
+
+                old = connection.execute(
+                    sa.select(audit.Transaction.__table__).where(
+                        audit.Transaction.__table__.c.id == old_tx_id
+                    )
+                ).one()
+                assert old.actor_id is None
+                assert old.client_addr is None
+                assert old.issued_at == old_issued_at
+            finally:
+                transaction.rollback()
+
     def test_session_cte_insert_keeps_attribution(self, audit_getters):
         row_id = 885003
         try:

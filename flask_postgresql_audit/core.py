@@ -575,9 +575,17 @@ def _strip_sql_literals_and_comments(sql: str) -> str:
             chars.append(" ")
             continue
         if char == "'":
+            escape_string = (
+                index > 0
+                and sql[index - 1] in "eE"
+                and (
+                    index == 1
+                    or not (sql[index - 2].isalnum() or sql[index - 2] == "_")
+                )
+            )
             index += 1
             while index < length:
-                if sql[index] == "\\":
+                if escape_string and sql[index] == "\\":
                     index += 2
                 elif sql[index] == "'":
                     if index + 1 < length and sql[index + 1] == "'":
@@ -632,6 +640,17 @@ def _skip_sql_parens(tokens: list[str], index: int) -> int:
 def _scan_sql_statement(tokens: list[str], index: int) -> bool:
     if index >= len(tokens):
         return False
+    if tokens[index] == "explain":
+        index += 1
+        if index < len(tokens) and tokens[index] == "(":
+            index = _skip_sql_parens(tokens, index)
+        while index < len(tokens) and tokens[index] in (
+            "analyze",
+            "analyse",
+            "verbose",
+        ):
+            index += 1
+        return _scan_sql_statement(tokens, index)
     if tokens[index] == "copy":
         depth = 0
         for token in tokens[index + 1 :]:
@@ -666,6 +685,23 @@ def _scan_sql_statement(tokens: list[str], index: int) -> bool:
         if _scan_sql_statement(tokens, index + 1):
             return True
         index = _skip_sql_parens(tokens, index)
+        while index < len(tokens):
+            if tokens[index] == "search":
+                index += 1
+                while index < len(tokens) and tokens[index] != "set":
+                    index += 1
+                index += 2
+                continue
+            if tokens[index] == "cycle":
+                index += 1
+                while index < len(tokens) and tokens[index] != "set":
+                    index += 1
+                index += 2
+                while index < len(tokens) and tokens[index] != "using":
+                    index += 1
+                index += 2
+                continue
+            break
         if index < len(tokens) and tokens[index] == ",":
             index += 1
             continue
@@ -886,6 +922,7 @@ class PostgreSQLAudit:
         self._resolved_default_schema: str | None = None
         self._verified_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
         self._warned_missing_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
+        self._missing_transaction_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
 
     def _validate_server_version(self, raw_version: t.Any) -> None:
         try:
@@ -952,12 +989,18 @@ class PostgreSQLAudit:
             self._validate_server_version(version)
         return schema
 
-    def _check_transaction_column_type(self, session: orm.Session) -> None:
+    def _check_transaction_column_type(self, session: orm.Session) -> bool:
         bind = session.get_bind(mapper=self.Transaction)
+        if bind in self._missing_transaction_binds:
+            return False
         if bind in self._verified_binds:
-            return
+            return True
         if _is_alembic_context_active():
-            return
+            return True
+        dialect = getattr(bind, "dialect", None)
+        if dialect is not None and getattr(dialect, "name", None) != "postgresql":
+            self._missing_transaction_binds.add(bind)
+            return False
         connection = session.connection(bind_arguments={"mapper": self.Transaction})
         raw_version = connection.execute(sa.text("SHOW server_version_num")).scalar()
         self._validate_server_version(raw_version)
@@ -986,11 +1029,12 @@ class PostgreSQLAudit:
             if bind not in self._warned_missing_binds:
                 logger.warning(
                     "Could not find %s.native_transaction_id; skipping the xid8 "
-                    "type check and leaving the database to report the real error",
+                    "type check and transaction row creation",
                     relname,
                 )
                 self._warned_missing_binds.add(bind)
-            return
+            self._missing_transaction_binds.add(bind)
+            return False
         if type_name != "xid8":
             raise ImproperlyConfigured(
                 f"{relname}.native_transaction_id has type {type_name!r}, "
@@ -999,6 +1043,7 @@ class PostgreSQLAudit:
                 "section 'Upgrading to 1.2.0 or later?'."
             )
         self._verified_binds.add(bind)
+        return True
 
     def _resolve_default_schema(self) -> str:
         if self._resolved_default_schema is not None:
@@ -1132,12 +1177,22 @@ class PostgreSQLAudit:
                 return
         for mapper in audit_mappers:
             _validate_audit_args(mapper.class_, mapper)
+        bind_arguments = getattr(orm_execute_state, "bind_arguments", None) or {}
+        statement_bind = orm_execute_state.session.get_bind(**bind_arguments)
+        transaction_bind = orm_execute_state.session.get_bind(mapper=self.Transaction)
+        if statement_bind is not transaction_bind:
+            return
         self.insert_transaction(orm_execute_state.session)
 
     def receive_before_flush(self, session: orm.Session, flush_context, instances):
         modified = is_session_modified(session)
-        if modified or session.new or session.deleted or session.dirty:
-            self.insert_transaction(session)
+        if not (modified or session.new or session.deleted or session.dirty):
+            return
+        transaction_bind = session.get_bind(mapper=self.Transaction)
+        for obj in (*session.new, *session.deleted, *session.dirty):
+            if session.get_bind(mapper=sa.inspect(obj).mapper) is transaction_bind:
+                self.insert_transaction(session)
+                return
 
     def receive_after_begin(self, session: orm.Session, transaction, connection):
         if not self._is_enabled_for_session(session):
@@ -1153,8 +1208,9 @@ class PostgreSQLAudit:
 
     def insert_transaction(self, session: orm.Session):
         session = _resolve_session(session)
-        if self._is_enabled_for_session(session):
-            self._check_transaction_column_type(session)
+        if self._is_enabled_for_session(
+            session
+        ) and self._check_transaction_column_type(session):
             values = {
                 "native_transaction_id": sa.func.pg_current_xact_id(),
                 "issued_at": sa.text("NOW() AT TIME ZONE 'UTC'"),
@@ -1171,8 +1227,15 @@ class PostgreSQLAudit:
                         "actor_id": statement.excluded.actor_id,
                         "client_addr": statement.excluded.client_addr,
                     },
-                    where=self.Transaction.actor_id.is_(None)
-                    & self.Transaction.client_addr.is_(None),
+                    where=(
+                        self.Transaction.actor_id.is_(None)
+                        & self.Transaction.client_addr.is_(None)
+                        & (self.Transaction.issued_at >= statement.excluded.issued_at)
+                        & (
+                            statement.excluded.actor_id.is_not(None)
+                            | statement.excluded.client_addr.is_not(None)
+                        )
+                    ),
                 )
                 session.execute(statement)
             finally:

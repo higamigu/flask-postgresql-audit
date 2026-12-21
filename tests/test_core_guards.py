@@ -211,11 +211,12 @@ class TestTransactionColumnGuard:
         audit = self._audit(monkeypatch)
         session = self._session(None)
         with caplog.at_level(logging.WARNING, logger="flask_postgresql_audit.core"):
-            audit._check_transaction_column_type(session)
-            audit._check_transaction_column_type(session)
+            assert audit._check_transaction_column_type(session) is False
+            assert audit._check_transaction_column_type(session) is False
         assert caplog.text.count("Could not find") == 1
         assert len(audit._verified_binds) == 0
         assert len(audit._warned_missing_binds) == 1
+        assert len(audit._missing_transaction_binds) == 1
 
     def test_skipped_while_alembic_context_active(self, monkeypatch):
         monkeypatch.setattr(core, "_is_alembic_context_active", lambda: True)
