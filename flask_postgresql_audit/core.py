@@ -544,6 +544,8 @@ class PostgreSQLAudit:
                         )
                     )
 
+            if not conditions:
+                return stmt.filter(sa.false())
             if len(conditions) == 1:
                 stmt = stmt.filter(conditions[0])
             else:
