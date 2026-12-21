@@ -6,7 +6,7 @@ import re
 import typing as t
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
 import sqlalchemy as sa
 from alembic_utils.replaceable_entity import ReplaceableEntity
@@ -31,6 +31,18 @@ from .models import activity_model_factory, transaction_model_factory
 from .utils import load_template, quote_identifier, quote_sql_literal
 
 logger = logging.getLogger(__name__)
+
+MIN_POSTGRES_SERVER_VERSION_NUM = 140000
+_ALLOWED_AUDIT_OPTIONS = frozenset({"jsonb_subtract_verbose"})
+
+
+def _is_alembic_context_active() -> bool:
+    try:
+        from alembic import context as alembic_context
+    except ImportError:
+        return False
+    return getattr(alembic_context, "_proxy", None) is not None
+
 
 _pg_audit_enabled: ContextVar[bool] = ContextVar("pg_audit_enabled", default=True)
 
@@ -539,6 +551,14 @@ class PostgreSQLAudit:
         disabled = _pg_audit_disabled_sessions.get()
         return not disabled or session not in disabled.counts
 
+    def is_enabled_for(self, session: orm.Session | orm.scoped_session[t.Any]) -> bool:
+        """Return whether auditing is active for the given session.
+
+        This reflects both the context-wide ``pg_audit_enabled`` flag and any
+        session-specific ``disable(session)`` blocks in the current context.
+        """
+        return self._is_enabled_for_session(_resolve_session(session))
+
     def __init__(
         self,
         *,
@@ -558,6 +578,10 @@ class PostgreSQLAudit:
                     f"{label} cannot contain embedded double quotes or backslashes "
                     "because alembic_utils cannot safely represent them"
                 )
+        unknown_options = set(kw) - _ALLOWED_AUDIT_OPTIONS
+        if unknown_options:
+            names = ", ".join(sorted(unknown_options))
+            raise TypeError(f"Unexpected PostgreSQLAudit option(s): {names}")
         self._actor_cls = actor_cls
         self.schema_name = schema_name
         self._default_schema_override = default_schema
@@ -569,38 +593,99 @@ class PostgreSQLAudit:
         self._app: Flask | None = None
         self._db: SQLAlchemy | None = None
         self._resolved_default_schema: str | None = None
+        self._verified_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
 
-    def _fetch_default_schema(self, app: Flask, db: SQLAlchemy) -> str | None:
-        if self._default_schema_override is not None:
-            return self._default_schema_override
+    def _validate_server_version(self, raw_version: t.Any) -> None:
+        try:
+            version = int(raw_version)
+        except (TypeError, ValueError):
+            logger.warning(
+                "Could not parse PostgreSQL server_version_num %r; skipping version check",
+                raw_version,
+            )
+            return
+        if version < MIN_POSTGRES_SERVER_VERSION_NUM:
+            raise ImproperlyConfigured(
+                "PostgreSQL 14 or newer is required; the server reports "
+                f"server_version_num {version}. Upgrade PostgreSQL before "
+                "initializing PostgreSQLAudit."
+            )
+
+    def _probe_database(self, app: Flask, db: SQLAlchemy) -> tuple[str | None, t.Any]:
         try:
             with app.app_context(), db.engine.connect() as connection:
+                version = connection.scalar(sa.text("SHOW server_version_num"))
                 schema = connection.scalar(sa.text("SELECT current_schema()"))
                 # Do not return a startup-inspected connection to the pool;
                 # it could be inherited across fork by a preloaded worker.
                 connection.detach()
         except (SQLAlchemyError, OSError, RuntimeError) as exc:
             logger.warning(
-                "Could not resolve current_schema(); falling back to public. "
-                "Pass default_schema= explicitly if the default schema is not "
-                "public: %s",
+                "Could not inspect PostgreSQL database at init_app(); using "
+                "public as the default schema and skipping the server version "
+                "check. Pass default_schema= explicitly if the default schema "
+                "is not public: %s",
                 exc,
             )
-            return None
-        if isinstance(schema, str) and schema:
-            if '"' in schema or "\\" in schema:
-                logger.warning(
-                    "current_schema() returned unsupported schema %r containing "
-                    "double quotes or backslashes; falling back to public",
-                    schema,
-                )
-                return None
+            return None, None
+        if isinstance(schema, str) and schema and ('"' in schema or "\\" in schema):
+            logger.warning(
+                "current_schema() returned unsupported schema %r containing "
+                "double quotes or backslashes; falling back to public",
+                schema,
+            )
+            schema = None
+        return schema, version
+
+    def _fetch_default_schema(self, app: Flask, db: SQLAlchemy) -> str | None:
+        schema, version = self._probe_database(app, db)
+        if version is not None:
+            self._validate_server_version(version)
+        if self._default_schema_override is not None:
+            return self._default_schema_override
+        if schema is not None:
             return schema
         logger.warning(
-            "current_schema() returned no schema; falling back to public. "
+            "Could not resolve current_schema(); falling back to public. "
             "Pass default_schema= explicitly if the default schema is not public"
         )
         return None
+
+    def _check_transaction_column_type(self, session: orm.Session) -> None:
+        if _is_alembic_context_active():
+            return
+        bind = session.get_bind()
+        if bind in self._verified_binds:
+            return
+        connection = session.connection()
+        raw_version = connection.execute(sa.text("SHOW server_version_num")).scalar()
+        self._validate_server_version(raw_version)
+        table_schema = self._resolve_table_schema(self.Transaction.__table__)
+        type_name = connection.execute(
+            sa.text(
+                """
+                SELECT t.typname
+                FROM pg_attribute AS a
+                JOIN pg_class AS c ON c.oid = a.attrelid
+                JOIN pg_namespace AS n ON n.oid = c.relnamespace
+                JOIN pg_type AS t ON t.oid = a.atttypid
+                WHERE c.relname = 'pga_transaction'
+                  AND n.nspname = :schema
+                  AND a.attname = 'native_transaction_id'
+                  AND NOT a.attisdropped
+                """
+            ),
+            {"schema": table_schema},
+        ).scalar()
+        if type_name != "xid8":
+            found = type_name or "missing"
+            raise ImproperlyConfigured(
+                "pga_transaction.native_transaction_id has type "
+                f"{found!r}, but xid8 is required. Run the generated "
+                "bigint-to-xid8 migration before deploying this version; see "
+                "the README section 'Upgrading to 1.2.0 or later'."
+            )
+        self._verified_binds.add(bind)
 
     def _resolve_default_schema(self) -> str:
         if self._resolved_default_schema is not None:
@@ -741,6 +826,7 @@ class PostgreSQLAudit:
     def insert_transaction(self, session: orm.Session):
         session = _resolve_session(session)
         if self._is_enabled_for_session(session):
+            self._check_transaction_column_type(session)
             values = {
                 "native_transaction_id": sa.func.pg_current_xact_id(),
                 "issued_at": sa.text("NOW() AT TIME ZONE 'UTC'"),

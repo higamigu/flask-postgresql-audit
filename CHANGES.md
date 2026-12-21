@@ -14,6 +14,10 @@ release.
 -   Discover `Audit` models defined after `init_app()` (including single-table subclasses and non-public table schemas) and configure their schema metadata, deferred audit properties, triggers and Alembic entities automatically.
 -   Quote schema and table identifiers and PostgreSQL array literals across templates, audit entities, schema DDL and revoke statements, and quote sequence names inside `nextval()`, so mixed-case, hyphenated and reserved schema names work. Schema names containing embedded double quotes or backslashes are rejected because alembic_utils cannot represent them safely.
 -   Resolve the default PostgreSQL schema with `current_schema()` for models without an explicit table schema in audit metadata, trigger registration and `fetch_activity()` instead of assuming `public`. When `schema_name` is `None`, audit functions and tables use the default schema resolved at `init_app()` from the default engine's `search_path` (falling back to `public`); pass `default_schema="public"` (or set `schema_name="public"`) to keep the previous placement. Existing `public.*` audit functions are left untouched when the default schema changes; drop them manually if no longer needed.
+-   Validate `PostgreSQLAudit` keyword arguments and reject unknown options with `TypeError`; `jsonb_subtract_verbose` remains the supported option.
+-   Check `server_version_num` during `init_app()` and raise `ImproperlyConfigured` when the server is older than PostgreSQL 14.
+-   Fail fast with an `ImproperlyConfigured` error when the first audited write finds `pga_transaction.native_transaction_id` is not `xid8` (for example an unmigrated `bigint` column), pointing to the upgrade instructions; the check is skipped while Alembic is running.
+-   Expose `audit.is_enabled_for(session)` to report whether auditing is active for a specific session, reflecting both the context-wide `pg_audit_enabled` flag and per-session `disable()` blocks.
 
 ## 1.2.3 (2026-12-21)
 
