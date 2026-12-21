@@ -1,7 +1,7 @@
 import inspect
 import typing as t
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from itertools import groupby
 
 import sqlalchemy as sa
@@ -10,7 +10,7 @@ from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event, orm
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, PendingRollbackError
 from sqlalchemy.util import OrderedSet
 
 from .alembic import register_triggers, setup_db
@@ -211,11 +211,17 @@ class PostgreSQLAudit:
 
     def _enable_connections(self, connections: list[sa.Connection]) -> None:
         for connection in connections:
-            if connection.closed or not connection.in_transaction():
+            if (
+                connection.closed
+                or connection.invalidated
+                or not connection.in_transaction()
+            ):
+                # A closed or invalidated connection has no transaction left
+                # to re-enable; rolling back also undoes SET LOCAL false.
                 continue
             try:
                 connection.execute(self.set_local("'true'"))
-            except DBAPIError:
+            except (DBAPIError, PendingRollbackError):
                 # A failed transaction must be rolled back, which also undoes
                 # SET LOCAL false; do not block restoring the other connections.
                 continue
@@ -224,7 +230,7 @@ class PostgreSQLAudit:
     def disable(self, session: orm.Session | orm.scoped_session[t.Any]):
         existing = _pg_audit_disabled_connections.get()
         outermost = existing is None
-        connections_token = None
+        connections_token: Token[list[sa.Connection] | None] | None = None
         if outermost:
             disabled_connections: list[sa.Connection] = []
             connections_token = _pg_audit_disabled_connections.set(disabled_connections)
@@ -239,8 +245,9 @@ class PostgreSQLAudit:
         finally:
             _pg_audit_enabled.reset(token)
             if outermost:
-                assert connections_token is not None
-                _pg_audit_disabled_connections.reset(connections_token)
+                _pg_audit_disabled_connections.reset(
+                    t.cast(Token[list[sa.Connection] | None], connections_token)
+                )
                 self._enable_connections(disabled_connections)
 
     def set_local(self, value: t.Any, var: str = "enable_audit"):
