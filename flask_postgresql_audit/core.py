@@ -166,17 +166,11 @@ def _relationship_affects_audit(
 def _has_audited_relationship_change(obj: object) -> bool:
     state = sa.inspect(obj)
     mapper = state.mapper
-    for key, attr in state.attrs.items():
-        if not attr.history.has_changes():
-            continue
-
-        cls_attr: AnyAttribute = getattr(obj.__class__, key)
-        prop = cls_attr.property
-        if isinstance(prop, orm.RelationshipProperty) and _relationship_affects_audit(
-            prop, mapper
-        ):
-            return True
-    return False
+    return any(
+        _relationship_affects_audit(prop, mapper)
+        and state.attrs[prop.key].history.has_changes()
+        for prop in mapper.relationships
+    )
 
 
 def _has_audited_delete_cascade(obj: object) -> bool:
