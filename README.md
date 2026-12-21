@@ -254,6 +254,11 @@ attribute names. An update that changes only excluded columns creates no
 `update` activity. Changing the list changes the generated triggers, so run
 `flask db migrate` and `flask db upgrade` after changing it.
 
+`__audit_args__` is validated when audit triggers are registered and before
+object modification checks. Unsupported keys, string or non-iterable `exclude`
+values, non-string entries, and unknown database column names raise
+`ImproperlyConfigured` instead of silently auditing excluded columns.
+
 ### Recording removed JSONB keys
 
 By default `jsonb_subtract()` only includes keys present in the new JSONB
