@@ -150,7 +150,7 @@ You can isolate `pg_audit` objects entirely to a different schema by doing
 ``` python
 from flask_postgresql_audit import PostgreSQLAudit
 
-audit = PostgreSQLAudit(schema="audit")
+audit = PostgreSQLAudit(schema_name="audit")
 
 ...
 ```
