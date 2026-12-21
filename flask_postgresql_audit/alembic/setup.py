@@ -147,6 +147,11 @@ def compare_audit_schema(
             )
         return
 
+    from ..core import _validate_audit_args
+
+    for class_ in getattr(audit, "pg_audit_classes", ()):
+        _validate_audit_args(class_)
+
     if connection := autogen_context.connection:
         check_schema = """
             SELECT TRUE FROM information_schema.schemata
@@ -392,7 +397,9 @@ def register_model_triggers(
 
 def register_triggers(audit: "PostgreSQLAudit"):
     for cls in audit.pg_audit_classes:
-        audit.pg_audit_entities.update(_trigger_entities_for_model(audit, cls))
+        audit.pg_audit_entities.update(
+            _trigger_entities_for_model(audit, cls, validate_columns=False)
+        )
 
 
 def get_blind_migration_op(

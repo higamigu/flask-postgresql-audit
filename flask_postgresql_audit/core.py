@@ -505,22 +505,27 @@ def _has_audited_delete_cascade(obj: object) -> bool:
 
 
 def is_session_modified(session: orm.Session):
+    modified = False
     for obj in session.new:
-        if isinstance(obj, Audit) or _has_audited_relationship_change(obj):
-            return True
+        if isinstance(obj, Audit):
+            _validate_audit_args(type(obj), sa.inspect(obj).mapper)
+            modified = True
+        elif _has_audited_relationship_change(obj):
+            modified = True
     for obj in session.deleted:
-        if (
-            isinstance(obj, Audit)
-            or _has_audited_relationship_change(obj)
-            or _has_audited_delete_cascade(obj)
-        ):
-            return True
+        if isinstance(obj, Audit):
+            _validate_audit_args(type(obj), sa.inspect(obj).mapper)
+            modified = True
+        elif _has_audited_relationship_change(obj) or _has_audited_delete_cascade(obj):
+            modified = True
     for obj in session.dirty:
-        if isinstance(obj, Audit) and is_object_modified(obj):
-            return True
+        if isinstance(obj, Audit):
+            _validate_audit_args(type(obj), sa.inspect(obj).mapper)
+            if is_object_modified(obj):
+                modified = True
         if _has_audited_relationship_change(obj):
-            return True
-    return False
+            modified = True
+    return modified
 
 
 def _normalize_client_addr(addr: t.Any) -> str | None:
@@ -940,10 +945,16 @@ class PostgreSQLAudit:
             orm_execute_state.is_insert
             or orm_execute_state.is_update
             or orm_execute_state.is_delete
-        ) and any(
-            issubclass(mapper.class_, Audit) for mapper in orm_execute_state.all_mappers
         ):
-            self.insert_transaction(orm_execute_state.session)
+            audit_mappers = [
+                mapper
+                for mapper in orm_execute_state.all_mappers
+                if issubclass(mapper.class_, Audit)
+            ]
+            if audit_mappers:
+                for mapper in audit_mappers:
+                    _validate_audit_args(mapper.class_, mapper)
+                self.insert_transaction(orm_execute_state.session)
 
     def receive_before_flush(self, session: orm.Session, flush_context, instances):
         if is_session_modified(session):

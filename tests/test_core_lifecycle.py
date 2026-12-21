@@ -619,6 +619,45 @@ class TestLateAuditModels:
             alembic_registry._entities.clear()
             alembic_registry._entities.update(original_entities)
 
+    def test_sti_parent_before_init_app_can_exclude_later_subclass_column(
+        self, monkeypatch
+    ):
+        app = _local_app("pre-init-sti-exclude")
+        db = SQLAlchemy()
+        audit = PostgreSQLAudit(schema_name="audit")
+        monkeypatch.setattr(audit, "setup_db", audit.register_triggers)
+        monkeypatch.setattr(audit, "attach_listeners", lambda: None)
+
+        class Base(db.Model):  # ty: ignore[unsupported-base]
+            __abstract__ = True
+
+        class EarlyArticle(Base, Audit):
+            __tablename__ = "pre_init_sti_exclude_parent"
+            __audit_args__: ClassVar[dict[str, list[str]]] = {"exclude": ["api_secret"]}
+            id: Mapped[int] = mapped_column(primary_key=True)
+            kind: Mapped[str] = mapped_column()
+            __mapper_args__ = {  # noqa: RUF012
+                "polymorphic_identity": "early",
+                "polymorphic_on": "kind",
+            }
+
+        db.init_app(app)
+        audit.init_app(app, db)
+
+        class LateSTI(EarlyArticle):
+            api_secret: Mapped[str | None]
+            __mapper_args__ = {"polymorphic_identity": "late-sti"}  # noqa: RUF012
+
+        orm.configure_mappers()
+        triggers = [
+            entity
+            for entity in audit.pg_audit_entities
+            if isinstance(entity, PGTrigger)
+            and "pre_init_sti_exclude_parent" in entity.identity
+        ]
+        assert len(triggers) == 3
+        assert all("'{api_secret}'" in trigger.definition for trigger in triggers)
+
     def test_late_model_invalid_exclude_column_fails_when_configured(self, monkeypatch):
         app = _local_app("late-invalid-exclude")
         db = SQLAlchemy()
@@ -645,6 +684,11 @@ class TestLateAuditModels:
             late_article = LateArticle
             with pytest.raises(ImproperlyConfigured, match="missing_column"):
                 orm.configure_mappers()
+            orm.configure_mappers()
+            with orm.Session() as session:
+                session.add(LateArticle(id=1))
+                with pytest.raises(ImproperlyConfigured, match="missing_column"):
+                    core.is_session_modified(session)
         finally:
             alembic_registry._entities.clear()
             alembic_registry._entities.update(original_entities)

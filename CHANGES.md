@@ -21,7 +21,7 @@ release.
 -   Treat `jsonb_subtract_verbose` by truthiness rather than key presence, so passing `False` leaves `jsonb_subtract()` and `jsonb_diff()` in their default mode instead of enabling FULL OUTER JOIN; pass `True` to keep verbose mode. Existing functions keep the FULL OUTER JOIN until you regenerate and apply migrations.
 -   Make `fetch_activity()` compute row keys from instance identity so newly flushed, detached, expired and deleted instances work; append `schema_name`, `row_key` and `transaction_id` as additional columns at the end of its projection, and raise `TypeError` for strings, bytes, non-`Audit` models/instances, or invalid sequences.
 -   Include inherited-table activity when `fetch_activity()` is called with a joined-table subclass model or instance, matching each table's row key and schema; base-class queries keep returning only the base table's activity.
--   Validate `__audit_args__` when registering audit triggers and checking modifications: reject unsupported keys, require `exclude` to be a non-string iterable of strings, and verify every excluded name is a database column on the audited model or an inherited table, raising `ImproperlyConfigured` instead of silently auditing sensitive columns.
+-   Validate `__audit_args__` when registering audit triggers and checking modifications: reject unsupported keys, require `exclude` to be a non-string iterable of strings, and verify every excluded name is a database column on the audited model or an inherited table, raising `ImproperlyConfigured` instead of silently auditing sensitive columns. Column checks also run before autogenerate and audited ORM writes, with a note to regenerate migrations after fixing `exclude`.
 
 ## 1.2.3 (2026-12-21)
 
