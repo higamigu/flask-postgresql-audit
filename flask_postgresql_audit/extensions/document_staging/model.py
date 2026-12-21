@@ -60,7 +60,7 @@ class DocumentStaging:
                 fk_cols.append(fk)
 
             fk_const_name = f"{class_.__tablename__}_revision_fkey"
-            fk_keys = {column.name for column in fk_cols}
+            fk_keys = {column.key for column in fk_cols}
             has_revision_fk = any(
                 isinstance(constraint, sa.ForeignKeyConstraint)
                 and (

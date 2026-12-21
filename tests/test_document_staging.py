@@ -289,5 +289,6 @@ class TestDocumentStaging:
         db.session.commit()
 
         assert doc1.docstatus == Docstatus.CANCELLED
+        # Current behaviour; see #25 for whether deleting a revision should restamp.
         assert doc1.cancelled_by == "test_actor"
         assert doc1.cancelled_on is not None
