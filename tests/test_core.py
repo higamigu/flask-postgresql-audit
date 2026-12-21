@@ -604,9 +604,6 @@ class TestRawAndCascadeAttribution:
                     OtherNote: sqlite_engine,
                 }
             ) as session:
-                session.add(OtherNote(id=1, name="other"))
-                session.commit()
-
                 with db.engine.connect() as connection:
                     count_before = connection.scalar(
                         sa.select(sa.func.count()).select_from(
@@ -614,6 +611,17 @@ class TestRawAndCascadeAttribution:
                         )
                     )
                 assert count_before is not None
+
+                session.add(OtherNote(id=1, name="other"))
+                session.commit()
+
+                with db.engine.connect() as connection:
+                    count_after_other = connection.scalar(
+                        sa.select(sa.func.count()).select_from(
+                            audit.Transaction.__table__
+                        )
+                    )
+                assert count_after_other == count_before
 
                 session.add(Article(id=row_id, name="mixed-main"))
                 session.commit()
