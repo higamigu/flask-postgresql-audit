@@ -179,7 +179,7 @@ Deliver a `higamigu/flask-postgresql-audit` GitHub milestone as reviewed batches
 | Patch milestone scope | Bug fixes only: no migration (incl. `templates/*.sql` and table definitions), no new/changed public API. Look for a fix that doesn't need one, else ask |
 | Reviewer selection | Call `orchestrator_capabilities` → offer 3 models (1 recommended for milestone type) + manual pick, together with known product questions and the batch plan |
 | Local lint | `uv run pre-commit run --all-files` |
-| Local tests | PostgreSQL 18 container × {default, `audit`} schema × {psycopg, psycopg2}; add PostgreSQL 13 when touching models, types, `alembic/` or SQL templates |
+| Local tests | PostgreSQL 18 container × {default, `audit`} schema × {psycopg, psycopg2}; add PostgreSQL 14 when touching models, types, `alembic/` or SQL templates |
 | Changelog | One `-   ` bullet per issue under `## Unreleased` in every batch PR |
 | Reviews | New `delegate_task` (`role: "review"`, `isolation: "worktree"`) per review and re-check; re-check after any post-approval push |
 | Required CI | Every check run on the exact head SHA green. Ruleset enforces nothing; never `auto: true` |

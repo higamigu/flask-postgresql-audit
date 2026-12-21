@@ -5,7 +5,7 @@ release.
 
 ## Unreleased
 
--   Raise the minimum supported PostgreSQL version from 13 to 14, and cover PostgreSQL 14 and the audit schema in the tox matrix and CI.
+-   **BREAKING CHANGE**: Raise the minimum supported PostgreSQL version from 13 to 14 (PostgreSQL 13 reached end of life in November 2025), and cover PostgreSQL 14 and the audit schema in the tox matrix and CI.
 -   Fix the `Different Schema` README example to pass `schema_name` instead of the ignored `schema` keyword.
 
 ## 1.2.1 (2026-12-21)
