@@ -117,9 +117,15 @@ def _configure_audit_mapper(mapper: orm.Mapper[t.Any], class_: type[t.Any]) -> N
     jsonb = sa.func.to_jsonb(table.table_valued())
 
     relid = orm.column_property(
-        fn_.get_table_relid(_qualified_table_name(table)), deferred=True
+        fn_.get_table_relid(_qualified_table_name(table)),
+        deferred=True,
+        group="__audit__",
     )
-    rowkey = orm.column_property(fn_.get_pk_values(relid, jsonb), deferred=True)
+    rowkey = orm.column_property(
+        fn_.get_pk_values(relid, jsonb),
+        deferred=True,
+        group="__audit__",
+    )
 
     if hasattr(class_, "__audit_relid__") or hasattr(class_, "__audit_rowkey__"):
         # Joined-table subclasses override inherited mapped attributes; SQLAlchemy
@@ -236,19 +242,21 @@ def _normalize_client_addr(addr: t.Any) -> str | None:
 def _row_key_expression(
     mapper: orm.Mapper[t.Any], identity: tuple[t.Any, ...]
 ) -> sa.ColumnElement[t.Any]:
-    column_order = {
-        column.name: index for index, column in enumerate(mapper.local_table.c)
-    }
-    pairs = sorted(
-        zip(mapper.primary_key, identity, strict=True),
-        key=lambda pair: column_order[pair[0].name],
-    )
+    value_by_column: dict[sa.ColumnElement[t.Any], t.Any] = {}
+    for base_column, value in zip(mapper.primary_key, identity, strict=True):
+        value_by_column[base_column] = value
+        for equivalent in mapper._equivalent_columns.get(base_column, ()):
+            value_by_column[equivalent] = value
+    local_pk_columns = [column for column in mapper.local_table.c if column.primary_key]
     return sa.func.jsonb_build_array(
         *[
             sa.func.to_jsonb(
-                sa.cast(sa.literal(value, type_=column.type), column.type)
+                sa.cast(
+                    sa.literal(value_by_column[column], type_=column.type),
+                    column.type,
+                )
             ).op("#>>")(sa.literal_column("'{}'::text[]"))
-            for column, value in pairs
+            for column in local_pk_columns
         ]
     )
 
@@ -551,16 +559,18 @@ class PostgreSQLAudit:
             for class_, objs in groupby(objects, key=lambda o: o.__class__):
                 table = class_.__table__
                 mapper = sa.inspect(class_)
+                row_keys = []
                 for o in objs:
                     identity = sa.inspect(o).identity
                     if identity is None:
                         continue
+                    row_keys.append(_row_key_expression(mapper, identity))
+                if row_keys:
                     conditions.append(
                         sa.and_(
                             self.Activity.table_name == table.name,
                             self.Activity.schema_name == _table_schema(table),
-                            self.Activity.row_key
-                            == _row_key_expression(mapper, identity),
+                            self.Activity.row_key.in_(row_keys),
                         )
                     )
 

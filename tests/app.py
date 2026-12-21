@@ -81,6 +81,31 @@ class CompositeKeyArticle(BaseModel, Audit):
     __table_args__ = (PrimaryKeyConstraint("b", "a"),)
 
 
+class JtiParent(BaseModel, Audit):
+    __tablename__ = "jti_parent"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column()
+    name: Mapped[str | None]
+    __mapper_args__ = {  # noqa: RUF012
+        "polymorphic_identity": "jti_parent",
+        "polymorphic_on": "kind",
+    }
+
+
+class JtiChild(JtiParent):
+    __tablename__ = "jti_child"
+    id: Mapped[int] = mapped_column(ForeignKey("jti_parent.id"), primary_key=True)
+    extra: Mapped[str | None]
+    __mapper_args__ = {"polymorphic_identity": "jti_child"}  # noqa: RUF012
+
+
+class RenamedPkChild(JtiParent):
+    __tablename__ = "jti_renamed_child"
+    child_id: Mapped[int] = mapped_column(ForeignKey("jti_parent.id"), primary_key=True)
+    extra: Mapped[str | None]
+    __mapper_args__ = {"polymorphic_identity": "jti_renamed_child"}  # noqa: RUF012
+
+
 class Counter(BaseModel, Audit):
     __tablename__ = "counter"
     id: Mapped[int] = mapped_column(primary_key=True)
