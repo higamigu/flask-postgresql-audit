@@ -598,6 +598,7 @@ class TestLateAuditModels:
                 }
                 id: Mapped[int] = mapped_column(primary_key=True)
                 kind: Mapped[str] = mapped_column()
+                name: Mapped[str | None]
                 __mapper_args__ = {  # noqa: RUF012
                     "polymorphic_identity": "early",
                     "polymorphic_on": "kind",
@@ -616,9 +617,25 @@ class TestLateAuditModels:
             ]
             assert len(triggers) == 3
             assert all("'{api_secret}'" in trigger.definition for trigger in triggers)
-            with orm.Session() as session:
-                session.add(LateSTI(id=1, kind="late-sti", api_secret="secret"))
-                assert core.is_session_modified(session) is True
+            from .app import audit as global_audit
+
+            engine = sa.create_engine("sqlite://")
+            LateSTI.__table__.create(engine)
+            global_audit.remove_listeners()
+            try:
+                with orm.Session(engine) as session:
+                    child = LateSTI(
+                        id=1, kind="late-sti", name="child", api_secret="secret"
+                    )
+                    session.add(child)
+                    assert core.is_session_modified(session) is True
+                    session.flush()
+                    child.api_secret = "changed-secret"
+                    assert core.is_session_modified(session) is False
+                    child.name = "renamed"
+                    assert core.is_session_modified(session) is True
+            finally:
+                global_audit.attach_listeners()
         finally:
             alembic_registry._entities.clear()
             alembic_registry._entities.update(original_entities)
@@ -685,6 +702,10 @@ class TestLateAuditModels:
                 }
                 id: Mapped[int] = mapped_column(primary_key=True)
 
+            class ValidArticle(Base, Audit):
+                __tablename__ = "late_valid_article"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
             late_article = LateArticle
             with pytest.raises(ImproperlyConfigured, match="missing_column"):
                 orm.configure_mappers()
@@ -707,6 +728,17 @@ class TestLateAuditModels:
                 with pytest.raises(ImproperlyConfigured, match="missing_column"):
                     audit.receive_do_orm_execute(cast(Any, execute_state))
                 assert inserted == []
+            with pytest.raises(ImproperlyConfigured, match="missing_column"):
+                core.is_session_modified(
+                    cast(
+                        Any,
+                        SimpleNamespace(
+                            new=[ValidArticle(id=2)],
+                            deleted=[],
+                            dirty=[LateArticle(id=3)],
+                        ),
+                    )
+                )
         finally:
             alembic_registry._entities.clear()
             alembic_registry._entities.update(original_entities)
