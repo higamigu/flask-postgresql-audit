@@ -478,6 +478,21 @@ def _row_key_expression(
     return sa.func.jsonb_build_array(*key_parts)
 
 
+def _mapper_inheritance_chain(
+    mapper: orm.Mapper[t.Any],
+) -> list[orm.Mapper[t.Any]]:
+    mappers: list[orm.Mapper[t.Any]] = []
+    seen_tables: set[int] = set()
+    current: orm.Mapper[t.Any] | None = mapper
+    while current is not None:
+        local_table = current.local_table
+        if isinstance(local_table, sa.Table) and id(local_table) not in seen_tables:
+            seen_tables.add(id(local_table))
+            mappers.append(current)
+        current = current.inherits
+    return mappers
+
+
 def _default_actor_id() -> int | str | None:
     try:
         from flask_login import current_user  # type: ignore
@@ -1070,11 +1085,21 @@ class PostgreSQLAudit:
         if inspect.isclass(obj):
             if not issubclass(obj, Audit) or not hasattr(obj, "__table__"):
                 invalid_input(obj)
-            table = obj.__table__
-            stmt = stmt.filter(
-                self.Activity.table_name == table.name,
-                self.Activity.schema_name == self._resolve_table_schema(table),
-            )
+            mapper = sa.inspect(obj)
+            class_conditions = [
+                sa.and_(
+                    self.Activity.table_name == table.name,
+                    self.Activity.schema_name == self._resolve_table_schema(table),
+                )
+                for table in (
+                    t.cast(sa.Table, chain_mapper.local_table)
+                    for chain_mapper in _mapper_inheritance_chain(mapper)
+                )
+            ]
+            if len(class_conditions) == 1:
+                stmt = stmt.filter(class_conditions[0])
+            else:
+                stmt = stmt.filter(sa.or_(*class_conditions))
 
         else:
             if isinstance(obj, (str, bytes, bytearray)):
@@ -1093,15 +1118,20 @@ class PostgreSQLAudit:
                 objects_by_class.setdefault(o.__class__, []).append(o)
             conditions = []
             for class_, objs in objects_by_class.items():
-                table = class_.__table__
                 mapper = sa.inspect(class_)
-                row_keys = []
+                identities = []
                 for o in objs:
                     identity = sa.inspect(o).identity
-                    if identity is None:
-                        continue
-                    row_keys.append(_row_key_expression(mapper, identity))
-                if row_keys:
+                    if identity is not None:
+                        identities.append(identity)
+                if not identities:
+                    continue
+                for chain_mapper in _mapper_inheritance_chain(mapper):
+                    table = t.cast(sa.Table, chain_mapper.local_table)
+                    row_keys = [
+                        _row_key_expression(chain_mapper, identity)
+                        for identity in identities
+                    ]
                     conditions.append(
                         sa.and_(
                             self.Activity.table_name == table.name,
