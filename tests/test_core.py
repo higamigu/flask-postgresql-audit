@@ -2,7 +2,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
-from .app import Article, audit, db
+from .app import Article, Counter, Tagged, audit, db
 
 
 @pytest.fixture
@@ -37,6 +37,49 @@ def cleanup_audited_row(model_cls: type, row_id: int) -> None:
                 sa.delete(transaction).where(transaction.c.id.in_(tx_ids))
             )
         session.commit()
+
+
+def assert_activity_has_transaction(model_cls: type, row_id: int) -> None:
+    with Session(db.engine) as session:
+        activities = session.scalars(
+            sa.select(audit.Activity).where(
+                audit.Activity.table_name == model_cls.__tablename__,
+                audit.Activity.row_key == [str(row_id)],
+            )
+        ).all()
+        assert len(activities) == 1
+        activity = activities[0]
+        assert activity.transaction_id is not None
+        transaction = session.get(audit.Transaction, activity.transaction_id)
+        assert transaction is not None
+        assert transaction.actor_id == "test_actor"
+        assert str(transaction.client_addr) == "127.0.0.1"
+
+
+class TestNewRowsWithoutTrackedChanges:
+    def test_server_default_only_row_gets_transaction(self, audit_getters):
+        with Session(db.engine) as session:
+            counter = Counter()
+            session.add(counter)
+            session.commit()
+            counter_id = counter.id
+
+        try:
+            assert_activity_has_transaction(Counter, counter_id)
+        finally:
+            cleanup_audited_row(Counter, counter_id)
+
+    def test_excluded_only_row_gets_transaction(self, audit_getters):
+        with Session(db.engine) as session:
+            tagged = Tagged(secret="hidden")
+            session.add(tagged)
+            session.commit()
+            tagged_id = tagged.id
+
+        try:
+            assert_activity_has_transaction(Tagged, tagged_id)
+        finally:
+            cleanup_audited_row(Tagged, tagged_id)
 
 
 class TestBulkOrmStatements:
