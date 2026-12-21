@@ -108,7 +108,9 @@ class TestReorderMigrationOps:
         from flask_postgresql_audit.alembic import entities
 
         function = entities.create_activity_factory(
-            schema_name="public", schema_prefix="public.", jsonb_subtract_join_type="LEFT"
+            schema_name="public",
+            schema_prefix="public.",
+            jsonb_subtract_join_type="LEFT",
         )
         trigger = _audit_trigger()
         directive = _reorder(
@@ -131,7 +133,9 @@ class TestReorderMigrationOps:
         from flask_postgresql_audit.alembic import entities
 
         function = entities.create_activity_factory(
-            schema_name="public", schema_prefix="public.", jsonb_subtract_join_type="LEFT"
+            schema_name="public",
+            schema_prefix="public.",
+            jsonb_subtract_join_type="LEFT",
         )
         directive = _reorder(
             upgrade=[
@@ -149,7 +153,9 @@ class TestReorderMigrationOps:
         from flask_postgresql_audit.alembic import entities
 
         function = entities.create_activity_factory(
-            schema_name="public", schema_prefix="public.", jsonb_subtract_join_type="LEFT"
+            schema_name="public",
+            schema_prefix="public.",
+            jsonb_subtract_join_type="LEFT",
         )
         directive = _reorder(
             upgrade=[
