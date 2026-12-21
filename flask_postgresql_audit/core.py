@@ -210,7 +210,7 @@ class PostgreSQLAudit:
             or orm_execute_state.is_update
             or orm_execute_state.is_delete
         ) and any(
-            isinstance(mapper.class_, Audit) for mapper in orm_execute_state.all_mappers
+            issubclass(mapper.class_, Audit) for mapper in orm_execute_state.all_mappers
         ):
             self.insert_transaction(orm_execute_state.session)
 
