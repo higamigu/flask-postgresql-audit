@@ -1,4 +1,6 @@
 import inspect
+import ipaddress
+import logging
 import typing as t
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -17,6 +19,8 @@ from .alembic import register_triggers, setup_db
 from .models import activity_model_factory, transaction_model_factory
 from .typing import AnyAttribute
 from .utils import load_template
+
+logger = logging.getLogger(__name__)
 
 _pg_audit_enabled: ContextVar[bool] = ContextVar("pg_audit_enabled", default=True)
 _pg_audit_disabled_connections: ContextVar[list[sa.Connection] | None] = ContextVar(
@@ -133,6 +137,20 @@ def is_session_modified(session: orm.Session):
         for obj in session
         if isinstance(obj, Audit)
     )
+
+
+def _normalize_client_addr(addr: t.Any) -> str | None:
+    if addr is None:
+        return None
+    text = addr.strip() if isinstance(addr, str) else str(addr)
+    if not text:
+        return None
+    try:
+        ipaddress.ip_interface(text)
+    except ValueError:
+        logger.warning("Ignoring invalid client_addr value: %r", addr)
+        return None
+    return text
 
 
 def _default_actor_id() -> int | str | None:
@@ -279,7 +297,7 @@ class PostgreSQLAudit:
             values = {
                 "native_transaction_id": sa.func.pg_current_xact_id(),
                 "issued_at": sa.text("NOW() AT TIME ZONE 'UTC'"),
-                "client_addr": self.get_client_addr(),
+                "client_addr": _normalize_client_addr(self.get_client_addr()),
                 "actor_id": self.get_actor_id(),
             }
 
