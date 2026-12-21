@@ -16,7 +16,6 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, PendingRollbackError, SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm.interfaces import MANYTOMANY, ONETOMANY
-from sqlalchemy.sql.elements import quoted_name
 from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.util import OrderedSet, WeakSequence
 
@@ -92,6 +91,57 @@ def _compile_audit_schema_function(element, compiler, **kw):
         name = element.name
     args = ", ".join(compiler.process(clause, **kw) for clause in element.clauses)
     return f"{name}({args})"
+
+
+class _QuotedSchemaFunction(FunctionElement):
+    inherit_cache = True
+    schema_name: str
+    function_name: str
+    name: str
+
+    def __init__(self, schema_name: str, function_name: str, *args: t.Any):
+        super().__init__(*args)
+        self.schema_name = schema_name
+        self.function_name = function_name
+        self.name = function_name
+
+    def _gen_cache_key(self, anon_map, bindparams):
+        return (
+            "quoted_schema_function",
+            self.schema_name,
+            self.function_name,
+            tuple(
+                clause._gen_cache_key(anon_map, bindparams) for clause in self.clauses
+            ),
+        )
+
+
+@compiles(_QuotedSchemaFunction)
+def _compile_quoted_schema_function(element, compiler, **kw):
+    schema = compiler.preparer.quote_schema(element.schema_name)
+    function = compiler.preparer.quote(element.function_name)
+    args = ", ".join(compiler.process(clause, **kw) for clause in element.clauses)
+    return f"{schema}.{function}({args})"
+
+
+class _AuditFunctionCall:
+    def __init__(self, schema_name: str, function_name: str):
+        self.schema_name = schema_name
+        self.function_name = function_name
+
+    def __call__(self, *args: t.Any):
+        return _QuotedSchemaFunction(self.schema_name, self.function_name, *args)
+
+
+class _AuditFunctionNamespace:
+    def __init__(self, schema_name: str):
+        self.schema_name = schema_name
+
+    def __getattr__(self, name: str):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        name = name.removesuffix("_")
+        return _AuditFunctionCall(self.schema_name, name)
 
 
 class Audit:
@@ -479,10 +529,10 @@ class PostgreSQLAudit:
         default_schema: str | None = None,
         **kw,
     ):
-        if schema_name is not None and '"' in schema_name:
+        if schema_name is not None and ('"' in schema_name or "\\" in schema_name):
             raise ValueError(
-                "schema_name cannot contain embedded double quotes because "
-                "alembic_utils cannot safely represent them"
+                "schema_name cannot contain embedded double quotes or backslashes "
+                "because alembic_utils cannot safely represent them"
             )
         self._actor_cls = actor_cls
         self.schema_name = schema_name
@@ -504,16 +554,18 @@ class PostgreSQLAudit:
                 schema = connection.scalar(sa.text("SELECT current_schema()"))
                 connection.detach()
         except (SQLAlchemyError, OSError, RuntimeError) as exc:
-            logger.warning(
-                "Could not resolve current_schema(); using public as the "
-                "default schema: %s",
+            logger.error(
+                "Could not resolve current_schema(); falling back to public. "
+                "Pass default_schema= explicitly if the default schema is not "
+                "public: %s",
                 exc,
             )
             return None
         if isinstance(schema, str) and schema:
             return schema
-        logger.warning(
-            "current_schema() returned no schema; using public as the default schema"
+        logger.error(
+            "current_schema() returned no schema; falling back to public. "
+            "Pass default_schema= explicitly if the default schema is not public"
         )
         return None
 
@@ -555,7 +607,7 @@ class PostgreSQLAudit:
     def func(self) -> "_FunctionGenerator":
         schema_name = self._audit_schema_name()
         if schema_name and schema_name != "public":
-            return getattr(sa.func, quoted_name(schema_name, True))
+            return t.cast("_FunctionGenerator", _AuditFunctionNamespace(schema_name))
         return sa.func
 
     def _disable_connection(

@@ -54,9 +54,10 @@ class TestQuotedSchemaNames:
         create_sql = str(function.to_sql_statement_create())
         assert f'"{schema_name}"."create_activity"' in create_sql
 
-    def test_schema_name_with_embedded_quote_is_rejected(self):
-        with pytest.raises(ValueError, match="embedded double quotes"):
-            PostgreSQLAudit(schema_name='a"b')
+    @pytest.mark.parametrize("schema_name", ['a"b', "a\\b"])
+    def test_schema_name_with_unsupported_characters_is_rejected(self, schema_name):
+        with pytest.raises(ValueError, match="alembic_utils"):
+            PostgreSQLAudit(schema_name=schema_name)
 
     def test_schema_ddl_escapes_embedded_quotes(self):
         statements = []
@@ -495,12 +496,28 @@ with context.begin_transaction():
 
 
 class TestAuditFunctionNamespace:
-    def test_func_property_quotes_schema(self):
-        audit = PostgreSQLAudit(schema_name="Audit-Log")
+    @pytest.mark.parametrize(
+        ("schema_name", "expected"),
+        [
+            ("Audit-Log", '"Audit-Log".some_function('),
+            ("AuditLog", '"AuditLog".some_function('),
+            ("user", '"user".some_function('),
+        ],
+    )
+    def test_func_property_quotes_schema(self, schema_name, expected):
+        audit = PostgreSQLAudit(schema_name=schema_name)
         statement = sa.select(audit.func.some_function(1)).compile(
             dialect=postgresql.dialect()
         )
-        assert '"Audit-Log".some_function(' in str(statement)
+        assert expected in str(statement)
+
+    def test_public_func_property_stays_unquoted(self):
+        audit = PostgreSQLAudit(schema_name="public")
+        statement = sa.select(audit.func.some_function(1)).compile(
+            dialect=postgresql.dialect()
+        )
+        assert "some_function(" in str(statement)
+        assert '"public".some_function(' not in str(statement)
 
     def test_explicit_default_schema_skips_lookup(self):
         audit = PostgreSQLAudit(default_schema="tenant_default_override")
