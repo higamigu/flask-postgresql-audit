@@ -61,7 +61,9 @@ class Audit:
             table = class_.__table__
             jsonb = sa.func.to_jsonb(table.table_valued())
 
-            relid = orm.column_property(fn_.get_table_relid(class_.__tablename__))
+            relid = orm.column_property(
+                fn_.get_table_relid(_qualified_table_name(table))
+            )
             rowkey = orm.column_property(fn_.get_pk_values(relid, jsonb))
 
             mapper.add_property("__audit_relid__", relid)
@@ -94,6 +96,11 @@ def get_audit_models(registry: orm.registry):
         if issubclass(mapper.class_, Audit):
             models.add(mapper.class_)
     return models
+
+
+def _qualified_table_name(table: sa.Table) -> str:
+    parts = [table.name] if not table.schema else [table.schema, table.name]
+    return ".".join(f'"{str(part).replace(chr(34), chr(34) * 2)}"' for part in parts)
 
 
 def inject_model_metadata(models: t.Iterable[type[Audit]], **kwargs):
@@ -324,7 +331,10 @@ class PostgreSQLAudit:
 
         if inspect.isclass(obj):
             class_ = t.cast(type[Audit], obj)
-            stmt = stmt.filter(self.Activity.table_name == class_.__tablename__)
+            stmt = stmt.filter(
+                self.Activity.table_name == class_.__tablename__,
+                self.Activity.schema_name == (class_.__table__.schema or "public"),
+            )
 
         else:
             objects = list(obj) if isinstance(obj, t.Sequence) else [obj]
@@ -333,6 +343,8 @@ class PostgreSQLAudit:
                 conditions.append(
                     sa.and_(
                         self.Activity.table_name == class_.__tablename__,
+                        self.Activity.schema_name
+                        == (class_.__table__.schema or "public"),
                         self.Activity.row_key.in_([o.__audit_rowkey__ for o in objs]),
                     )
                 )

@@ -73,6 +73,19 @@ class Tagged(BaseModel, Audit):
     secret: Mapped[str | None]
 
 
+class Thing(BaseModel, Audit):
+    __tablename__ = "thing"
+    __table_args__ = {"schema": "probe_other"}  # noqa: RUF012
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str | None]
+
+
+class PublicThing(BaseModel, Audit):
+    __tablename__ = "thing"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str | None]
+
+
 class Document(BaseModel, DocumentStaging, Audit):
     __tablename__ = "document"
     id: Mapped[int] = mapped_column(primary_key=True)
