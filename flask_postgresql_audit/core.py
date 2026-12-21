@@ -613,7 +613,9 @@ class PostgreSQLAudit:
                 "initializing PostgreSQLAudit."
             )
 
-    def _probe_database(self, app: Flask, db: SQLAlchemy) -> tuple[str | None, t.Any]:
+    def _probe_database(
+        self, app: Flask, db: SQLAlchemy, *, has_override: bool = False
+    ) -> tuple[str | None, t.Any]:
         try:
             with app.app_context(), db.engine.connect() as connection:
                 version = connection.scalar(sa.text("SHOW server_version_num"))
@@ -622,13 +624,21 @@ class PostgreSQLAudit:
                 # it could be inherited across fork by a preloaded worker.
                 connection.detach()
         except (SQLAlchemyError, OSError, RuntimeError) as exc:
-            logger.warning(
-                "Could not inspect PostgreSQL database at init_app(); using "
-                "public as the default schema and skipping the server version "
-                "check. Pass default_schema= explicitly if the default schema "
-                "is not public: %s",
-                exc,
-            )
+            if has_override:
+                logger.warning(
+                    "Could not inspect PostgreSQL database at init_app(); using "
+                    "the default_schema override and skipping the server "
+                    "version check: %s",
+                    exc,
+                )
+            else:
+                logger.warning(
+                    "Could not inspect PostgreSQL database at init_app(); using "
+                    "public as the default schema and skipping the server "
+                    "version check. Pass default_schema= explicitly if the "
+                    "default schema is not public: %s",
+                    exc,
+                )
             return None, None
         if isinstance(schema, str) and schema and ('"' in schema or "\\" in schema):
             logger.warning(
@@ -652,12 +662,12 @@ class PostgreSQLAudit:
         return None
 
     def _check_transaction_column_type(self, session: orm.Session) -> None:
-        bind = session.get_bind()
+        bind = session.get_bind(mapper=self.Transaction)
         if bind in self._verified_binds:
             return
         if _is_alembic_context_active():
             return
-        connection = session.connection()
+        connection = session.connection(bind_arguments={"mapper": self.Transaction})
         raw_version = connection.execute(sa.text("SHOW server_version_num")).scalar()
         self._validate_server_version(raw_version)
         table = self.Transaction.__table__
@@ -910,7 +920,9 @@ class PostgreSQLAudit:
         if self._resolved_default_schema is not None:
             default_schema = self._resolved_default_schema
         else:
-            probed_schema, version = self._probe_database(app, db)
+            probed_schema, version = self._probe_database(
+                app, db, has_override=self._default_schema_override is not None
+            )
             if version is not None:
                 self._validate_server_version(version)
             default_schema = self._default_schema_override or probed_schema

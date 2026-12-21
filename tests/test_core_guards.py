@@ -55,7 +55,9 @@ class TestPostgreSQLVersionGuard:
             id: Mapped[int] = mapped_column(primary_key=True)
 
         monkeypatch.setattr(
-            audit, "_probe_database", lambda app, db: ("public", "130000")
+            audit,
+            "_probe_database",
+            lambda app, db, has_override=False: ("public", "130000"),
         )
         db.init_app(app)
         with pytest.raises(ImproperlyConfigured, match="PostgreSQL 14 or newer"):
@@ -99,10 +101,10 @@ class TestTransactionColumnGuard:
             def __init__(self):
                 self.connection_obj = Connection()
 
-            def get_bind(self):
+            def get_bind(self, mapper=None, **kw):
                 return engine
 
-            def connection(self):
+            def connection(self, bind_arguments=None):
                 return self.connection_obj
 
         return FakeSession()
@@ -147,7 +149,9 @@ class TestTransactionColumnGuard:
     def test_skipped_while_alembic_context_active(self, monkeypatch):
         monkeypatch.setattr(core, "_is_alembic_context_active", lambda: True)
         audit = self._audit(monkeypatch)
-        audit._check_transaction_column_type(SimpleNamespace(get_bind=lambda: object()))
+        audit._check_transaction_column_type(
+            SimpleNamespace(get_bind=lambda **kw: object())
+        )
 
     def test_alembic_context_detection_uses_active_proxy(self):
         from alembic.config import Config
