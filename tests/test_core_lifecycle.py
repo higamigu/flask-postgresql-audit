@@ -1,6 +1,6 @@
 import logging
 import warnings
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import pytest
 import sqlalchemy as sa
@@ -573,6 +573,85 @@ class TestLateAuditModels:
         finally:
             alembic_registry._entities.clear()
             alembic_registry._entities.update(original_entities)
+
+    def test_late_sti_parent_can_exclude_subclass_column(self, monkeypatch):
+        app = _local_app("late-sti-exclude")
+        db = SQLAlchemy()
+        audit = PostgreSQLAudit(schema_name="audit")
+        monkeypatch.setattr(audit, "setup_db", lambda: None)
+        monkeypatch.setattr(audit, "attach_listeners", lambda: None)
+        original_entities = alembic_registry._entities.copy()
+
+        try:
+
+            class Base(db.Model):  # ty: ignore[unsupported-base]
+                __abstract__ = True
+
+            db.init_app(app)
+            audit.init_app(app, db)
+
+            class EarlyArticle(Base, Audit):
+                __tablename__ = "late_sti_exclude_parent"
+                __audit_args__: ClassVar[dict[str, list[str]]] = {
+                    "exclude": ["api_secret"]
+                }
+                id: Mapped[int] = mapped_column(primary_key=True)
+                kind: Mapped[str] = mapped_column()
+                __mapper_args__ = {  # noqa: RUF012
+                    "polymorphic_identity": "early",
+                    "polymorphic_on": "kind",
+                }
+
+            class LateSTI(EarlyArticle):
+                api_secret: Mapped[str | None]
+                __mapper_args__ = {"polymorphic_identity": "late-sti"}  # noqa: RUF012
+
+            assert LateSTI.__audit_schema__ == "audit"
+            triggers = [
+                entity
+                for entity in audit.pg_audit_entities
+                if isinstance(entity, PGTrigger)
+                and "late_sti_exclude_parent" in entity.identity
+            ]
+            assert len(triggers) == 3
+            assert all("'{api_secret}'" in trigger.definition for trigger in triggers)
+        finally:
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+
+    def test_late_model_invalid_exclude_column_fails_when_configured(self, monkeypatch):
+        app = _local_app("late-invalid-exclude")
+        db = SQLAlchemy()
+        audit = PostgreSQLAudit(schema_name="audit")
+        monkeypatch.setattr(audit, "setup_db", lambda: None)
+        monkeypatch.setattr(audit, "attach_listeners", lambda: None)
+        original_entities = alembic_registry._entities.copy()
+        late_article = None
+        try:
+
+            class Base(db.Model):  # ty: ignore[unsupported-base]
+                __abstract__ = True
+
+            db.init_app(app)
+            audit.init_app(app, db)
+
+            class LateArticle(Base, Audit):
+                __tablename__ = "late_invalid_exclude_article"
+                __audit_args__: ClassVar[dict[str, list[str]]] = {
+                    "exclude": ["missing_column"]
+                }
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            late_article = LateArticle
+            with pytest.raises(ImproperlyConfigured, match="missing_column"):
+                orm.configure_mappers()
+        finally:
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+            if late_article is not None:
+                audit.pg_audit_classes.discard(late_article)
+                core._registry_audits.pop(late_article.registry, None)
+                core._audit_args_validation_cache.pop(late_article, None)
 
 
 class TestAuditExpressionCaching:

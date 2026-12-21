@@ -1,4 +1,5 @@
 import warnings
+from types import MappingProxyType
 from typing import ClassVar
 
 import pytest
@@ -226,10 +227,45 @@ class TestAuditArgsValidation:
         assert len(triggers) == 3
         assert all("'{password_hash}'" in trigger.definition for trigger in triggers)
 
-    def test_exclude_generator_is_normalized(self):
-        model = self._model({"exclude": (name for name in ["password_hash"])})
+    def test_exclude_rejects_one_shot_iterator(self):
+        model = self._model({"exclude": iter(["password_hash"])})
+        with pytest.raises(core.ImproperlyConfigured, match="iterator"):
+            core._validate_audit_args(model)
+
+    def test_exclude_accepts_non_dict_mapping_with_sequence(self):
+        model = self._model(MappingProxyType({"exclude": ("password_hash",)}))
         assert core._validate_audit_args(model) == ["password_hash"]
         assert core._validate_audit_args(model) == ["password_hash"]
+
+    def test_child_copy_of_iterator_exclude_raises_improperly_configured(self):
+        model = self._model({"exclude": iter(["password_hash"])})
+
+        class Child(model):  # type: ignore[misc, valid-type]
+            pass
+
+        with pytest.raises(core.ImproperlyConfigured, match="iterator"):
+            core._validate_audit_args(Child)
+
+    def test_exclude_uses_database_column_name_when_key_differs(self):
+        from flask_postgresql_audit.alembic import setup as alembic_setup
+
+        class Base(DeclarativeBase):
+            pass
+
+        class Model(Base, Audit):
+            __tablename__ = "audit_args_key_name"
+            __audit_args__: ClassVar[dict[str, list[str]]] = {"exclude": ["secret_db"]}
+            id = sa.Column(sa.Integer, primary_key=True)
+            secret = sa.Column("secret_db", sa.String, key="secret")
+
+        orm.configure_mappers()
+        audit = PostgreSQLAudit(schema_name="public")
+        triggers = alembic_setup._trigger_entities_for_model(audit, Model)
+        assert all("'{secret_db}'" in trigger.definition for trigger in triggers)
+
+        Model.__audit_args__ = {"exclude": ["secret"]}
+        with pytest.raises(core.ImproperlyConfigured, match="unknown.*secret"):
+            alembic_setup._trigger_entities_for_model(audit, Model)
 
     def test_joined_child_inherits_and_validates_parent_exclude(self):
         class Base(DeclarativeBase):
