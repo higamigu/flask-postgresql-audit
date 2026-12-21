@@ -24,8 +24,16 @@ from .utils import load_template
 logger = logging.getLogger(__name__)
 
 _pg_audit_enabled: ContextVar[bool] = ContextVar("pg_audit_enabled", default=True)
-_pg_audit_disabled_connections: ContextVar[list[sa.Connection] | None] = ContextVar(
-    "pg_audit_disabled_connections", default=None
+
+
+class _DisabledSessions:
+    def __init__(self) -> None:
+        self.counts: dict[orm.Session, int] = {}
+        self.connections: dict[orm.Session, list[sa.Connection]] = {}
+
+
+_pg_audit_disabled_sessions: ContextVar[_DisabledSessions | None] = ContextVar(
+    "pg_audit_disabled_sessions", default=None
 )
 
 if t.TYPE_CHECKING:
@@ -132,6 +140,14 @@ def is_object_modified(obj: object):
     return False
 
 
+def _resolve_session(
+    session: orm.Session | orm.scoped_session[t.Any],
+) -> orm.Session:
+    if isinstance(session, orm.scoped_session):
+        return session()
+    return session
+
+
 def _has_audited_relationship_change(obj: object) -> bool:
     state = sa.inspect(obj)
     mapper = state.mapper
@@ -213,11 +229,20 @@ class PostgreSQLAudit:
 
     @property
     def pg_audit_enabled(self) -> bool:
-        return _pg_audit_enabled.get()
+        if not _pg_audit_enabled.get():
+            return False
+        disabled = _pg_audit_disabled_sessions.get()
+        return not disabled or not disabled.counts
 
     @pg_audit_enabled.setter
     def pg_audit_enabled(self, value: bool) -> None:
         _pg_audit_enabled.set(value)
+
+    def _is_enabled_for_session(self, session: orm.Session) -> bool:
+        if not _pg_audit_enabled.get():
+            return False
+        disabled = _pg_audit_disabled_sessions.get()
+        return not disabled or session not in disabled.counts
 
     def __init__(
         self,
@@ -251,11 +276,16 @@ class PostgreSQLAudit:
             return getattr(sa.func, self.schema_name)
         return sa.func
 
-    def _disable_connection(self, connection: sa.Connection) -> None:
+    def _disable_connection(
+        self, connection: sa.Connection, session: orm.Session | None = None
+    ) -> None:
         connection.execute(self.set_local("'false'"))
-        connections = _pg_audit_disabled_connections.get()
-        if connections is not None and connection not in connections:
-            connections.append(connection)
+        if session is not None:
+            disabled = _pg_audit_disabled_sessions.get()
+            if disabled is not None and session in disabled.counts:
+                connections = disabled.connections.setdefault(session, [])
+                if connection not in connections:
+                    connections.append(connection)
 
     def _enable_connections(self, connections: list[sa.Connection]) -> None:
         for connection in connections:
@@ -276,27 +306,28 @@ class PostgreSQLAudit:
 
     @contextmanager
     def disable(self, session: orm.Session | orm.scoped_session[t.Any]):
-        existing = _pg_audit_disabled_connections.get()
-        outermost = existing is None
-        connections_token: Token[list[sa.Connection] | None] | None = None
-        if outermost:
-            disabled_connections: list[sa.Connection] = []
-            connections_token = _pg_audit_disabled_connections.set(disabled_connections)
-        else:
-            disabled_connections = existing
-        token = _pg_audit_enabled.set(False)
+        actual_session = _resolve_session(session)
+        disabled = _pg_audit_disabled_sessions.get()
+        token: Token[_DisabledSessions | None] | None = None
+        if disabled is None:
+            disabled = _DisabledSessions()
+            token = _pg_audit_disabled_sessions.set(disabled)
+        disabled.counts[actual_session] = disabled.counts.get(actual_session, 0) + 1
         try:
-            connection = session.connection()
+            connection = actual_session.connection()
             # after_begin may already have sent this for a new transaction.
-            self._disable_connection(connection)
+            self._disable_connection(connection, actual_session)
             yield
         finally:
-            _pg_audit_enabled.reset(token)
-            if outermost:
-                _pg_audit_disabled_connections.reset(
-                    t.cast(Token[list[sa.Connection] | None], connections_token)
-                )
-                self._enable_connections(disabled_connections)
+            remaining = disabled.counts[actual_session] - 1
+            if remaining:
+                disabled.counts[actual_session] = remaining
+            else:
+                disabled.counts.pop(actual_session, None)
+                connections = disabled.connections.pop(actual_session, [])
+                self._enable_connections(connections)
+            if not disabled.counts and token is not None:
+                _pg_audit_disabled_sessions.reset(token)
 
     def set_local(self, value: t.Any, var: str = "enable_audit"):
         return sa.text(f"SET LOCAL flask_pga.{var} = {value}")
@@ -319,11 +350,12 @@ class PostgreSQLAudit:
             self.insert_transaction(session)
 
     def receive_after_begin(self, session: orm.Session, transaction, connection):
-        if not self.pg_audit_enabled:
-            self._disable_connection(connection)
+        if not self._is_enabled_for_session(session):
+            self._disable_connection(connection, session)
 
     def insert_transaction(self, session: orm.Session):
-        if self.pg_audit_enabled:
+        session = _resolve_session(session)
+        if self._is_enabled_for_session(session):
             values = {
                 "native_transaction_id": sa.func.pg_current_xact_id(),
                 "issued_at": sa.text("NOW() AT TIME ZONE 'UTC'"),
