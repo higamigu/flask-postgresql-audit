@@ -600,6 +600,7 @@ class TestAuditExpressionCaching:
 class TestComparatorMetadataLookup:
     def test_falls_back_to_matching_table_metadata(self, monkeypatch):
         from types import SimpleNamespace
+        from weakref import WeakKeyDictionary
 
         from alembic.operations import ops
 
@@ -623,6 +624,7 @@ class TestComparatorMetadataLookup:
                 return False
 
         db.init_app(app)
+        monkeypatch.setattr(setup_module, "_metadata_audits", WeakKeyDictionary())
         monkeypatch.setattr(audit, "attach_listeners", lambda: None)
         monkeypatch.setattr(
             setup_module, "legacy_constraint_op", lambda connection, schema: None
@@ -636,6 +638,7 @@ class TestComparatorMetadataLookup:
             audit.init_app(app, db)
             copied_metadata = sa.MetaData()
             audit.Activity.__table__.to_metadata(copied_metadata)
+            audit.Transaction.__table__.to_metadata(copied_metadata)
             context = SimpleNamespace(
                 metadata=copied_metadata,
                 connection=FakeConnection(),
@@ -672,3 +675,110 @@ class TestFailedFirstInit:
 
         assert not hasattr(audit, "Base")
         assert "postgresql-audit" not in app.extensions
+
+
+class TestComparatorFallbackRegressions:
+    class _FakeAudit:
+        def __init__(self, schema_name: str):
+            metadata = sa.MetaData()
+            self.Base = type("Base", (), {"metadata": metadata})
+            self.Activity = type(
+                "Activity",
+                (),
+                {
+                    "__table__": sa.Table(
+                        "pga_activity",
+                        metadata,
+                        sa.Column("id", sa.Integer, primary_key=True),
+                        schema=schema_name,
+                    )
+                },
+            )
+            self.Transaction = type(
+                "Transaction",
+                (),
+                {
+                    "__table__": sa.Table(
+                        "pga_transaction",
+                        metadata,
+                        sa.Column("id", sa.Integer, primary_key=True),
+                        schema=schema_name,
+                    )
+                },
+            )
+            self.context = {"schema_name": schema_name}
+            self.pg_audit_entities = set()
+
+    def _install(self, monkeypatch, *audits):
+        from weakref import WeakKeyDictionary, ref
+
+        from flask_postgresql_audit.alembic import setup as setup_module
+
+        registry_map: WeakKeyDictionary[sa.MetaData, Any] = WeakKeyDictionary()
+        for audit in audits:
+            registry_map[audit.Base.metadata] = ref(audit)
+        monkeypatch.setattr(setup_module, "_metadata_audits", registry_map)
+        monkeypatch.setattr(
+            setup_module, "legacy_constraint_op", lambda connection, schema: None
+        )
+        monkeypatch.setattr(
+            setup_module,
+            "get_blind_migration_op",
+            lambda entity, connection, cache=None: None,
+        )
+        return setup_module
+
+    def _run_comparator(self, setup_module, target_metadata, connection):
+        from types import SimpleNamespace
+
+        from alembic.operations import ops
+
+        upgrade_ops = ops.UpgradeOps(ops=[])
+        context = SimpleNamespace(
+            metadata=target_metadata,
+            connection=connection,
+            opts={},
+        )
+        setup_module.compare_audit_schema(cast(Any, context), upgrade_ops, set())
+        return upgrade_ops.ops
+
+    def _fake_connection(self, schema_exists: bool = False):
+        class FakeConnection:
+            def scalar(self, statement, params):
+                return schema_exists
+
+        return FakeConnection()
+
+    def test_unrelated_metadata_with_two_audits_emits_nothing(self, monkeypatch):
+        first = self._FakeAudit("schema_a")
+        second = self._FakeAudit("schema_b")
+        setup_module = self._install(monkeypatch, first, second)
+
+        operations = self._run_comparator(
+            setup_module, sa.MetaData(), self._fake_connection()
+        )
+
+        assert operations == []
+
+    def test_ambiguous_matching_metadata_emits_nothing(self, monkeypatch):
+        first = self._FakeAudit("schema_same")
+        second = self._FakeAudit("schema_same")
+        setup_module = self._install(monkeypatch, first, second)
+        copied = sa.MetaData()
+        first.Activity.__table__.to_metadata(copied)
+        first.Transaction.__table__.to_metadata(copied)
+
+        operations = self._run_comparator(setup_module, copied, self._fake_connection())
+
+        assert operations == []
+
+    def test_activity_only_copy_with_two_audits_emits_nothing(self, monkeypatch):
+        first = self._FakeAudit("schema_one")
+        second = self._FakeAudit("schema_two")
+        setup_module = self._install(monkeypatch, first, second)
+        copied = sa.MetaData()
+        first.Activity.__table__.to_metadata(copied)
+
+        operations = self._run_comparator(setup_module, copied, self._fake_connection())
+
+        assert operations == []
