@@ -1,3 +1,4 @@
+import copy
 import inspect
 import ipaddress
 import logging
@@ -45,7 +46,7 @@ class ImproperlyConfigured(Exception):
 
 class Audit:
     __audit_args__: t.ClassVar[dict] = {}
-    __audit_schema__: str = ""
+    __audit_schema__: t.ClassVar[str | None]
 
     __audit_relid__: orm.Mapped[int]
     __audit_rowkey__: orm.Mapped[list[str]]
@@ -59,33 +60,9 @@ class Audit:
         def __init__(self, **kw: t.Any): ...
 
     def __init_subclass__(cls, *args, **kwargs) -> None:
-        if not hasattr(cls, "__audit_args__"):
-            cls.__audit_args__ = {}
-
-        event.listen(orm.Mapper, "mapper_configured", cls.__init_audit__)
+        if "__audit_args__" not in cls.__dict__:
+            cls.__audit_args__ = copy.deepcopy(getattr(cls, "__audit_args__", {}))
         super().__init_subclass__(*args, **kwargs)
-
-    @classmethod
-    def __init_audit__(cls, mapper: orm.Mapper[t.Self], class_: type[t.Self]):
-        is_configured = getattr(class_, "__audit_configured__", False)
-        has_schema = hasattr(class_, "__audit_schema__")
-        if not is_configured and has_schema:
-            fn_ = sa.func
-            if class_.__audit_schema__ and class_.__audit_schema__ != "public":
-                fn_ = getattr(sa.func, class_.__audit_schema__)
-
-            table = class_.__table__
-            jsonb = sa.func.to_jsonb(table.table_valued())
-
-            relid = orm.column_property(
-                fn_.get_table_relid(_qualified_table_name(table))
-            )
-            rowkey = orm.column_property(fn_.get_pk_values(relid, jsonb))
-
-            mapper.add_property("__audit_relid__", relid)
-            mapper.add_property("__audit_rowkey__", rowkey)
-
-            class_.__audit_configured__ = True
 
 
 def get_modified_columns(obj: orm.DeclarativeBase):
@@ -121,6 +98,33 @@ def _qualified_table_name(table: sa.Table) -> str:
 
 def _table_schema(table: sa.Table) -> str:
     return table.schema or "public"
+
+
+def _configure_audit_mapper(mapper: orm.Mapper[t.Any], class_: type[t.Any]) -> None:
+    if not issubclass(class_, Audit):
+        return
+    if "__audit_configured__" in class_.__dict__:
+        return
+    if not hasattr(class_, "__audit_schema__"):
+        return
+
+    fn_ = sa.func
+    if class_.__audit_schema__ and class_.__audit_schema__ != "public":
+        fn_ = getattr(sa.func, class_.__audit_schema__)
+
+    table = class_.__table__
+    jsonb = sa.func.to_jsonb(table.table_valued())
+
+    relid = orm.column_property(fn_.get_table_relid(_qualified_table_name(table)))
+    rowkey = orm.column_property(fn_.get_pk_values(relid, jsonb))
+
+    mapper.add_property("__audit_relid__", relid)
+    mapper.add_property("__audit_rowkey__", rowkey)
+
+    class_.__audit_configured__ = True
+
+
+event.listen(orm.Mapper, "mapper_configured", _configure_audit_mapper)
 
 
 def inject_model_metadata(models: t.Iterable[type[Audit]], **kwargs):
@@ -471,6 +475,9 @@ class PostgreSQLAudit:
 
         self.pg_audit_classes = get_audit_models(self.Base.registry)
         inject_model_metadata(self.pg_audit_classes, schema=self.schema_name)
+        for mapper in self.Base.registry.mappers:
+            if mapper.configured:
+                _configure_audit_mapper(mapper, mapper.class_)
 
         self.setup_db()
         self.attach_listeners()
