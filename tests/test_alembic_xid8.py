@@ -4,6 +4,7 @@ import contextlib
 import subprocess
 import sys
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 import sqlalchemy as sa
@@ -12,7 +13,10 @@ from alembic.autogenerate.api import AutogenContext
 from alembic.migration import MigrationContext
 from alembic.operations import ops
 
-from flask_postgresql_audit.alembic import apply_xid8_type_changes
+from flask_postgresql_audit.alembic import (
+    apply_xid8_type_changes,
+    reorder_migration_ops,
+)
 from flask_postgresql_audit.alembic.constraint import (
     CREATE_BTREE_GIST,
     legacy_constraint_op,
@@ -108,6 +112,57 @@ class TestXID8AlembicSupport:
         rendered = render.render_op_text(context, alter)
 
         assert "postgresql_using='native_transaction_id::text::xid8'" in rendered
+        assert "flask_postgresql_audit.types.XID8()" in rendered
+
+    def test_renders_xid8_type_with_package_path(self):
+        context = AutogenContext(
+            MigrationContext.configure(dialect_name="postgresql"),
+            opts={
+                "alembic_module_prefix": "op.",
+                "sqlalchemy_module_prefix": "sa.",
+                "user_module_prefix": None,
+                "include_schemas": True,
+            },
+        )
+
+        rendered = render._repr_type(XID8(), context)
+
+        assert rendered == "flask_postgresql_audit.types.XID8()"
+        assert "from sqlalchemy.dialects import postgresql" not in context.imports
+
+    def test_reorder_adds_xid8_import_to_migration_script(self):
+        create = ops.CreateTableOp(
+            "pga_activity",
+            [sa.Column("native_transaction_id", XID8())],
+            schema="public",
+        )
+        directive = SimpleNamespace(
+            upgrade_ops=ops.UpgradeOps(ops=[create]),
+            downgrade_ops=ops.DowngradeOps(
+                ops=[ops.DropTableOp("pga_activity", schema="public")]
+            ),
+            imports=set(),
+        )
+
+        reorder_migration_ops(None, None, [cast(Any, directive)])
+
+        assert "import flask_postgresql_audit.types" in directive.imports
+
+    def test_reorder_skips_xid8_import_when_not_used(self):
+        create = ops.CreateTableOp(
+            "foo", [sa.Column("id", sa.Integer())], schema="public"
+        )
+        directive = SimpleNamespace(
+            upgrade_ops=ops.UpgradeOps(ops=[create]),
+            downgrade_ops=ops.DowngradeOps(
+                ops=[ops.DropTableOp("foo", schema="public")]
+            ),
+            imports=set(),
+        )
+
+        reorder_migration_ops(None, None, [cast(Any, directive)])
+
+        assert "import flask_postgresql_audit.types" not in directive.imports
 
 
 @pytest.mark.usefixtures("test_client")
@@ -203,6 +258,9 @@ class TestXID8LegacyMigrationGeneration:
         assert (
             generated.count("postgresql_using='native_transaction_id::text::xid8'") == 2
         )
+        assert "import flask_postgresql_audit.types" in generated
+        assert "flask_postgresql_audit.types.XID8()" in generated
+        assert "postgresql.XID8()" not in generated
         assert generated.index(drop_constraint) < generated.index(
             "create_unique_constraint('pga_transaction_unique_native_tx_id'"
         )
@@ -275,7 +333,7 @@ class TestXID8LegacyMigrationGeneration:
 
 
 def test_xid8_registered_without_init_app():
-    """Generated migrations reference ``postgresql.XID8`` directly."""
+    """Legacy migrations can still reference ``postgresql.XID8``."""
     code = (
         "import flask_postgresql_audit\n"
         "from sqlalchemy.dialects import postgresql\n"
@@ -283,3 +341,20 @@ def test_xid8_registered_without_init_app():
         "assert postgresql.XID8 is XID8\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_reflection_uses_package_xid8_type(monkeypatch):
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.dialects.postgresql.base import PGDialect
+
+    from flask_postgresql_audit.types import register_xid8_type
+
+    class ForeignXID8:
+        pass
+
+    monkeypatch.setitem(PGDialect.ischema_names, "xid8", ForeignXID8)
+    monkeypatch.setattr(postgresql, "XID8", ForeignXID8, raising=False)
+
+    register_xid8_type()
+
+    assert PGDialect.ischema_names["xid8"] is XID8
