@@ -9,7 +9,7 @@ Forked from [PostgreSQL-Audit](https://github.com/kvesteri/postgresql-audit), tr
 [Papertrail](https://github.com/airblade/paper_trail) and especially
 [Audit Trigger by 2ndQuadrant](https://github.com/2ndQuadrant/audit-trigger).
 
--   Stores audit recordss into single table called `pga_activity`
+-   Stores audit records into single table called `pga_activity`
 -   Uses trigger based approach to keep INSERTs, UPDATEs
     and DELETEs as fast as possible
 -   Tracks and stores actor identities into table called `pga_transaction`
@@ -94,8 +94,9 @@ activity = db.session.scalar(select(audit.Activity))
 activity.id  # 1
 activity.table_name  # 'article'
 activity.verb  # 'insert'
-activity.old_data  # None
-activity.changed_data  # {'id': '1', 'name': 'Some article'}
+activity.row_key  # ['1']
+activity.old_data  # {}
+activity.changed_data  # {'id': 1, 'name': 'Some article'}
 ```
 
 ``` python
@@ -106,8 +107,8 @@ activity = db.session.scalar(select(audit.Activity).order_by(desc("id")))
 activity.id  # 2
 activity.table_name  # 'article'
 activity.verb  # 'update'
-activity.object_id  # 1
-activity.old_data  # {'id': '1', 'name': 'Some article'}
+activity.row_key  # ['1']
+activity.old_data  # {'id': 1, 'name': 'Some article'}
 activity.changed_data  # {'name': 'Some other article'}
 ```
 
@@ -119,9 +120,9 @@ activity = db.session.scalar(select(audit.Activity).order_by(desc("id")))
 activity.id  # 3
 activity.table_name  # 'article'
 activity.verb  # 'delete'
-activity.object_id  # 1
-activity.old_data  # {'id': '1', 'name': 'Some other article'}
-activity.changed_data  # None
+activity.row_key  # ['1']
+activity.old_data  # {'id': 1, 'name': 'Some other article'}
+activity.changed_data  # {}
 ```
 
 ## Querying Activity History
@@ -195,6 +196,34 @@ def actor_id_getter():
 audit = PostgreSQLAudit(actor_id_getter=actor_id_getter)
 
 ...
+```
+
+## Options
+
+### Excluding columns from auditing
+
+Set `__audit_args__ = {"exclude": [...]}` on an audited model to omit
+columns from `old_data` and `changed_data`:
+
+``` python
+class Article(db.Model, Audit):
+    __tablename__ = "article"
+    __audit_args__ = {"exclude": ["secret"]}
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String)
+    secret = db.Column(db.String)
+```
+
+### Recording removed JSONB keys
+
+By default `jsonb_subtract()` only includes keys present in the new JSONB
+value when computing `changed_data`. Pass `jsonb_subtract_verbose=True` to
+`PostgreSQLAudit` to use a FULL OUTER JOIN, so keys removed from a JSONB
+column are included in `changed_data` with `null` values:
+
+``` python
+audit = PostgreSQLAudit(jsonb_subtract_verbose=True)
 ```
 
 ## Enable Alembic Logger
@@ -333,7 +362,7 @@ attach_listener()
 
 #### Lifecycle & Transitions
 
-- **`Docstatus` states**: `DRAFT` (0), `SUBMITTED` (1), `CANCELLED` (2), `REVISED` (3).
+- **`Docstatus` states**: `DRAFT` (`"draft"`), `SUBMITTED` (`"submitted"`), `CANCELLED` (`"cancelled"`), `REVISED` (`"revised"`). The PostgreSQL enum stores the member names (`DRAFT`, `SUBMITTED`, ...) by default.
 - **`doc.bump()`**: Advances document status (`DRAFT` -> `SUBMITTED` -> `CANCELLED`).
 - **`doc.revise(new_doc)`**: Creates a new revision `new_doc` from a `CANCELLED` document and sets state to `REVISED`.
 - **`doc.delete(session)`**: Deletes a `DRAFT` document. If it was a revision, reverts parent document status back to `CANCELLED`.
