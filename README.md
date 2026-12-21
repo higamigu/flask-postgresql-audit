@@ -238,7 +238,10 @@ attribution. Writes through Core connections or other database clients create a
 placeholder `pga_transaction` row with `actor_id` and `client_addr` set to
 `NULL`, so their activities still have a non-null `transaction_id`.
 Database-level `ON DELETE CASCADE` and `SET NULL` changes on audited child
-tables follow the same rules.
+tables follow the same rules. A `pga_transaction` row is created for each
+`Session` transaction that performs a DML statement or flush, even if no audited
+table changes. Regenerate and apply migrations so `create_activity()` uses the
+placeholder behavior for Core and database-client writes.
 
 ## Options
 
@@ -396,6 +399,11 @@ raise `ImproperlyConfigured` instead of silently auditing those columns. For
 joined-table inheritance, configure an inherited-table column on the class that
 owns that table. Regenerate and apply migrations after correcting `exclude` so
 the database triggers are updated.
+
+Starting with 1.3.0, placeholder `pga_transaction` rows for Core/database-client
+writes and database-level cascades are created by an updated `create_activity()`
+trigger. Regenerate and apply migrations to deploy the new function; until then
+those writes keep a `NULL` `transaction_id`.
 
 The old exclusion constraint allowed the same `native_transaction_id` to appear
 more than once when the rows were over an hour apart. This can happen after

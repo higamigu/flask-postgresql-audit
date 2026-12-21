@@ -3,6 +3,7 @@ DECLARE
     audit_row ${schema_prefix}pga_activity;
     excluded_cols text[] = ARRAY[]::text[];
     _transaction_id BIGINT;
+    _has_rows BOOLEAN := FALSE;
 BEGIN
     _transaction_id := (
         SELECT id
@@ -13,30 +14,54 @@ BEGIN
         LIMIT 1
     );
 
-    IF _transaction_id IS NULL THEN
-        INSERT INTO ${schema_prefix}pga_transaction(
-            native_transaction_id, issued_at, client_addr, actor_id)
-        VALUES (
-            pg_current_xact_id(),
-            statement_timestamp() AT TIME ZONE 'UTC',
-            NULL,
-            NULL)
-        ON CONFLICT (native_transaction_id) DO NOTHING
-        RETURNING id INTO _transaction_id;
-
-        IF _transaction_id IS NULL THEN
-            SELECT id
-            INTO _transaction_id
-            FROM ${schema_prefix}pga_transaction
-            WHERE native_transaction_id = pg_current_xact_id()
-                AND issued_at >= (NOW() - INTERVAL '1 day')
-            ORDER BY issued_at DESC
-            LIMIT 1;
-        END IF;
-    END IF;
-
     IF TG_ARGV[0] IS NOT NULL THEN
         excluded_cols = TG_ARGV[0]::text[];
+    END IF;
+
+    IF _transaction_id IS NULL THEN
+        IF TG_OP = 'UPDATE' THEN
+            SELECT EXISTS (
+                SELECT 1
+                FROM (
+                        SELECT *
+                        FROM (
+                                SELECT row_to_json(old_table.*)::jsonb AS old_data, row_number() OVER ()
+                                FROM old_table
+                            ) AS old_table
+                            JOIN (
+                                SELECT row_to_json(new_table.*)::jsonb AS new_data, row_number() OVER ()
+                                FROM new_table
+                            ) AS new_table
+                            USING(row_number)
+                    ) as sub
+                WHERE ${schema_prefix}jsonb_subtract(new_data, old_data) - excluded_cols != '{}'::jsonb
+            ) INTO _has_rows;
+        ELSIF TG_OP = 'INSERT' THEN
+            SELECT EXISTS (SELECT 1 FROM new_table) INTO _has_rows;
+        ELSE
+            SELECT EXISTS (SELECT 1 FROM old_table) INTO _has_rows;
+        END IF;
+
+        IF _has_rows THEN
+            INSERT INTO ${schema_prefix}pga_transaction(
+                native_transaction_id, issued_at, client_addr, actor_id)
+            VALUES (
+                pg_current_xact_id(),
+                statement_timestamp() AT TIME ZONE 'UTC',
+                NULL,
+                NULL)
+            ON CONFLICT (native_transaction_id) DO NOTHING
+            RETURNING id INTO _transaction_id;
+
+            IF _transaction_id IS NULL THEN
+                SELECT id
+                INTO _transaction_id
+                FROM ${schema_prefix}pga_transaction
+                WHERE native_transaction_id = pg_current_xact_id()
+                ORDER BY issued_at DESC
+                LIMIT 1;
+            END IF;
+        END IF;
     END IF;
 
     IF (TG_OP = 'UPDATE') THEN

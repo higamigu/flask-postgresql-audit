@@ -50,12 +50,11 @@ _inserting_audit_transaction: ContextVar[bool] = ContextVar(
     "pg_audit_inserting_transaction", default=False
 )
 
-
-_DML_KEYWORD = re.compile(
-    r"^(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|COPY)\b", re.IGNORECASE
+_SQL_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[(),;]")
+_DOLLAR_QUOTE_TAG = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+_DML_KEYWORDS = frozenset(
+    {"insert", "update", "delete", "merge", "truncate", "copy", "call", "do"}
 )
-_WITH_DML_KEYWORD = re.compile(r"\b(?:INSERT|UPDATE|DELETE|MERGE)\b", re.IGNORECASE)
-_LEADING_SQL_NOISE = re.compile(r"^(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*", re.DOTALL)
 
 
 class _DisabledSessions:
@@ -549,17 +548,154 @@ def is_session_modified(session: orm.Session):
     return modified
 
 
+def _strip_sql_literals_and_comments(sql: str) -> str:
+    chars: list[str] = []
+    index = 0
+    length = len(sql)
+    while index < length:
+        char = sql[index]
+        if char == "-" and index + 1 < length and sql[index + 1] == "-":
+            index += 2
+            while index < length and sql[index] not in "\r\n":
+                index += 1
+            chars.append(" ")
+            continue
+        if char == "/" and index + 1 < length and sql[index + 1] == "*":
+            depth = 1
+            index += 2
+            while index < length and depth:
+                if sql.startswith("/*", index):
+                    depth += 1
+                    index += 2
+                elif sql.startswith("*/", index):
+                    depth -= 1
+                    index += 2
+                else:
+                    index += 1
+            chars.append(" ")
+            continue
+        if char == "'":
+            index += 1
+            while index < length:
+                if sql[index] == "\\":
+                    index += 2
+                elif sql[index] == "'":
+                    if index + 1 < length and sql[index + 1] == "'":
+                        index += 2
+                    else:
+                        index += 1
+                        break
+                else:
+                    index += 1
+            chars.append(" _literal_ ")
+            continue
+        if char == '"':
+            index += 1
+            while index < length:
+                if sql[index] == '"':
+                    if index + 1 < length and sql[index + 1] == '"':
+                        index += 2
+                    else:
+                        index += 1
+                        break
+                else:
+                    index += 1
+            chars.append(" _ident_ ")
+            continue
+        if char == "$":
+            match = _DOLLAR_QUOTE_TAG.match(sql, index)
+            if match is not None:
+                tag = match.group(0)
+                end = sql.find(tag, match.end())
+                if end != -1:
+                    index = end + len(tag)
+                    chars.append(" _literal_ ")
+                    continue
+        chars.append(char)
+        index += 1
+    return "".join(chars)
+
+
+def _skip_sql_parens(tokens: list[str], index: int) -> int:
+    depth = 0
+    while index < len(tokens):
+        if tokens[index] == "(":
+            depth += 1
+        elif tokens[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return len(tokens)
+
+
+def _scan_sql_statement(tokens: list[str], index: int) -> bool:
+    if index >= len(tokens):
+        return False
+    if tokens[index] == "copy":
+        depth = 0
+        for token in tokens[index + 1 :]:
+            if token == "(":
+                depth += 1
+            elif token == ")":
+                depth = max(0, depth - 1)
+            elif depth == 0 and token == "to":
+                return False
+            elif depth == 0 and token == "from":
+                return True
+        return True
+    if tokens[index] in _DML_KEYWORDS:
+        return True
+    if tokens[index] != "with":
+        return False
+    index += 1
+    if index < len(tokens) and tokens[index] == "recursive":
+        index += 1
+    while index < len(tokens):
+        index += 1  # CTE name
+        if index < len(tokens) and tokens[index] == "(":
+            index = _skip_sql_parens(tokens, index)
+        if index < len(tokens) and tokens[index] == "as":
+            index += 1
+        if index < len(tokens) and tokens[index] == "not":
+            index += 1
+        if index < len(tokens) and tokens[index] == "materialized":
+            index += 1
+        if index >= len(tokens) or tokens[index] != "(":
+            return False
+        if _scan_sql_statement(tokens, index + 1):
+            return True
+        index = _skip_sql_parens(tokens, index)
+        if index < len(tokens) and tokens[index] == ",":
+            index += 1
+            continue
+        break
+    return _scan_sql_statement(tokens, index)
+
+
+def _tokens_contain_dml(tokens: list[str]) -> bool:
+    depth = 0
+    segment_start = 0
+    for index, token in enumerate(tokens):
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth = max(0, depth - 1)
+        elif token == ";" and depth == 0:
+            if _scan_sql_statement(tokens[segment_start:index], 0):
+                return True
+            segment_start = index + 1
+    return _scan_sql_statement(tokens[segment_start:], 0)
+
+
 def _is_dml_statement(statement: t.Any) -> bool:
     if getattr(statement, "is_dml", False):
         return True
     if not isinstance(statement, TextClause):
         return False
-    text = _LEADING_SQL_NOISE.sub("", statement.text)
-    if _DML_KEYWORD.match(text):
-        return True
-    if re.match(r"WITH\b", text, re.IGNORECASE):
-        return _WITH_DML_KEYWORD.search(text) is not None
-    return False
+    cleaned = _strip_sql_literals_and_comments(statement.text)
+    tokens = [token.lower() for token in _SQL_TOKEN.findall(cleaned)]
+    return _tokens_contain_dml(tokens)
 
 
 def _normalize_client_addr(addr: t.Any) -> str | None:
@@ -990,10 +1126,9 @@ class PostgreSQLAudit:
             for mapper in orm_execute_state.all_mappers
             if issubclass(mapper.class_, Audit)
         ]
-        if not audit_mappers and not isinstance(statement, TextClause):
+        if not isinstance(statement, TextClause) and not audit_mappers:
             table = getattr(statement, "table", None)
-            audited_tables = {cls.__table__ for cls in self.pg_audit_classes}
-            if table is None or table not in audited_tables:
+            if table is self.Transaction.__table__ or table is self.Activity.__table__:
                 return
         for mapper in audit_mappers:
             _validate_audit_args(mapper.class_, mapper)
@@ -1029,13 +1164,17 @@ class PostgreSQLAudit:
 
             token = _inserting_audit_transaction.set(True)
             try:
-                session.execute(
-                    pg_insert(self.Transaction)
-                    .values(**values)
-                    .on_conflict_do_nothing(
-                        constraint="pga_transaction_unique_native_tx_id"
-                    )
+                statement = pg_insert(self.Transaction).values(**values)
+                statement = statement.on_conflict_do_update(
+                    constraint="pga_transaction_unique_native_tx_id",
+                    set_={
+                        "actor_id": statement.excluded.actor_id,
+                        "client_addr": statement.excluded.client_addr,
+                    },
+                    where=self.Transaction.actor_id.is_(None)
+                    & self.Transaction.client_addr.is_(None),
                 )
+                session.execute(statement)
             finally:
                 _inserting_audit_transaction.reset(token)
 

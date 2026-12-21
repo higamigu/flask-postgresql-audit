@@ -302,11 +302,10 @@ class TestNoBackrefCollection:
                     assert str(transaction.client_addr) == "127.0.0.1"
         finally:
             cleanup_audited_row(File, file_id)
-            with Session(db.engine) as session:
-                session.execute(
+            with db.engine.begin() as connection:
+                connection.execute(
                     sa.delete(Folder.__table__).where(Folder.id == folder_id)
                 )
-                session.commit()
 
     def test_deleting_non_audited_parent_gets_transaction_for_child_update(
         self, audit_getters
@@ -354,11 +353,10 @@ class TestNoBackrefCollection:
                     assert str(transaction.client_addr) == "127.0.0.1"
         finally:
             cleanup_audited_row(File, file_id)
-            with Session(db.engine) as session:
-                session.execute(
+            with db.engine.begin() as connection:
+                connection.execute(
                     sa.delete(Folder.__table__).where(Folder.id == folder_id)
                 )
-                session.commit()
 
 
 class TestRawAndCascadeAttribution:
@@ -486,6 +484,176 @@ class TestRawAndCascadeAttribution:
         finally:
             cleanup_audited_row(CascadeChild, cascade_id)
             cleanup_audited_row(NullifyChild, nullify_id)
+
+    def test_later_session_write_upgrades_placeholder_transaction(self, audit_getters):
+        first_id = 885001
+        second_id = 885002
+        try:
+            with Session(db.engine) as session:
+                session.connection().execute(
+                    sa.text("INSERT INTO article (id, name) VALUES (:id, :name)"),
+                    {"id": first_id, "name": "core-in-session"},
+                )
+                session.add(Article(id=second_id, name="orm-after-core"))
+                session.commit()
+
+            with Session(db.engine) as session:
+                activities = session.scalars(
+                    sa.select(audit.Activity)
+                    .where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key.in_([[str(first_id)], [str(second_id)]]),
+                    )
+                    .order_by(audit.Activity.id)
+                ).all()
+                assert len(activities) == 2
+                transaction_ids = {a.transaction_id for a in activities}
+                assert len(transaction_ids) == 1
+                assert None not in transaction_ids
+                transaction = session.get(
+                    audit.Transaction, next(iter(transaction_ids))
+                )
+                assert transaction is not None
+                assert transaction.actor_id == "test_actor"
+                assert str(transaction.client_addr) == "127.0.0.1"
+        finally:
+            cleanup_audited_row(Article, first_id)
+            cleanup_audited_row(Article, second_id)
+
+    def test_session_cte_insert_keeps_attribution(self, audit_getters):
+        row_id = 885003
+        try:
+            with Session(db.engine) as session:
+                session.execute(
+                    sa.text(
+                        "WITH target AS ("
+                        "SELECT :id AS id, :name AS name"
+                        ") INSERT INTO article (id, name) "
+                        "SELECT id, name FROM target"
+                    ),
+                    {"id": row_id, "name": "cte-insert"},
+                )
+                session.commit()
+
+            with Session(db.engine) as session:
+                activity = session.scalars(
+                    sa.select(audit.Activity).where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key == [str(row_id)],
+                    )
+                ).one()
+                assert activity.transaction_id is not None
+                transaction = session.get(audit.Transaction, activity.transaction_id)
+                assert transaction is not None
+                assert transaction.actor_id == "test_actor"
+                assert str(transaction.client_addr) == "127.0.0.1"
+        finally:
+            cleanup_audited_row(Article, row_id)
+
+    def test_read_only_cte_query_with_lookalike_keywords_is_not_dml(self):
+        with Session(db.engine) as session:
+            session.execute(sa.text("SET TRANSACTION READ ONLY"))
+            rows = session.execute(
+                sa.text(
+                    "/* INSERT INTO article VALUES (-1, 'x') */ "
+                    'WITH "update" AS ('
+                    "SELECT id FROM article "
+                    "WHERE id = -1 AND name = 'delete' "
+                    "OR name = E'insert' OR name = $$update$$"
+                    ') SELECT id FROM "update" FOR UPDATE'
+                )
+            ).all()
+            assert rows == []
+
+    def test_bulk_delete_non_audited_parent_cascade_keeps_attribution(
+        self, audit_getters
+    ):
+        parent_id = 886001
+        cascade_id = 886011
+        nullify_id = 886012
+        try:
+            with Session(db.engine) as session:
+                session.add(CascadeParent(id=parent_id, name="parent"))
+                session.flush()
+                session.add_all(
+                    [
+                        CascadeChild(
+                            id=cascade_id, parent_id=parent_id, name="cascade"
+                        ),
+                        NullifyChild(
+                            id=nullify_id, parent_id=parent_id, name="nullify"
+                        ),
+                    ]
+                )
+                session.commit()
+
+            with Session(db.engine) as session:
+                session.execute(
+                    sa.delete(CascadeParent).where(CascadeParent.id == parent_id)
+                )
+                session.commit()
+
+            with Session(db.engine) as session:
+                for model, row_id, expected_verb in (
+                    (CascadeChild, cascade_id, "delete"),
+                    (NullifyChild, nullify_id, "update"),
+                ):
+                    activities = session.scalars(
+                        sa.select(audit.Activity)
+                        .where(
+                            audit.Activity.table_name == model.__tablename__,
+                            audit.Activity.row_key == [str(row_id)],
+                        )
+                        .order_by(audit.Activity.id)
+                    ).all()
+                    assert activities[-1].verb == expected_verb
+                    for activity in activities:
+                        assert activity.transaction_id is not None
+                        transaction = session.get(
+                            audit.Transaction, activity.transaction_id
+                        )
+                        assert transaction is not None
+                        assert transaction.actor_id == "test_actor"
+                        assert str(transaction.client_addr) == "127.0.0.1"
+        finally:
+            cleanup_audited_row(CascadeChild, cascade_id)
+            cleanup_audited_row(NullifyChild, nullify_id)
+
+    def test_core_empty_delete_does_not_create_placeholder(self):
+        with db.engine.begin() as connection:
+            before = connection.scalar(
+                sa.select(sa.func.count()).select_from(audit.Transaction.__table__)
+            )
+            connection.execute(
+                sa.text("DELETE FROM article WHERE id = :id"), {"id": -1}
+            )
+            after = connection.scalar(
+                sa.select(sa.func.count()).select_from(audit.Transaction.__table__)
+            )
+            assert after == before
+
+    def test_core_excluded_only_update_does_not_create_placeholder(self):
+        row_id = 887001
+        try:
+            with db.engine.begin() as connection:
+                connection.execute(
+                    sa.text("INSERT INTO tagged (id, secret) VALUES (:id, :secret)"),
+                    {"id": row_id, "secret": "initial"},
+                )
+            with db.engine.begin() as connection:
+                before = connection.scalar(
+                    sa.select(sa.func.count()).select_from(audit.Transaction.__table__)
+                )
+                connection.execute(
+                    sa.text("UPDATE tagged SET secret = :secret WHERE id = :id"),
+                    {"id": row_id, "secret": "changed"},
+                )
+                after = connection.scalar(
+                    sa.select(sa.func.count()).select_from(audit.Transaction.__table__)
+                )
+                assert after == before
+        finally:
+            cleanup_audited_row(Tagged, row_id)
 
     def test_core_delete_non_audited_parent_cascade_gets_placeholder(self):
         parent_id = 884001
