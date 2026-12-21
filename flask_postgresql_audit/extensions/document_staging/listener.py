@@ -12,25 +12,34 @@ from .model import DocumentStaging
 _O = t.TypeVar("_O", bound=object)
 
 
+_actor_id_getter: t.Callable[[], t.Any] = _default_actor_id
+
+
 def attach_listener(actor_id_getter: t.Callable[[], t.Any] = _default_actor_id):
-    @event.listens_for(orm.Session, "before_flush")
-    def __receive_before_flush__(
-        session: Session,
-        flush_context: orm.UOWTransaction,
-        instances: t.Sequence[_O] | None,
-    ):
-        for obj in session.new:
-            if isinstance(obj, DocumentStaging) and (
-                obj.docstatus == Docstatus.DRAFT or obj.docstatus is None
-            ):
-                obj.created_by = actor_id_getter()
-                obj.created_on = datetime.now(UTC)
-        for obj in session.dirty:
-            if isinstance(obj, DocumentStaging):
-                added = inspect(obj).attrs.docstatus.history.added
-                if added == [Docstatus.SUBMITTED]:
-                    obj.submitted_by = actor_id_getter()
-                    obj.submitted_on = datetime.now(UTC)
-                if added == [Docstatus.CANCELLED]:
-                    obj.cancelled_by = actor_id_getter()
-                    obj.cancelled_on = datetime.now(UTC)
+    """Use one session listener. The latest registration supplies the actor getter."""
+    global _actor_id_getter
+    _actor_id_getter = actor_id_getter
+    if not event.contains(orm.Session, "before_flush", _before_flush):
+        event.listen(orm.Session, "before_flush", _before_flush)
+
+
+def _before_flush(
+    session: Session,
+    flush_context: orm.UOWTransaction,
+    instances: t.Sequence[_O] | None,
+):
+    for obj in session.new:
+        if isinstance(obj, DocumentStaging) and (
+            obj.docstatus == Docstatus.DRAFT or obj.docstatus is None
+        ):
+            obj.created_by = _actor_id_getter()
+            obj.created_on = datetime.now(UTC)
+    for obj in session.dirty:
+        if isinstance(obj, DocumentStaging):
+            added = inspect(obj).attrs.docstatus.history.added
+            if added == [Docstatus.SUBMITTED]:
+                obj.submitted_by = _actor_id_getter()
+                obj.submitted_on = datetime.now(UTC)
+            if added == [Docstatus.CANCELLED]:
+                obj.cancelled_by = _actor_id_getter()
+                obj.cancelled_on = datetime.now(UTC)
