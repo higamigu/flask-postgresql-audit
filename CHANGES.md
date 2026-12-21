@@ -3,6 +3,14 @@
 Here you can see the full list of changes between each Flask-PostgreSQL-Audit
 release.
 
+## Unreleased
+
+-   Ignore empty or invalid client addresses instead of letting PostgreSQL's `INET` parser abort the application's write; invalid values are logged and stored as `NULL`.
+-   Check only pending session changes when deciding whether to create a transaction row, instead of scanning every loaded audited object on each flush.
+-   Detect relationship changes on non-audited parents whose foreign key lives on an audited child, so no-backref one-to-many updates keep their actor and client address attribution.
+-   Scope `audit.disable()` to the session passed to it so other sessions keep their triggers and transaction attribution, including transactions already open or started inside the block.
+-   Keep database triggers disabled after a savepoint rollback inside `audit.disable()`.
+
 ## 1.2.2 (2026-12-21)
 
 -   **BREAKING CHANGE**: Raise the minimum supported PostgreSQL version from 13 to 14 (PostgreSQL 13 reached end of life in November 2025), and cover PostgreSQL 14 and the audit schema in the tox matrix and CI.
