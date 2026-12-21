@@ -148,6 +148,21 @@ class TestDocumentStaging:
         with pytest.raises(ValueError, match="cannot be bumped"):
             doc.bump()
 
+    def test_multiple_transitions_in_one_flush_stamp_intermediate_fields(self):
+        doc = Document(title="Doc multi bump")
+        db.session.add(doc)
+        db.session.commit()
+
+        doc.bump()  # DRAFT -> SUBMITTED
+        doc.bump()  # SUBMITTED -> CANCELLED
+        db.session.commit()
+
+        assert doc.docstatus == Docstatus.CANCELLED
+        assert doc.submitted_by == "test_actor"
+        assert doc.submitted_on is not None
+        assert doc.cancelled_by == "test_actor"
+        assert doc.cancelled_on is not None
+
     def test_edit_after_submit_preserves_submitted_fields(self):
         doc = Document(title="Doc submit keep")
         db.session.add(doc)
