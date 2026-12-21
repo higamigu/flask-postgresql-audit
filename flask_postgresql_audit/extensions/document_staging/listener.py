@@ -16,7 +16,10 @@ _actor_id_getter: t.Callable[[], t.Any] = _default_actor_id
 
 
 def attach_listener(actor_id_getter: t.Callable[[], t.Any] = _default_actor_id):
-    """Use one session listener. The latest registration supplies the actor getter."""
+    """Use one session listener for all DocumentStaging models in this process.
+
+    The latest registration supplies the actor getter.
+    """
     global _actor_id_getter
     _actor_id_getter = actor_id_getter
     if not event.contains(orm.Session, "before_flush", _before_flush):
@@ -51,12 +54,15 @@ def _before_flush(
                 _stamp_transitions(obj, transitions)
     for obj in session.dirty:
         if isinstance(obj, DocumentStaging):
-            if transitions := inspect(obj).info.pop(
-                "_document_staging_transitions", None
-            ):
-                _stamp_transitions(obj, transitions)
+            state = inspect(obj)
+            transitions = state.info.pop("_document_staging_transitions", None) or []
+            added = state.attrs.docstatus.history.added
+            if not added:
                 continue
-            added = inspect(obj).attrs.docstatus.history.added
+            if transitions:
+                _stamp_transitions(obj, transitions)
+                if transitions[-1] == added[-1]:
+                    continue
             if added == [Docstatus.SUBMITTED]:
                 obj.submitted_by = _actor_id_getter()
                 obj.submitted_on = datetime.now(UTC)

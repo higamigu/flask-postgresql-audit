@@ -11,6 +11,11 @@ from flask_postgresql_audit.typing import OMap
 from .enum import Docstatus
 
 
+def _clear_staging_transitions(state: t.Any, attrs: t.Sequence[str] | None) -> None:
+    if attrs is None or "docstatus" in attrs:
+        state.info.pop("_document_staging_transitions", None)
+
+
 class DocumentStaging:
     __staging_configured__: t.ClassVar[bool]
     __staging_fk_keys__: t.ClassVar[list[sa.ColumnClause[t.Any]]]
@@ -34,6 +39,9 @@ class DocumentStaging:
 
     def __init_subclass__(cls, *args, **kwargs) -> None:
         event.listen(cls, "instrument_class", cls.__init_staging__)
+        event.listen(
+            cls, "expire", _clear_staging_transitions, propagate=True, raw=True
+        )
         super().__init_subclass__(*args, **kwargs)
 
     @classmethod

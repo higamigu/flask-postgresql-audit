@@ -1,7 +1,7 @@
 import pytest
 import sqlalchemy as sa
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, configure_mappers, mapped_column
 
 from flask_postgresql_audit.extensions.document_staging import (
     Docstatus,
@@ -112,6 +112,10 @@ class TestDocumentStagingExplicitRevision:
         ]
         assert fk_names == ["renamed_key_revision_document_revision_fkey"]
         assert "revision_id" not in RenamedKeyRevisionDocument.__dict__
+        configure_mappers()
+        mapper = sa.inspect(RenamedKeyRevisionDocument)
+        assert table.c.rev in mapper.relationships["revision"].remote_side
+        assert table.c.rev in mapper.relationships["revision_of"].local_columns
 
 
 @pytest.mark.usefixtures("test_client")
@@ -160,6 +164,52 @@ class TestDocumentStaging:
         assert doc.docstatus == Docstatus.CANCELLED
         assert doc.submitted_by == "test_actor"
         assert doc.submitted_on is not None
+        assert doc.cancelled_by == "test_actor"
+        assert doc.cancelled_on is not None
+
+    def test_rollback_discards_recorded_transitions(self):
+        doc = Document(title="Doc rollback transitions")
+        db.session.add(doc)
+        db.session.commit()
+
+        doc.bump()
+        db.session.rollback()
+        assert doc.docstatus == Docstatus.DRAFT
+
+        doc.title = "edited after rollback"
+        db.session.commit()
+
+        assert doc.docstatus == Docstatus.DRAFT
+        assert doc.submitted_by is None
+        assert doc.submitted_on is None
+
+    def test_direct_status_assignment_after_bump_stamps_cancelled(self):
+        doc = Document(title="Doc bump then assign")
+        db.session.add(doc)
+        db.session.commit()
+
+        doc.bump()
+        doc.docstatus = Docstatus.CANCELLED
+        db.session.commit()
+
+        assert doc.docstatus == Docstatus.CANCELLED
+        assert doc.submitted_by == "test_actor"
+        assert doc.submitted_on is not None
+        assert doc.cancelled_by == "test_actor"
+        assert doc.cancelled_on is not None
+
+    def test_bump_across_autoflush_stamps_each_transition(self):
+        doc = Document(title="Doc autoflush transitions")
+        db.session.add(doc)
+        db.session.commit()
+
+        doc.bump()
+        db.session.scalar(sa.select(Document).where(Document.id == doc.id))
+        assert doc.submitted_by == "test_actor"
+        assert doc.submitted_on is not None
+
+        doc.bump()
+        db.session.scalar(sa.select(Document).where(Document.id == doc.id))
         assert doc.cancelled_by == "test_actor"
         assert doc.cancelled_on is not None
 
