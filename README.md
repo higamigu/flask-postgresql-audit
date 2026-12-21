@@ -268,7 +268,16 @@ audit = PostgreSQLAudit(jsonb_subtract_verbose=True)
 This also affects `jsonb_diff()`. Passing the option with any value,
 including `False`, enables it; leave it out for the default behaviour.
 Because the option changes database function definitions, run
-`flask db migrate` and `flask db upgrade` after changing it.
+`flask db migrate` and `flask db upgrade` after changing it. Unknown
+`PostgreSQLAudit` keyword arguments raise `TypeError`.
+
+### Disabling auditing
+
+Use `with audit.disable(session):` to disable auditing for one session. Other
+sessions remain audited. `audit.pg_audit_enabled` is a context-wide property and
+reports `False` while any `disable()` block is active in the current context;
+use `audit.is_enabled_for(session)` to check whether a specific session is
+currently audited.
 
 ## Enable Alembic Logger
 You can enable alembic logger for `pg_audit` by adding the following to your `alembic.ini`
