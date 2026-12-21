@@ -1,9 +1,10 @@
 import os
+import uuid
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import ForeignKey, Table
+from sqlalchemy import ForeignKey, Table, Uuid
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from flask_postgresql_audit import Audit, PostgreSQLAudit
@@ -58,6 +59,12 @@ class Article(BaseModel, Audit):
     __tablename__ = "article"
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str]
+
+
+class UuidArticle(BaseModel, Audit):
+    __tablename__ = "uuid_article"
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    name: Mapped[str | None]
 
 
 class Counter(BaseModel, Audit):

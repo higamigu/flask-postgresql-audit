@@ -115,8 +115,10 @@ def _configure_audit_mapper(mapper: orm.Mapper[t.Any], class_: type[t.Any]) -> N
     table = class_.__table__
     jsonb = sa.func.to_jsonb(table.table_valued())
 
-    relid = orm.column_property(fn_.get_table_relid(_qualified_table_name(table)))
-    rowkey = orm.column_property(fn_.get_pk_values(relid, jsonb))
+    relid = orm.column_property(
+        fn_.get_table_relid(_qualified_table_name(table)), deferred=True
+    )
+    rowkey = orm.column_property(fn_.get_pk_values(relid, jsonb), deferred=True)
 
     mapper.add_property("__audit_relid__", relid)
     mapper.add_property("__audit_rowkey__", rowkey)
@@ -219,6 +221,19 @@ def _normalize_client_addr(addr: t.Any) -> str | None:
         logger.warning("Ignoring invalid client_addr value: %r", addr)
         return None
     return text
+
+
+def _row_key_expression(
+    mapper: orm.Mapper[t.Any], identity: tuple[t.Any, ...]
+) -> sa.ColumnElement[t.Any]:
+    return sa.func.jsonb_build_array(
+        *[
+            sa.func.to_jsonb(sa.literal(value, type_=column.type)).op("#>>")(
+                sa.literal_column("'{}'::text[]")
+            )
+            for column, value in zip(mapper.primary_key, identity, strict=True)
+        ]
+    )
 
 
 def _default_actor_id() -> int | str | None:
@@ -515,13 +530,19 @@ class PostgreSQLAudit:
             conditions = []
             for class_, objs in groupby(objects, key=lambda o: o.__class__):
                 table = class_.__table__
-                conditions.append(
-                    sa.and_(
-                        self.Activity.table_name == table.name,
-                        self.Activity.schema_name == _table_schema(table),
-                        self.Activity.row_key.in_([o.__audit_rowkey__ for o in objs]),
+                mapper = sa.inspect(class_)
+                for o in objs:
+                    identity = sa.inspect(o).identity
+                    if identity is None:
+                        continue
+                    conditions.append(
+                        sa.and_(
+                            self.Activity.table_name == table.name,
+                            self.Activity.schema_name == _table_schema(table),
+                            self.Activity.row_key
+                            == _row_key_expression(mapper, identity),
+                        )
                     )
-                )
 
             if len(conditions) == 1:
                 stmt = stmt.filter(conditions[0])
