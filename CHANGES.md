@@ -12,6 +12,8 @@ release.
 -   Resolve audit column property schemas at compile time, and reject re-initializing an existing database with a different `schema_name`, `actor_cls` or `init_app()` keyword arguments so audit tables, triggers and entities cannot split across schemas.
 -   Configure joined-table inherited audit column properties on each mapper without replacing inherited ORM attributes or emitting `SADeprecationWarning`.
 -   Discover `Audit` models defined after `init_app()` (including single-table subclasses and non-public table schemas) and configure their schema metadata, deferred audit properties, triggers and Alembic entities automatically.
+-   Quote schema and table identifiers and PostgreSQL array literals across templates, audit entities, schema DDL and revoke statements, and quote sequence names inside `nextval()`, so mixed-case, hyphenated and reserved schema names work.
+-   Resolve the default PostgreSQL schema with `current_schema()` for models without an explicit table schema in audit metadata, trigger registration and `fetch_activity()` instead of assuming `public`.
 
 ## 1.2.3 (2026-12-21)
 

@@ -22,7 +22,7 @@ BEGIN
             id, schema_name, table_name, relid, issued_at, native_transaction_id,
             verb, row_key, old_data, changed_data, transaction_id)
         SELECT
-            nextval('${schema_prefix}pga_activity_id_seq') as id,
+            nextval(${activity_id_seq_literal}) as id,
             TG_TABLE_SCHEMA::text AS schema_name,
             TG_TABLE_NAME::text AS table_name,
             TG_RELID AS relid,
@@ -51,7 +51,7 @@ BEGIN
             id, schema_name, table_name, relid, issued_at, native_transaction_id,
             verb, row_key, old_data, changed_data, transaction_id)
         SELECT
-            nextval('${schema_prefix}pga_activity_id_seq') as id,
+            nextval(${activity_id_seq_literal}) as id,
             TG_TABLE_SCHEMA::text AS schema_name,
             TG_TABLE_NAME::text AS table_name,
             TG_RELID AS relid,
@@ -68,7 +68,7 @@ BEGIN
             id, schema_name, table_name, relid, issued_at, native_transaction_id,
             verb, row_key, old_data, changed_data, transaction_id)
         SELECT
-            nextval('${schema_prefix}pga_activity_id_seq') as id,
+            nextval(${activity_id_seq_literal}) as id,
             TG_TABLE_SCHEMA::text AS schema_name,
             TG_TABLE_NAME::text AS table_name,
             TG_RELID AS relid,
