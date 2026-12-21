@@ -1,6 +1,6 @@
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.exc import DataError
+from sqlalchemy.exc import DataError, OperationalError
 from sqlalchemy.orm import Session
 
 from flask_postgresql_audit import Audit
@@ -234,6 +234,28 @@ class TestAuditDisable:
                         session1.execute(sa.text("SELECT 1/0"))
                 session1.rollback()
                 session2.add(Article(id=row_id, name="after-failed-tx-disable"))
+                session2.commit()
+
+            assert_activity_has_transaction(Article, row_id)
+        finally:
+            cleanup_audited_row(Article, row_id)
+
+    def test_disconnect_does_not_block_other_connections(self, audit_getters):
+        row_id = 880041
+        try:
+            with Session(db.engine) as session1, Session(db.engine) as session2:
+                with pytest.raises(OperationalError), audit.disable(session1):
+                    session2.execute(sa.text("SELECT 1"))
+                    pid = session1.execute(sa.text("SELECT pg_backend_pid()")).scalar()
+                    with db.engine.connect() as killer:
+                        killer.execute(
+                            sa.text("SELECT pg_terminate_backend(:pid)"),
+                            {"pid": pid},
+                        )
+                        killer.commit()
+                    session1.execute(sa.text("SELECT 1"))
+                session1.rollback()
+                session2.add(Article(id=row_id, name="after-disconnect-disable"))
                 session2.commit()
 
             assert_activity_has_transaction(Article, row_id)
