@@ -3,6 +3,7 @@ import inspect
 import ipaddress
 import logging
 import typing as t
+import warnings
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from itertools import groupby
@@ -13,7 +14,7 @@ from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event, orm
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import DBAPIError, PendingRollbackError
+from sqlalchemy.exc import DBAPIError, PendingRollbackError, SADeprecationWarning
 from sqlalchemy.orm.interfaces import MANYTOMANY, ONETOMANY
 from sqlalchemy.util import OrderedSet
 
@@ -120,8 +121,17 @@ def _configure_audit_mapper(mapper: orm.Mapper[t.Any], class_: type[t.Any]) -> N
     )
     rowkey = orm.column_property(fn_.get_pk_values(relid, jsonb), deferred=True)
 
-    mapper.add_property("__audit_relid__", relid)
-    mapper.add_property("__audit_rowkey__", rowkey)
+    if hasattr(class_, "__audit_relid__") or hasattr(class_, "__audit_rowkey__"):
+        # Joined-table subclasses override inherited mapped attributes; SQLAlchemy
+        # deprecates this, but configuring the subclass table requires it until a
+        # non-overriding mechanism is available.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SADeprecationWarning)
+            mapper.add_property("__audit_relid__", relid)
+            mapper.add_property("__audit_rowkey__", rowkey)
+    else:
+        mapper.add_property("__audit_relid__", relid)
+        mapper.add_property("__audit_rowkey__", rowkey)
 
     class_.__audit_configured__ = True
 
@@ -226,12 +236,19 @@ def _normalize_client_addr(addr: t.Any) -> str | None:
 def _row_key_expression(
     mapper: orm.Mapper[t.Any], identity: tuple[t.Any, ...]
 ) -> sa.ColumnElement[t.Any]:
+    column_order = {
+        column.name: index for index, column in enumerate(mapper.local_table.c)
+    }
+    pairs = sorted(
+        zip(mapper.primary_key, identity, strict=True),
+        key=lambda pair: column_order[pair[0].name],
+    )
     return sa.func.jsonb_build_array(
         *[
-            sa.func.to_jsonb(sa.literal(value, type_=column.type)).op("#>>")(
-                sa.literal_column("'{}'::text[]")
-            )
-            for column, value in zip(mapper.primary_key, identity, strict=True)
+            sa.func.to_jsonb(
+                sa.cast(sa.literal(value, type_=column.type), column.type)
+            ).op("#>>")(sa.literal_column("'{}'::text[]"))
+            for column, value in pairs
         ]
     )
 
@@ -490,7 +507,10 @@ class PostgreSQLAudit:
 
         self.pg_audit_classes = get_audit_models(self.Base.registry)
         inject_model_metadata(self.pg_audit_classes, schema=self.schema_name)
-        for mapper in self.Base.registry.mappers:
+        for mapper in sorted(
+            self.Base.registry.mappers,
+            key=lambda m: len(list(m.iterate_to_root())),
+        ):
             if mapper.configured:
                 _configure_audit_mapper(mapper, mapper.class_)
 
