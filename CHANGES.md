@@ -9,6 +9,7 @@ release.
 -   Fix the `Different Schema` README example to pass `schema_name` instead of the ignored `schema` keyword.
 -   Insert the transaction row for ORM bulk UPDATE/DELETE statements so their activities keep actor and client address attribution.
 -   Create a transaction row for new audited objects whose tracked attributes did not change, such as rows with only server defaults or excluded columns.
+-   Restore nested `audit.disable()` blocks correctly and keep auditing disabled across commits made inside the block.
 
 ## 1.2.1 (2026-12-21)
 

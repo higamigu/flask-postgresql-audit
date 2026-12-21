@@ -190,13 +190,14 @@ class PostgreSQLAudit:
 
     @contextmanager
     def disable(self, session: orm.Session | orm.scoped_session[t.Any]):
-        session.execute(self.set_local("'false'"))
-        self.pg_audit_enabled = False
+        token = _pg_audit_enabled.set(False)
         try:
+            session.execute(self.set_local("'false'"))
             yield
         finally:
-            self.pg_audit_enabled = True
-            session.execute(self.set_local("'true'"))
+            _pg_audit_enabled.reset(token)
+            if self.pg_audit_enabled:
+                session.execute(self.set_local("'true'"))
 
     def set_local(self, value: t.Any, var: str = "enable_audit"):
         return sa.text(f"SET LOCAL flask_pga.{var} = {value}")
@@ -217,6 +218,10 @@ class PostgreSQLAudit:
     def receive_before_flush(self, session: orm.Session, flush_context, instances):
         if is_session_modified(session):
             self.insert_transaction(session)
+
+    def receive_after_begin(self, session: orm.Session, transaction, connection):
+        if not self.pg_audit_enabled:
+            connection.execute(self.set_local("'false'"))
 
     def insert_transaction(self, session: orm.Session):
         if self.pg_audit_enabled:
@@ -258,10 +263,12 @@ class PostgreSQLAudit:
     def attach_listeners(self):
         event.listen(orm.Session, "before_flush", self.receive_before_flush)
         event.listen(orm.Session, "do_orm_execute", self.receive_do_orm_execute)
+        event.listen(orm.Session, "after_begin", self.receive_after_begin)
 
     def remove_listeners(self):
         event.remove(orm.Session, "before_flush", self.receive_before_flush)
         event.remove(orm.Session, "do_orm_execute", self.receive_do_orm_execute)
+        event.remove(orm.Session, "after_begin", self.receive_after_begin)
 
     def register_triggers(self):
         register_triggers(self)
