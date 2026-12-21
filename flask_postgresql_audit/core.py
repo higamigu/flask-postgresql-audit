@@ -583,7 +583,12 @@ class PostgreSQLAudit:
         unknown_options = set(kw) - _ALLOWED_AUDIT_OPTIONS
         if unknown_options:
             names = ", ".join(sorted(unknown_options))
-            raise TypeError(f"Unexpected PostgreSQLAudit option(s): {names}")
+            hint = (
+                " (did you mean schema_name= or default_schema=?)"
+                if "schema" in unknown_options
+                else ""
+            )
+            raise TypeError(f"Unexpected PostgreSQLAudit option(s): {names}{hint}")
         self._actor_cls = actor_cls
         self.schema_name = schema_name
         self._default_schema_override = default_schema
@@ -596,6 +601,7 @@ class PostgreSQLAudit:
         self._db: SQLAlchemy | None = None
         self._resolved_default_schema: str | None = None
         self._verified_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
+        self._warned_missing_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
 
     def _validate_server_version(self, raw_version: t.Any) -> None:
         try:
@@ -640,13 +646,20 @@ class PostgreSQLAudit:
                     exc,
                 )
             return None, None
-        if isinstance(schema, str) and schema and ('"' in schema or "\\" in schema):
+        if isinstance(schema, str) and schema:
+            if '"' in schema or "\\" in schema:
+                if not has_override:
+                    logger.warning(
+                        "current_schema() returned unsupported schema %r containing "
+                        "double quotes or backslashes; falling back to public",
+                        schema,
+                    )
+                schema = None
+        elif not has_override:
             logger.warning(
-                "current_schema() returned unsupported schema %r containing "
-                "double quotes or backslashes; falling back to public",
-                schema,
+                "current_schema() returned no schema; falling back to public. "
+                "Pass default_schema= explicitly if the default schema is not public"
             )
-            schema = None
         return schema, version
 
     def _fetch_default_schema(self, app: Flask, db: SQLAlchemy) -> str | None:
@@ -692,11 +705,13 @@ class PostgreSQLAudit:
             {"relname": relname},
         ).scalar()
         if type_name is None:
-            logger.warning(
-                "Could not find %s.native_transaction_id; skipping the xid8 "
-                "type check and leaving the database to report the real error",
-                relname,
-            )
+            if bind not in self._warned_missing_binds:
+                logger.warning(
+                    "Could not find %s.native_transaction_id; skipping the xid8 "
+                    "type check and leaving the database to report the real error",
+                    relname,
+                )
+                self._warned_missing_binds.add(bind)
             return
         if type_name != "xid8":
             raise ImproperlyConfigured(

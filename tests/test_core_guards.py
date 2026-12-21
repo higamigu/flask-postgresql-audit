@@ -17,7 +17,7 @@ class TestAuditOptions:
     def test_unknown_options_raise_type_error(self):
         with pytest.raises(TypeError, match="Unexpected PostgreSQLAudit"):
             PostgreSQLAudit(jsonb_subtract_verbosee=True)
-        with pytest.raises(TypeError, match="schema"):
+        with pytest.raises(TypeError, match="schema_name= or default_schema="):
             PostgreSQLAudit(schema="audit")
 
     def test_known_option_is_accepted(self):
@@ -63,6 +63,71 @@ class TestPostgreSQLVersionGuard:
         with pytest.raises(ImproperlyConfigured, match="PostgreSQL 14 or newer"):
             audit.init_app(app, db)
         assert "postgresql-audit" not in app.extensions
+
+    @pytest.mark.parametrize("has_override", [False, True])
+    def test_probe_database_warns_when_current_schema_is_none(
+        self, monkeypatch, caplog, has_override
+    ):
+        monkeypatch.setattr(core.logger, "disabled", False)
+        app = Flask("probe-no-schema")
+        connection = SimpleNamespace(
+            scalar=lambda statement: (
+                "180000" if "server_version_num" in str(statement) else None
+            ),
+            detach=lambda: None,
+        )
+
+        class ConnectionContext:
+            def __enter__(self):
+                return connection
+
+            def __exit__(self, *args):
+                return False
+
+        db = cast(
+            SQLAlchemy,
+            SimpleNamespace(engine=SimpleNamespace(connect=ConnectionContext)),
+        )
+        audit = PostgreSQLAudit()
+        with caplog.at_level(logging.WARNING, logger="flask_postgresql_audit.core"):
+            schema, version = audit._probe_database(app, db, has_override=has_override)
+        assert schema is None
+        assert version == "180000"
+        if has_override:
+            assert "current_schema() returned no schema" not in caplog.text
+        else:
+            assert "current_schema() returned no schema" in caplog.text
+
+    def test_probe_database_suppresses_unsupported_schema_warning_with_override(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(core.logger, "disabled", False)
+        app = Flask("probe-unsupported")
+        schema_name = 'bad"schema'
+        connection = SimpleNamespace(
+            scalar=lambda statement: (
+                "180000" if "server_version_num" in str(statement) else schema_name
+            ),
+            detach=lambda: None,
+        )
+
+        class ConnectionContext:
+            def __enter__(self):
+                return connection
+
+            def __exit__(self, *args):
+                return False
+
+        db = cast(
+            SQLAlchemy,
+            SimpleNamespace(engine=SimpleNamespace(connect=ConnectionContext)),
+        )
+        audit = PostgreSQLAudit()
+        with caplog.at_level(logging.WARNING, logger="flask_postgresql_audit.core"):
+            schema, version = audit._probe_database(app, db, has_override=True)
+        assert schema is None
+        assert version == "180000"
+        assert "falling back to public" not in caplog.text
 
 
 class TestTransactionColumnGuard:
@@ -135,7 +200,7 @@ class TestTransactionColumnGuard:
         audit._check_transaction_column_type(session)
         assert session.connection_obj.executed == []
 
-    def test_missing_transaction_column_logs_warning_and_does_not_cache(
+    def test_missing_transaction_column_warns_once_and_does_not_cache(
         self, monkeypatch, caplog
     ):
         monkeypatch.setattr(core.logger, "disabled", False)
@@ -143,8 +208,10 @@ class TestTransactionColumnGuard:
         session = self._session(None)
         with caplog.at_level(logging.WARNING, logger="flask_postgresql_audit.core"):
             audit._check_transaction_column_type(session)
-        assert "Could not find" in caplog.text
+            audit._check_transaction_column_type(session)
+        assert caplog.text.count("Could not find") == 1
         assert len(audit._verified_binds) == 0
+        assert len(audit._warned_missing_binds) == 1
 
     def test_skipped_while_alembic_context_active(self, monkeypatch):
         monkeypatch.setattr(core, "_is_alembic_context_active", lambda: True)
