@@ -6,6 +6,7 @@ from sqlalchemy.exc import DataError, OperationalError
 from sqlalchemy.orm import Session
 
 from flask_postgresql_audit import Audit, core
+from flask_postgresql_audit.core import is_session_modified
 
 from .app import Article, Counter, PublicThing, Tagged, Thing, audit, db
 
@@ -130,6 +131,23 @@ class TestClientAddr:
                 assert transaction.client_addr is None
         finally:
             cleanup_audited_row(Article, row_id)
+
+
+class TestSessionModified:
+    def test_clean_loaded_audit_objects_are_not_inspected(self, article, monkeypatch):
+        db.session.expire_all()
+        loaded = db.session.scalars(sa.select(Article)).all()
+        assert loaded
+
+        def fail(obj):
+            raise AssertionError("clean audit object was inspected")
+
+        monkeypatch.setattr("flask_postgresql_audit.core.get_modified_columns", fail)
+        assert is_session_modified(db.session()) is False
+
+    def test_dirty_audit_object_is_modified(self, article):
+        article.name = "changed"
+        assert is_session_modified(db.session()) is True
 
 
 class TestNewRowsWithoutTrackedChanges:

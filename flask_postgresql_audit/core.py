@@ -132,11 +132,16 @@ def is_object_modified(obj: object):
 
 
 def is_session_modified(session: orm.Session):
-    return any(
-        is_object_modified(obj) or obj in session.new or obj in session.deleted
-        for obj in session
-        if isinstance(obj, Audit)
-    )
+    for obj in session.new:
+        if isinstance(obj, Audit):
+            return True
+    for obj in session.deleted:
+        if isinstance(obj, Audit):
+            return True
+    for obj in session.dirty:
+        if isinstance(obj, Audit) and is_object_modified(obj):
+            return True
+    return False
 
 
 def _normalize_client_addr(addr: t.Any) -> str | None:
