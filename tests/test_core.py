@@ -1,4 +1,5 @@
 import logging
+import uuid
 
 import pytest
 import sqlalchemy as sa
@@ -15,7 +16,18 @@ from sqlalchemy.orm import (
 from flask_postgresql_audit import Audit, core
 from flask_postgresql_audit.core import is_session_modified
 
-from .app import Article, Counter, File, Folder, PublicThing, Tagged, Thing, audit, db
+from .app import (
+    Article,
+    Counter,
+    File,
+    Folder,
+    PublicThing,
+    Tagged,
+    Thing,
+    UuidArticle,
+    audit,
+    db,
+)
 
 
 @pytest.fixture
@@ -362,6 +374,43 @@ class TestNewRowsWithoutTrackedChanges:
             assert_activity_has_transaction(Tagged, tagged_id)
         finally:
             cleanup_audited_row(Tagged, tagged_id)
+
+
+class TestDeferredAuditColumns:
+    def test_select_does_not_load_audit_columns(self, article):
+        db.session.expire_all()
+        loaded = db.session.scalars(sa.select(Article)).one()
+        state = sa.inspect(loaded)
+        assert "__audit_relid__" in state.unloaded
+        assert "__audit_rowkey__" in state.unloaded
+
+    def test_fetch_activity_uses_identity_without_loading_rowkey(self, article):
+        db.session.expire_all()
+        loaded = db.session.scalars(
+            sa.select(Article).where(Article.id == article.id)
+        ).one()
+        state = sa.inspect(loaded)
+        assert "__audit_rowkey__" in state.unloaded
+        assert "__audit_relid__" in state.unloaded
+
+        rows = db.session.execute(audit.fetch_activity(loaded)).all()
+        assert len(rows) == 1
+        assert rows[0].verb == "insert"
+        assert "__audit_rowkey__" in state.unloaded
+        assert "__audit_relid__" in state.unloaded
+
+    def test_fetch_activity_matches_uuid_primary_key(self):
+        row_id = uuid.uuid4()
+        item = UuidArticle(id=row_id, name="uuid-article")
+        db.session.add(item)
+        db.session.commit()
+        loaded = db.session.get(UuidArticle, row_id)
+        assert loaded is not None
+        assert "__audit_rowkey__" in sa.inspect(loaded).unloaded
+
+        rows = db.session.execute(audit.fetch_activity(loaded)).all()
+        assert len(rows) == 1
+        assert rows[0].verb == "insert"
 
 
 class TestNonDefaultSchema:
