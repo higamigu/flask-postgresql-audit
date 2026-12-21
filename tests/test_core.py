@@ -1003,3 +1003,24 @@ class TestJsonbSubtractVerboseOption:
             ]
             == "FULL"
         )
+
+    def test_factories_render_join_type_from_context(self):
+        from flask_postgresql_audit.alembic import entities
+
+        for factory in (
+            entities.jsonb_subtract_factory,
+            entities.jsonb_diff_factory,
+        ):
+            assert (
+                "LEFT OUTER JOIN"
+                in factory(
+                    **PostgreSQLAudit(jsonb_subtract_verbose=False).context
+                ).definition
+            )
+            assert "LEFT OUTER JOIN" in factory(**PostgreSQLAudit().context).definition
+            assert (
+                "FULL OUTER JOIN"
+                in factory(
+                    **PostgreSQLAudit(jsonb_subtract_verbose=True).context
+                ).definition
+            )
