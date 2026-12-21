@@ -46,6 +46,7 @@ def assert_activity_has_transaction(model_cls: type[Audit], row_id: int) -> None
     with Session(db.engine) as session:
         activities = session.scalars(
             sa.select(audit.Activity).where(
+                audit.Activity.schema_name == (model_cls.__table__.schema or "public"),
                 audit.Activity.table_name == model_cls.__tablename__,
                 audit.Activity.row_key == [str(row_id)],
             )
@@ -191,6 +192,34 @@ class TestAuditDisable:
                     )
                 ).all()
                 assert activities == []
+        finally:
+            cleanup_audited_row(Article, row_id)
+
+    def test_other_session_starting_inside_disable_is_re_enabled(self, audit_getters):
+        row_id = 880021
+        try:
+            with Session(db.engine) as session1, Session(db.engine) as session2:
+                with audit.disable(session1):
+                    session2.execute(sa.text("SELECT 1"))
+                session2.add(Article(id=row_id, name="after-disable-other-session"))
+                session2.commit()
+
+            with Session(db.engine) as session:
+                activities = session.scalars(
+                    sa.select(audit.Activity).where(
+                        audit.Activity.schema_name == "public",
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key == [str(row_id)],
+                    )
+                ).all()
+                assert len(activities) == 1
+                activity = activities[0]
+                assert activity.verb == "insert"
+                assert activity.transaction_id is not None
+                transaction = session.get(audit.Transaction, activity.transaction_id)
+                assert transaction is not None
+                assert transaction.actor_id == "test_actor"
+                assert str(transaction.client_addr) == "127.0.0.1"
         finally:
             cleanup_audited_row(Article, row_id)
 

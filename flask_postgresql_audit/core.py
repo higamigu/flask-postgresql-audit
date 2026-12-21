@@ -18,6 +18,9 @@ from .typing import AnyAttribute
 from .utils import load_template
 
 _pg_audit_enabled: ContextVar[bool] = ContextVar("pg_audit_enabled", default=True)
+_pg_audit_disabled_connections: ContextVar[list[sa.Connection] | None] = ContextVar(
+    "pg_audit_disabled_connections", default=None
+)
 
 if t.TYPE_CHECKING:
     from sqlalchemy.sql.functions import _FunctionGenerator
@@ -101,6 +104,10 @@ def get_audit_models(registry: orm.registry):
 def _qualified_table_name(table: sa.Table) -> str:
     parts = [table.name] if not table.schema else [table.schema, table.name]
     return ".".join(f'"{str(part).replace(chr(34), chr(34) * 2)}"' for part in parts)
+
+
+def _table_schema(table: sa.Table) -> str:
+    return table.schema or "public"
 
 
 def inject_model_metadata(models: t.Iterable[type[Audit]], **kwargs):
@@ -195,16 +202,38 @@ class PostgreSQLAudit:
             return getattr(sa.func, self.schema_name)
         return sa.func
 
+    def _disable_connection(self, connection: sa.Connection) -> None:
+        connection.execute(self.set_local("'false'"))
+        connections = _pg_audit_disabled_connections.get()
+        if connections is not None and connection not in connections:
+            connections.append(connection)
+
+    def _enable_connections(self, connections: list[sa.Connection]) -> None:
+        for connection in connections:
+            if not connection.closed and connection.in_transaction():
+                connection.execute(self.set_local("'true'"))
+
     @contextmanager
     def disable(self, session: orm.Session | orm.scoped_session[t.Any]):
+        existing = _pg_audit_disabled_connections.get()
+        outermost = existing is None
+        if outermost:
+            disabled_connections: list[sa.Connection] = []
+            connections_token = _pg_audit_disabled_connections.set(disabled_connections)
+        else:
+            disabled_connections = existing
         token = _pg_audit_enabled.set(False)
         try:
-            session.execute(self.set_local("'false'"))
+            connection = session.connection()
+            # after_begin may already have sent this for a new transaction.
+            self._disable_connection(connection)
             yield
         finally:
             _pg_audit_enabled.reset(token)
-            if self.pg_audit_enabled:
-                session.execute(self.set_local("'true'"))
+            if outermost:
+                if connections_token is not None:
+                    _pg_audit_disabled_connections.reset(connections_token)
+                self._enable_connections(disabled_connections)
 
     def set_local(self, value: t.Any, var: str = "enable_audit"):
         return sa.text(f"SET LOCAL flask_pga.{var} = {value}")
@@ -228,7 +257,7 @@ class PostgreSQLAudit:
 
     def receive_after_begin(self, session: orm.Session, transaction, connection):
         if not self.pg_audit_enabled:
-            connection.execute(self.set_local("'false'"))
+            self._disable_connection(connection)
 
     def insert_transaction(self, session: orm.Session):
         if self.pg_audit_enabled:
@@ -331,20 +360,21 @@ class PostgreSQLAudit:
 
         if inspect.isclass(obj):
             class_ = t.cast(type[Audit], obj)
+            table = class_.__table__
             stmt = stmt.filter(
-                self.Activity.table_name == class_.__tablename__,
-                self.Activity.schema_name == (class_.__table__.schema or "public"),
+                self.Activity.table_name == table.name,
+                self.Activity.schema_name == _table_schema(table),
             )
 
         else:
             objects = list(obj) if isinstance(obj, t.Sequence) else [obj]
             conditions = []
             for class_, objs in groupby(objects, key=lambda o: o.__class__):
+                table = class_.__table__
                 conditions.append(
                     sa.and_(
-                        self.Activity.table_name == class_.__tablename__,
-                        self.Activity.schema_name
-                        == (class_.__table__.schema or "public"),
+                        self.Activity.table_name == table.name,
+                        self.Activity.schema_name == _table_schema(table),
                         self.Activity.row_key.in_([o.__audit_rowkey__ for o in objs]),
                     )
                 )
