@@ -1,3 +1,4 @@
+import keyword
 import re
 
 from alembic_utils.pg_function import PGFunction
@@ -35,6 +36,13 @@ def _safe_variable_name(entity) -> str:
 
 
 def apply_safe_variable_name(entity):
+    default_name = entity.to_variable_name()
+    if (
+        isinstance(default_name, str)
+        and default_name.isidentifier()
+        and not keyword.iskeyword(default_name)
+    ):
+        return entity
     entity.to_variable_name = lambda entity=entity: _safe_variable_name(entity)
     return entity
 
