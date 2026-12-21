@@ -122,9 +122,7 @@ class TestTransactionColumnGuard:
         def execute(statement, params=None):
             sql = str(statement)
             if "SHOW server_version_num" not in sql:
-                return original_execute(
-                    sa.text("SELECT 'bigint'"), params
-                )
+                return original_execute(sa.text("SELECT 'bigint'"), params)
             return original_execute(statement, params)
 
         session.connection_obj.execute = execute
@@ -134,9 +132,7 @@ class TestTransactionColumnGuard:
     def test_skipped_while_alembic_context_active(self, monkeypatch):
         monkeypatch.setattr(core, "_is_alembic_context_active", lambda: True)
         audit = self._audit(monkeypatch)
-        audit._check_transaction_column_type(
-            SimpleNamespace()
-        )
+        audit._check_transaction_column_type(SimpleNamespace())
 
 
 class TestPerSessionEnabledCheck:
