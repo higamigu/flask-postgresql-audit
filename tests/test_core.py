@@ -2,7 +2,9 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
-from .app import Article, Counter, Tagged, audit, db
+from flask_postgresql_audit import Audit
+
+from .app import Article, Counter, PublicThing, Tagged, Thing, audit, db
 
 
 @pytest.fixture
@@ -11,16 +13,18 @@ def audit_getters(monkeypatch):
     monkeypatch.setattr(audit, "get_client_addr", lambda: "127.0.0.1")
 
 
-def cleanup_audited_row(model_cls: type, row_id: int) -> None:
+def cleanup_audited_row(model_cls: type[Audit], row_id: int) -> None:
     activity = audit.Activity.__table__
     transaction = audit.Transaction.__table__
     model_table = model_cls.__table__
+    schema_name = model_table.schema or "public"
     row_key = [str(row_id)]
 
     with Session(db.engine) as session:
         session.execute(sa.delete(model_table).where(model_table.c.id == row_id))
         rows = session.execute(
             sa.select(activity.c.id, activity.c.transaction_id).where(
+                activity.c.schema_name == schema_name,
                 activity.c.table_name == model_cls.__tablename__,
                 activity.c.row_key == row_key,
             )
@@ -29,17 +33,16 @@ def cleanup_audited_row(model_cls: type, row_id: int) -> None:
             session.execute(
                 sa.delete(activity).where(activity.c.id.in_([row.id for row in rows]))
             )
-        tx_ids = {
-            row.transaction_id for row in rows if row.transaction_id is not None
-        }
+        tx_ids = {row.transaction_id for row in rows if row.transaction_id is not None}
         if tx_ids:
             session.execute(
-                sa.delete(transaction).where(transaction.c.id.in_(tx_ids))
+                sa.delete(activity).where(activity.c.transaction_id.in_(tx_ids))
             )
+            session.execute(sa.delete(transaction).where(transaction.c.id.in_(tx_ids)))
         session.commit()
 
 
-def assert_activity_has_transaction(model_cls: type, row_id: int) -> None:
+def assert_activity_has_transaction(model_cls: type[Audit], row_id: int) -> None:
     with Session(db.engine) as session:
         activities = session.scalars(
             sa.select(audit.Activity).where(
@@ -80,6 +83,91 @@ class TestNewRowsWithoutTrackedChanges:
             assert_activity_has_transaction(Tagged, tagged_id)
         finally:
             cleanup_audited_row(Tagged, tagged_id)
+
+
+class TestNonDefaultSchema:
+    def test_model_outside_search_path_can_be_queried(self):
+        row_id = 881001
+        try:
+            with Session(db.engine) as session:
+                session.add(Thing(id=row_id, name="off-path"))
+                session.commit()
+
+            with Session(db.engine) as session:
+                expected_relid = session.scalar(
+                    sa.text("SELECT 'probe_other.thing'::regclass::oid")
+                )
+                loaded = session.scalars(
+                    sa.select(Thing).where(Thing.id == row_id)
+                ).one()
+                assert loaded.name == "off-path"
+                assert loaded.__audit_relid__ == expected_relid
+        finally:
+            cleanup_audited_row(Thing, row_id)
+
+    def test_fetch_activity_filters_by_schema(self):
+        probe_id = 881011
+        public_id = 881011
+        try:
+            with Session(db.engine) as session:
+                session.add_all(
+                    [
+                        Thing(id=probe_id, name="probe"),
+                        PublicThing(id=public_id, name="public"),
+                    ]
+                )
+                session.commit()
+
+            with Session(db.engine) as session:
+                all_activities = session.scalars(
+                    sa.select(audit.Activity)
+                    .where(audit.Activity.table_name == "thing")
+                    .where(audit.Activity.schema_name.in_(["probe_other", "public"]))
+                ).all()
+                probe_activity_ids = {
+                    activity.id
+                    for activity in all_activities
+                    if activity.schema_name == "probe_other"
+                }
+                public_activity_ids = {
+                    activity.id
+                    for activity in all_activities
+                    if activity.schema_name == "public"
+                }
+                assert probe_activity_ids
+                assert public_activity_ids
+
+                probe_ids = set(
+                    session.execute(audit.fetch_activity(Thing)).scalars().all()
+                )
+                assert probe_ids == probe_activity_ids
+
+                public_ids = set(
+                    session.execute(audit.fetch_activity(PublicThing)).scalars().all()
+                )
+                assert public_ids == public_activity_ids
+
+                probe_instance = session.get(Thing, probe_id)
+                public_instance = session.get(PublicThing, public_id)
+                assert probe_instance is not None
+                assert public_instance is not None
+
+                probe_instance_ids = set(
+                    session.execute(audit.fetch_activity(probe_instance))
+                    .scalars()
+                    .all()
+                )
+                assert probe_instance_ids == probe_activity_ids
+
+                public_instance_ids = set(
+                    session.execute(audit.fetch_activity(public_instance))
+                    .scalars()
+                    .all()
+                )
+                assert public_instance_ids == public_activity_ids
+        finally:
+            cleanup_audited_row(Thing, probe_id)
+            cleanup_audited_row(PublicThing, public_id)
 
 
 class TestAuditDisable:
@@ -182,7 +270,9 @@ class TestBulkOrmStatements:
                 ]
                 for activity in activities:
                     assert activity.transaction_id is not None
-                    transaction = session.get(audit.Transaction, activity.transaction_id)
+                    transaction = session.get(
+                        audit.Transaction, activity.transaction_id
+                    )
                     assert transaction is not None
                     assert transaction.actor_id == "test_actor"
                     assert str(transaction.client_addr) == "127.0.0.1"

@@ -34,6 +34,8 @@ def alembic_migration(db: SQLAlchemy, alembic_cfg_path: Path):
 
     downgrade(db.engine, alembic_cfg_path, revision="base")
     clear_migrations(db.engine, alembic_cfg_path)
+    with db.engine.begin() as connection:
+        connection.execute(text('DROP SCHEMA IF EXISTS "probe_other" CASCADE;'))
 
 
 @contextlib.contextmanager
@@ -84,7 +86,9 @@ def clear_migrations(engine: Engine, alembic_cfg_path: Path, **kw):
     with engine.begin() as connection:
         connection.execute(text("DROP SCHEMA IF EXISTS public CASCADE;"))
         connection.execute(text("DROP SCHEMA IF EXISTS audit CASCADE;"))
+        connection.execute(text('DROP SCHEMA IF EXISTS "probe_other" CASCADE;'))
         connection.execute(text("CREATE SCHEMA public;"))
+        connection.execute(text('CREATE SCHEMA "probe_other";'))
 
     versions_root = alembic_cfg_path / "versions"
     versions_root.mkdir(exist_ok=True, parents=True)

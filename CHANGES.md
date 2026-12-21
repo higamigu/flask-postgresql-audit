@@ -10,6 +10,7 @@ release.
 -   Insert the transaction row for ORM bulk UPDATE/DELETE statements so their activities keep actor and client address attribution.
 -   Create a transaction row for new audited objects whose tracked attributes did not change, such as rows with only server defaults or excluded columns.
 -   Restore nested `audit.disable()` blocks correctly and keep auditing disabled across commits made inside the block.
+-   Resolve audit model relation IDs using schema-qualified table names and filter `fetch_activity()` by table schema so same-named tables in different schemas stay separate.
 
 ## 1.2.1 (2026-12-21)
 
