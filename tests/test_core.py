@@ -9,6 +9,7 @@ from sqlalchemy.orm import (
     Session,
     mapped_column,
     relationship,
+    synonym,
 )
 
 from flask_postgresql_audit import Audit, core
@@ -165,6 +166,53 @@ class TestSessionModified:
     def test_dirty_audit_object_is_modified(self, article):
         article.name = "changed"
         assert is_session_modified(db.session()) is True
+
+
+class TestDescriptorSynonyms:
+    def test_descriptor_synonyms_do_not_break_session_modified(self):
+        class Base(DeclarativeBase):
+            pass
+
+        class Plain(Base):
+            __tablename__ = "plain_synonym"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            x: Mapped[int] = mapped_column()
+            xs = synonym("x", descriptor=property(lambda self: self.x))
+
+        class Audited(Base, Audit):
+            __tablename__ = "audited_synonym"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            x: Mapped[int] = mapped_column()
+            xs = synonym("x", descriptor=property(lambda self: self.x))
+
+        engine = sa.create_engine("sqlite://")
+        Base.metadata.create_all(engine)
+        audit.remove_listeners()
+        try:
+            with Session(engine) as session:
+                plain = Plain(id=1, x=1)
+                session.add(plain)
+                assert is_session_modified(session) is False
+                session.flush()
+                plain.x = 2
+                assert is_session_modified(session) is False
+                session.flush()
+                session.delete(plain)
+                assert is_session_modified(session) is False
+                session.flush()
+
+                audited = Audited(id=1, x=1)
+                session.add(audited)
+                assert is_session_modified(session) is True
+                session.flush()
+                audited.x = 2
+                assert is_session_modified(session) is True
+                session.flush()
+                session.delete(audited)
+                assert is_session_modified(session) is True
+                session.flush()
+        finally:
+            audit.attach_listeners()
 
 
 class TestNoBackrefCollection:
