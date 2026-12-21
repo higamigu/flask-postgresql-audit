@@ -23,7 +23,7 @@ from .xid8 import XID8AlterColumnOp, apply_xid8_type_changes, register_xid8_type
 if TYPE_CHECKING:
     from alembic_utils.replaceable_entity import ReplaceableEntity
 
-    from ..core import PostgreSQLAudit
+    from ..core import Audit, PostgreSQLAudit
 
 
 logger = logging.getLogger("pg_audit.setup")
@@ -243,19 +243,34 @@ def register_core_entities(audit: "PostgreSQLAudit"):
     audit.pg_audit_entities.add(entities.create_activity_factory(**audit.context))
 
 
+def _trigger_context(audit: "PostgreSQLAudit", cls: "type[Audit]"):
+    exclude = cls.__audit_args__.get("exclude", [])
+    return dict(
+        table_name=cls.__tablename__,
+        table_schema=cls.__table__.schema or "public",
+        excluded_columns="'{" + ",".join(exclude) + "}'",
+        **audit.context,
+    )
+
+
+def _trigger_entities_for_model(audit: "PostgreSQLAudit", cls: "type[Audit]"):
+    ctx = _trigger_context(audit, cls)
+    return (
+        entities.trigger_insert_factory(**ctx),
+        entities.trigger_update_factory(**ctx),
+        entities.trigger_delete_factory(**ctx),
+    )
+
+
+def register_model_triggers(audit: "PostgreSQLAudit", cls: "type[Audit]"):
+    triggers = _trigger_entities_for_model(audit, cls)
+    audit.pg_audit_entities.update(triggers)
+    register_entities(triggers)
+
+
 def register_triggers(audit: "PostgreSQLAudit"):
     for cls in audit.pg_audit_classes:
-        exclude = cls.__audit_args__.get("exclude", [])
-        ctx = dict(
-            table_name=cls.__tablename__,
-            table_schema=cls.__table__.schema or "public",
-            excluded_columns="'{" + ",".join(exclude) + "}'",
-            **audit.context,
-        )
-
-        audit.pg_audit_entities.add(entities.trigger_insert_factory(**ctx))
-        audit.pg_audit_entities.add(entities.trigger_update_factory(**ctx))
-        audit.pg_audit_entities.add(entities.trigger_delete_factory(**ctx))
+        audit.pg_audit_entities.update(_trigger_entities_for_model(audit, cls))
 
 
 def get_blind_migration_op(
