@@ -137,7 +137,7 @@ def compare_audit_schema(
                 "using the only registered PostgreSQLAudit"
             )
     if audit is None:
-        if _metadata_audits:
+        if registered_audits:
             logger.warning(
                 "Ambiguous or unknown target metadata for PostgreSQLAudit; "
                 "skipping audit comparator"
