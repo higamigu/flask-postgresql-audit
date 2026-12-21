@@ -17,7 +17,7 @@ Forked from [PostgreSQL-Audit](https://github.com/kvesteri/postgresql-audit), tr
 
 ## Installation
 
-Requires Python 3.11+ and PostgreSQL 13+.
+Requires Python 3.11+ and PostgreSQL 14+.
 
 ```
 pip install flask-postgresql-audit
@@ -278,8 +278,9 @@ needed), so the generated migration can be applied as-is.
 
 ### Upgrading to 1.2.0 or later?
 
-1.2.0 requires **PostgreSQL 13 or newer** for `pg_current_xact_id()` and the
-`xid8` type.
+1.2.0 introduced the `pg_current_xact_id()` and `xid8` requirement
+(PostgreSQL 13 or newer). Starting with 1.2.2, the minimum supported version
+is **PostgreSQL 14 or newer**.
 
 Generate and apply the migration **before** deploying the new package version.
 1.2.0 writes `xid8` values into `native_transaction_id`, so audited writes fail
@@ -362,11 +363,11 @@ Automatically detects and tracks custom `CREATE AGGREGATE` definitions during `a
     pip install tox
     python scripts/run_tox_matrix.py
 
-The script provisions PostgreSQL 15 through 18 containers, distributes the tox
+The script provisions PostgreSQL 14 through 18 containers, distributes the tox
 environments across 4 parallel workers by default, and prints a pass/skip/fail
 summary. Each worker gets its own database and Alembic migration directory, so
 parallel runs cannot reset each other's schemas. Worker count is capped at the
-number of PostgreSQL containers in the matrix (currently 4). Use `--workers N`
+number of PostgreSQL containers in the matrix (currently 5). Use `--workers N`
 to change concurrency, `--verbose` to stream test output, `--fail-fast` to stop
 at the first failure (sequential), `--no-postgres` to use an existing database
 (sequential), or `--keep-postgres` to leave the containers running for
