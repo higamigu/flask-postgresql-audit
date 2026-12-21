@@ -148,6 +148,21 @@ def _resolve_session(
     return session
 
 
+def _relationship_affects_audit(
+    prop: orm.RelationshipProperty[t.Any], mapper: orm.Mapper[t.Any]
+) -> bool:
+    if prop.direction in (ONETOMANY, MANYTOMANY) and issubclass(
+        prop.mapper.class_, Audit
+    ):
+        return True
+    if prop.direction is MANYTOMANY and prop.secondary is not None:
+        return any(
+            m.local_table is prop.secondary and issubclass(m.class_, Audit)
+            for m in mapper.registry.mappers
+        )
+    return False
+
+
 def _has_audited_relationship_change(obj: object) -> bool:
     state = sa.inspect(obj)
     mapper = state.mapper
@@ -157,20 +172,19 @@ def _has_audited_relationship_change(obj: object) -> bool:
 
         cls_attr: AnyAttribute = getattr(obj.__class__, key)
         prop = cls_attr.property
-        if not isinstance(prop, orm.RelationshipProperty):
-            continue
-        if prop.direction is ONETOMANY and issubclass(prop.mapper.class_, Audit):
-            return True
-        if (
-            prop.direction is MANYTOMANY
-            and prop.secondary is not None
-            and any(
-                m.local_table is prop.secondary and issubclass(m.class_, Audit)
-                for m in mapper.registry.mappers
-            )
+        if isinstance(prop, orm.RelationshipProperty) and _relationship_affects_audit(
+            prop, mapper
         ):
             return True
     return False
+
+
+def _has_audited_delete_cascade(obj: object) -> bool:
+    mapper = sa.inspect(obj).mapper
+    return any(
+        prop.passive_deletes != "all" and _relationship_affects_audit(prop, mapper)
+        for prop in mapper.relationships
+    )
 
 
 def is_session_modified(session: orm.Session):
@@ -178,7 +192,11 @@ def is_session_modified(session: orm.Session):
         if isinstance(obj, Audit) or _has_audited_relationship_change(obj):
             return True
     for obj in session.deleted:
-        if isinstance(obj, Audit) or _has_audited_relationship_change(obj):
+        if (
+            isinstance(obj, Audit)
+            or _has_audited_relationship_change(obj)
+            or _has_audited_delete_cascade(obj)
+        ):
             return True
     for obj in session.dirty:
         if isinstance(obj, Audit) and is_object_modified(obj):
@@ -195,6 +213,10 @@ def _normalize_client_addr(addr: t.Any) -> str | None:
     if not text:
         return None
     try:
+        if "%" in text:
+            raise ValueError
+        if "/" in text and not text.rsplit("/", 1)[1].isdigit():
+            raise ValueError
         ipaddress.ip_interface(text)
     except ValueError:
         logger.warning("Ignoring invalid client_addr value: %r", addr)
@@ -309,6 +331,16 @@ class PostgreSQLAudit:
 
     @contextmanager
     def disable(self, session: orm.Session | orm.scoped_session[t.Any]):
+        """Disable auditing for the given session.
+
+        Only this session's connection is switched off; other sessions keep
+        auditing enabled, including transactions already open or started inside
+        the block. A ``scoped_session`` is resolved once on entry, so a new
+        session created after ``remove()`` inside the block is not covered.
+        While any ``disable()`` block is active in the current context,
+        ``pg_audit_enabled`` reports ``False`` even though other sessions are
+        still audited.
+        """
         actual_session = _resolve_session(session)
         disabled = _pg_audit_disabled_sessions.get()
         token: Token[_DisabledSessions | None] | None = None
@@ -357,7 +389,7 @@ class PostgreSQLAudit:
             self._disable_connection(connection, session)
 
     def receive_after_soft_rollback(self, session: orm.Session, transaction):
-        if not self._is_enabled_for_session(session) and session.in_transaction():
+        if not self._is_enabled_for_session(session) and session.is_active:
             self._disable_connection(session.connection(), session)
 
     def insert_transaction(self, session: orm.Session):

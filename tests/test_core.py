@@ -2,7 +2,7 @@ import logging
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.exc import DataError, OperationalError
+from sqlalchemy.exc import DataError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from flask_postgresql_audit import Audit, core
@@ -74,6 +74,7 @@ class TestClientAddr:
             ("127.0.0.1", "127.0.0.1"),
             (" 192.0.2.10 ", "192.0.2.10"),
             ("2001:db8::1", "2001:db8::1"),
+            ("10.0.0.1/24", "10.0.0.1/24"),
         ],
     )
     def test_client_addr_is_normalized_and_validated(
@@ -104,10 +105,20 @@ class TestClientAddr:
         finally:
             cleanup_audited_row(Article, row_id)
 
-    def test_invalid_client_addr_warns_and_stores_none(self, monkeypatch, caplog):
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "203.0.113.1, 10.0.0.1",
+            "fe80::1%eth0",
+            "10.0.0.1/255.0.0.0",
+        ],
+    )
+    def test_invalid_client_addr_warns_and_stores_none(
+        self, monkeypatch, caplog, value
+    ):
         row_id = 880102
         monkeypatch.setattr(audit, "get_actor_id", lambda: "test_actor")
-        monkeypatch.setattr(audit, "get_client_addr", lambda: "203.0.113.1, 10.0.0.1")
+        monkeypatch.setattr(audit, "get_client_addr", lambda: value)
         monkeypatch.setattr(core.logger, "disabled", False)
         try:
             with (
@@ -170,6 +181,58 @@ class TestNoBackrefCollection:
                 session.commit()
 
             with Session(db.engine) as session:
+                activities = session.scalars(
+                    sa.select(audit.Activity)
+                    .where(
+                        audit.Activity.table_name == "file",
+                        audit.Activity.row_key == [str(file_id)],
+                    )
+                    .order_by(audit.Activity.id)
+                ).all()
+                assert [activity.verb for activity in activities] == [
+                    "insert",
+                    "update",
+                ]
+                for activity in activities:
+                    assert activity.transaction_id is not None
+                    transaction = session.get(
+                        audit.Transaction, activity.transaction_id
+                    )
+                    assert transaction is not None
+                    assert transaction.actor_id == "test_actor"
+                    assert str(transaction.client_addr) == "127.0.0.1"
+        finally:
+            cleanup_audited_row(File, file_id)
+            with Session(db.engine) as session:
+                session.execute(
+                    sa.delete(Folder.__table__).where(Folder.id == folder_id)
+                )
+                session.commit()
+
+    def test_deleting_non_audited_parent_gets_transaction_for_child_update(
+        self, audit_getters
+    ):
+        with Session(db.engine) as session:
+            folder = Folder(name="delete-folder")
+            file = File(name="child-file")
+            folder.files.append(file)
+            session.add(folder)
+            session.commit()
+            folder_id = folder.id
+            file_id = file.id
+
+        try:
+            with Session(db.engine) as session:
+                folder = session.get(Folder, folder_id)
+                assert folder is not None
+                assert "files" in sa.inspect(folder).unloaded
+                session.delete(folder)
+                session.commit()
+
+            with Session(db.engine) as session:
+                file = session.get(File, file_id)
+                assert file is not None
+                assert file.folder_id is None
                 activities = session.scalars(
                     sa.select(audit.Activity)
                     .where(
@@ -362,6 +425,25 @@ class TestAuditDisable:
         finally:
             cleanup_audited_row(Article, row_id)
 
+    def test_other_session_bulk_insert_inside_disable_gets_transaction(
+        self, audit_getters
+    ):
+        row_id = 880063
+        try:
+            with (
+                Session(db.engine) as session1,
+                Session(db.engine) as session2,
+                audit.disable(session1),
+            ):
+                session2.execute(
+                    sa.insert(Article).values(id=row_id, name="other-bulk-session")
+                )
+                session2.commit()
+
+            assert_activity_has_transaction(Article, row_id)
+        finally:
+            cleanup_audited_row(Article, row_id)
+
     def test_other_session_with_open_transaction_stays_audited_inside_disable(
         self, audit_getters
     ):
@@ -419,6 +501,112 @@ class TestAuditDisable:
                 assert activities == []
         finally:
             cleanup_audited_row(Article, row_id)
+
+    def test_savepoint_inside_disable_rollback_keeps_triggers_disabled(
+        self, audit_getters
+    ):
+        row_id = 880074
+        try:
+            with Session(db.engine) as session, audit.disable(session):
+                savepoint = session.begin_nested()
+                session.execute(sa.text("SELECT 1"))
+                savepoint.rollback()
+                session.add(Article(id=row_id, name="after-savepoint-inside-disable"))
+                session.commit()
+
+            with Session(db.engine) as session:
+                activities = session.scalars(
+                    sa.select(audit.Activity).where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key == [str(row_id)],
+                    )
+                ).all()
+                assert activities == []
+        finally:
+            cleanup_audited_row(Article, row_id)
+
+    def test_savepoint_rollback_after_failed_flush_keeps_triggers_disabled(
+        self, audit_getters
+    ):
+        existing_id = 880075
+        row_id = 880076
+        try:
+            with Session(db.engine) as session:
+                session.add(Article(id=existing_id, name="existing-savepoint"))
+                session.commit()
+
+            with Session(db.engine) as session:
+                savepoint = session.begin_nested()
+                session.execute(sa.text("SELECT 1"))
+                with audit.disable(session):
+                    with pytest.raises(IntegrityError):
+                        session.add(Article(id=existing_id, name="duplicate-savepoint"))
+                        session.flush()
+                    savepoint.rollback()
+                    session.add(Article(id=row_id, name="after-failed-savepoint"))
+                    session.commit()
+
+            with Session(db.engine) as session:
+                assert session.get(Article, row_id) is not None
+                activities = session.scalars(
+                    sa.select(audit.Activity).where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key == [str(row_id)],
+                    )
+                ).all()
+                assert activities == []
+        finally:
+            cleanup_audited_row(Article, existing_id)
+            cleanup_audited_row(Article, row_id)
+
+    def test_database_error_inside_disable_propagates(self, audit_getters):
+        row_id = 880081
+        try:
+            with Session(db.engine) as session:
+                session.add(Article(id=row_id, name="existing-error"))
+                session.commit()
+
+            with Session(db.engine) as session:
+                with audit.disable(session):
+                    session.add(Article(id=row_id, name="duplicate-error"))
+                    with pytest.raises(IntegrityError):
+                        session.flush()
+                session.rollback()
+        finally:
+            cleanup_audited_row(Article, row_id)
+
+    def test_failed_flush_inside_savepoint_keeps_disable_state(self, audit_getters):
+        existing_id = 880083
+        disabled_id = 880084
+        try:
+            with Session(db.engine) as session:
+                session.add(Article(id=existing_id, name="existing-savepoint-error"))
+                session.commit()
+
+            with Session(db.engine) as session, audit.disable(session):
+                try:
+                    with session.begin_nested():
+                        session.add(
+                            Article(id=existing_id, name="duplicate-in-savepoint")
+                        )
+                        session.flush()
+                except IntegrityError:
+                    pass
+                session.add(Article(id=disabled_id, name="after-savepoint-error"))
+                session.commit()
+
+            with Session(db.engine) as session:
+                assert session.get(Article, disabled_id) is not None
+                activities = session.scalars(
+                    sa.select(audit.Activity).where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key == [str(disabled_id)],
+                    )
+                ).all()
+                assert activities == []
+        finally:
+            cleanup_audited_row(Article, existing_id)
+            cleanup_audited_row(Article, disabled_id)
 
     def test_failed_transaction_does_not_block_other_connections(self, audit_getters):
         row_id = 880031
