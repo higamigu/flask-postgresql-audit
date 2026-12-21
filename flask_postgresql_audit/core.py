@@ -10,6 +10,7 @@ from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event, orm
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.util import OrderedSet
 
 from .alembic import register_triggers, setup_db
@@ -210,13 +211,20 @@ class PostgreSQLAudit:
 
     def _enable_connections(self, connections: list[sa.Connection]) -> None:
         for connection in connections:
-            if not connection.closed and connection.in_transaction():
+            if connection.closed or not connection.in_transaction():
+                continue
+            try:
                 connection.execute(self.set_local("'true'"))
+            except DBAPIError:
+                # A failed transaction must be rolled back, which also undoes
+                # SET LOCAL false; do not block restoring the other connections.
+                continue
 
     @contextmanager
     def disable(self, session: orm.Session | orm.scoped_session[t.Any]):
         existing = _pg_audit_disabled_connections.get()
         outermost = existing is None
+        connections_token = None
         if outermost:
             disabled_connections: list[sa.Connection] = []
             connections_token = _pg_audit_disabled_connections.set(disabled_connections)
@@ -231,8 +239,8 @@ class PostgreSQLAudit:
         finally:
             _pg_audit_enabled.reset(token)
             if outermost:
-                if connections_token is not None:
-                    _pg_audit_disabled_connections.reset(connections_token)
+                assert connections_token is not None
+                _pg_audit_disabled_connections.reset(connections_token)
                 self._enable_connections(disabled_connections)
 
     def set_local(self, value: t.Any, var: str = "enable_audit"):
