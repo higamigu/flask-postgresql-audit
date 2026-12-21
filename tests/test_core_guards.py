@@ -98,8 +98,9 @@ class TestPostgreSQLVersionGuard:
         else:
             assert "current_schema() returned no schema" in caplog.text
 
-    def test_probe_database_suppresses_unsupported_schema_warning_with_override(
-        self, monkeypatch, caplog
+    @pytest.mark.parametrize("has_override", [False, True])
+    def test_probe_database_handles_unsupported_schema_warning(
+        self, monkeypatch, caplog, has_override
     ):
         monkeypatch.setattr(core.logger, "disabled", False)
         app = Flask("probe-unsupported")
@@ -124,10 +125,13 @@ class TestPostgreSQLVersionGuard:
         )
         audit = PostgreSQLAudit()
         with caplog.at_level(logging.WARNING, logger="flask_postgresql_audit.core"):
-            schema, version = audit._probe_database(app, db, has_override=True)
+            schema, version = audit._probe_database(app, db, has_override=has_override)
         assert schema is None
         assert version == "180000"
-        assert "falling back to public" not in caplog.text
+        if has_override:
+            assert "falling back to public" not in caplog.text
+        else:
+            assert "current_schema() returned unsupported schema" in caplog.text
 
 
 class TestTransactionColumnGuard:
