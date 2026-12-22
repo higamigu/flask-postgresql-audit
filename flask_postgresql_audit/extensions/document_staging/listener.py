@@ -50,8 +50,15 @@ def _before_flush(
             obj.created_on = _utc_now()
             transitions = inspect(obj).info.pop("_document_staging_transitions", None)
             if transitions:
-                if transitions[0] == Docstatus.CANCELLED and obj.submitted_on is None:
-                    _stamp_transitions(obj, [Docstatus.SUBMITTED])
+                if (
+                    transitions[0] in (Docstatus.CANCELLED, Docstatus.REVISED)
+                    and obj.submitted_on is None
+                ):
+                    obj.submitted_by = _actor_id_getter()
+                    obj.submitted_on = _utc_now()
+                if transitions[0] == Docstatus.REVISED and obj.cancelled_on is None:
+                    obj.cancelled_by = _actor_id_getter()
+                    obj.cancelled_on = _utc_now()
                 _stamp_transitions(obj, transitions)
             elif obj.docstatus == Docstatus.SUBMITTED:
                 _stamp_transitions(obj, [Docstatus.SUBMITTED])

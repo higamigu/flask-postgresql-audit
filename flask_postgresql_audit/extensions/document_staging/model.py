@@ -155,11 +155,17 @@ class DocumentStaging:
             raise ValueError(msg)
         actual_session = _resolve_session(session)
         state = sa.inspect(self)
+        parent = self.revision_of
         if state.pending:
+            if parent is not None:
+                parent.revision = None
             actual_session.expunge(self)
+        elif state.transient:
+            if parent is not None:
+                parent.revision = None
         elif state.persistent:
             actual_session.delete(self)
-        if parent := self.revision_of:
+        if parent is not None:
             parent.docstatus = Docstatus.CANCELLED
             parent._record_transition(Docstatus.CANCELLED)
 
