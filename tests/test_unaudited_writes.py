@@ -159,6 +159,55 @@ class TestTransactionRow:
             session.commit()
         assert actors(row_id) == ["test_actor"]
 
+    @pytest.mark.parametrize("direct_write", [True, False])
+    def test_keeps_the_actor_for_an_audited_write_without_one(
+        self, row_id, monkeypatch, direct_write
+    ):
+        with Session(db.engine) as session:
+            insert_parent(session, row_id, "orm")
+            if direct_write:
+                insert_article_directly(session, row_id)
+            monkeypatch.setattr(audit, "get_actor_id", lambda: None)
+            session.execute(sa.insert(CascadeChild).values(id=row_id, parent_id=row_id))
+            session.commit()
+        assert actors(row_id, "cascade_child") == ["test_actor"]
+        assert actors(row_id) == ["test_actor"] * direct_write
+
+    @pytest.mark.parametrize("audited", [True, False])
+    def test_does_not_give_a_direct_write_the_next_actor(
+        self, row_id, monkeypatch, audited
+    ):
+        with Session(db.engine) as session:
+            insert_parent(session, row_id, "orm")
+            insert_article_directly(session, row_id)
+            monkeypatch.setattr(audit, "get_actor_id", lambda: "other_actor")
+            if audited:
+                session.execute(sa.insert(CascadeChild).values(id=row_id))
+            else:
+                session.execute(
+                    sa.update(CascadeParent)
+                    .where(CascadeParent.id == row_id)
+                    .values(name="a")
+                )
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    @pytest.mark.parametrize("how", ["flush", "orm", "bulk", "core", "text"])
+    def test_with_a_get_bind_that_takes_no_other_arguments(self, row_id, how):
+        class RoutingSession(Session):
+            def get_bind(self, mapper=None, clause=None):  # ty: ignore[incompatible-method-override]
+                return db.engine
+
+        before = transaction_ids()
+        with RoutingSession() as session:
+            insert_parent(session, row_id, how)
+            session.commit()
+            assert transaction_ids() == before
+            delete_parent(session, row_id, "orm" if how == "bulk" else how)
+            insert_article_directly(session, row_id)
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
     def test_needs_no_statements_without_an_actor_and_address(
         self, row_id, monkeypatch
     ):
@@ -323,6 +372,63 @@ class TestCommit:
                 with connection.begin():
                     pass
 
+    def test_of_a_given_connection_before_the_next_write(self, family):
+        """The session does not know that its connection was committed."""
+        with db.engine.connect() as connection, Session(connection) as session:
+            insert_parent(session, 0, "orm")
+            session.execute(sa.delete(CascadeParent).where(CascadeParent.id == 0))
+            connection.commit()
+            delete_parent(session, family, "text")
+            connection.commit()
+        assert actors(family, "cascade_child") == ["test_actor"]
+
+    def test_forgets_the_actor_of_a_savepoint_that_was_rolled_back(
+        self, row_id, monkeypatch
+    ):
+        with Session(db.engine) as session:
+            savepoint = session.begin_nested()
+            insert_parent(session, row_id, "orm")
+            savepoint.rollback()
+            monkeypatch.setattr(audit, "get_actor_id", lambda: None)
+            session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            session.commit()
+        assert actors(row_id) == [None]
+
+    def test_forgets_a_rolled_back_actor_without_a_client_address(
+        self, row_id, monkeypatch
+    ):
+        with Session(db.engine) as session:
+            savepoint = session.begin_nested()
+            insert_parent(session, row_id, "orm")
+            savepoint.rollback()
+            monkeypatch.setattr(audit, "get_actor_id", lambda: None)
+            monkeypatch.setattr(audit, "get_client_addr", lambda: None)
+            session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            session.commit()
+        assert actors(row_id) == [None]
+
+    def test_keeps_the_actor_of_a_write_after_the_savepoint(self, row_id, monkeypatch):
+        with Session(db.engine) as session:
+            insert_parent(session, row_id, "orm")
+            savepoint = session.begin_nested()
+            session.execute(sa.select(1))  # sends the SAVEPOINT
+            savepoint.rollback()
+            session.execute(sa.delete(CascadeParent).where(CascadeParent.id == 0))
+            monkeypatch.setattr(audit, "get_actor_id", lambda: None)
+            session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_keeps_the_actor_of_a_write_before_the_savepoint(self, row_id):
+        with Session(db.engine) as session:
+            insert_parent(session, row_id, "orm")
+            savepoint = session.begin_nested()
+            session.execute(sa.select(1))  # sends the SAVEPOINT
+            savepoint.rollback()
+            insert_article_directly(session, row_id)
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
     def test_forgets_the_actor_of_an_earlier_transaction(self, row_id):
         with db.engine.connect() as connection:
             with Session(connection) as session:
@@ -343,32 +449,45 @@ class TestCommit:
             assert session.get(CascadeParent, row_id) is not None
         assert messages() == []
 
-    def test_with_two_phases(self, row_id, monkeypatch):
+    @pytest.mark.parametrize("prepare", [True, False])
+    def test_with_two_phases(self, row_id, monkeypatch, prepare):
         """The server may not allow prepared transactions, so only see what is sent."""
-        prepared = []
+        seen = []
 
-        def prepare(dialect, connection, xid):
+        def record(dialect, connection, *_, **__):
             table = audit.Transaction.__table__
-            prepared.extend(
+            seen.append(
                 connection.scalars(
                     sa.select(table.c.actor_id).where(
                         table.c.native_transaction_id == sa.func.pg_current_xact_id()
                     )
-                )
+                ).all()
             )
 
-        monkeypatch.setattr(type(db.engine.dialect), "do_prepare_twophase", prepare)
-        monkeypatch.setattr(
-            type(db.engine.dialect), "do_begin_twophase", lambda *args: None
-        )
-        monkeypatch.setattr(
-            type(db.engine.dialect), "do_commit_twophase", lambda *args: None
-        )
-        with Session(db.engine, twophase=True) as session:
-            insert_parent(session, row_id, "orm")
-            insert_article_directly(session, row_id)
-            session.commit()
-        assert prepared == ["test_actor"]
+        dialect = type(db.engine.dialect)
+        monkeypatch.setattr(dialect, "do_begin_twophase", lambda *args: None)
+        monkeypatch.setattr(dialect, "do_prepare_twophase", record)
+        monkeypatch.setattr(dialect, "do_commit_twophase", record)
+        with db.engine.connect() as connection:
+            transaction = connection.begin_twophase()
+            with Session(connection) as session:
+                insert_parent(session, row_id, "orm")
+                insert_article_directly(session, row_id)
+                if prepare:
+                    transaction.prepare()
+                transaction.commit()
+        assert seen == [["test_actor"]] * (1 + prepare)
+
+    def test_inside_the_block_of_a_savepoint_that_was_rolled_back(self, row_id):
+        with db.engine.connect() as connection:
+            outer = connection.begin()
+            with Session(connection) as session:
+                insert_parent(session, row_id, "orm")
+                with connection.begin_nested() as savepoint:
+                    savepoint.rollback()
+                    outer.commit()
+        with Session(db.engine) as session:
+            assert session.get(CascadeParent, row_id) is not None
 
     def test_after_a_failed_direct_statement(self, row_id, messages):
         """PostgreSQL turns this commit into a rollback, without an error."""
@@ -495,14 +614,19 @@ class TestBeforeTheXid8Migration:
         ):
             session.execute(statement)
 
+    @pytest.mark.parametrize("same_table", [True, False])
     def test_flush_of_another_class_for_an_audited_table_fails(
-        self, unmigrated, row_id
+        self, unmigrated, row_id, same_table
     ):
         class Base(DeclarativeBase):
             pass
 
         class PlainArticle(Base):
-            __table__ = Article.__table__
+            __table__ = (
+                Article.__table__
+                if same_table
+                else Article.__table__.to_metadata(Base.metadata)
+            )
 
         with (
             Session(unmigrated) as session,
