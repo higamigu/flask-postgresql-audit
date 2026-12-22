@@ -226,6 +226,39 @@ class TestConcreteTables:
         assert "'parent'" not in sql
 
 
+class TestExcludedProperties:
+    def test_setting_an_attribute_that_the_mapper_excludes(self):
+        """The attribute still exists on the parent class, so it can be set."""
+        parent, child = models(
+            child={
+                "__mapper_args__": {
+                    "polymorphic_identity": "child",
+                    "exclude_properties": ["secret"],
+                }
+            },
+            kind="single",
+        )
+        engine = sa.create_engine("sqlite://")
+        parent.metadata.create_all(engine)
+        with orm.Session(engine) as session:
+            session.add(child(id=1))
+            session.commit()
+            instance = session.get_one(child, 1)
+
+            instance.secret = "ignored"
+            assert not core.is_object_modified(instance)
+            session.commit()
+
+            instance.secret = "ignored"
+            instance.own = "changed"
+            assert {c.name for c in core.get_modified_columns(instance)} == {"own"}
+            session.commit()
+            assert session.scalars(sa.select(parent.__table__.c.own)).all() == [
+                "changed"
+            ]
+        engine.dispose()
+
+
 @pytest.mark.usefixtures("test_client")
 class TestDeferredProperties:
     @pytest.mark.parametrize(
