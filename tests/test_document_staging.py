@@ -224,6 +224,9 @@ class TestDocumentStaging:
         doc1.bump()
         doc1.bump()
         db.session.commit()
+        old_cancelled_on = datetime(2020, 1, 1)
+        doc1.cancelled_on = old_cancelled_on
+        db.session.commit()
 
         doc2 = Document(title="Pending revision")
         doc1.revise(doc2)
@@ -236,6 +239,20 @@ class TestDocumentStaging:
         assert doc1.revision is None
         assert doc1.docstatus == Docstatus.CANCELLED
         assert doc1.cancelled_by == "test_actor"
+        assert doc1.cancelled_on is not None
+        assert doc1.cancelled_on != old_cancelled_on
+
+    def test_new_bump_then_direct_cancel_stamps_both(self):
+        doc = Document(title="bump then direct cancel")
+        doc.bump()
+        doc.docstatus = Docstatus.CANCELLED
+        db.session.add(doc)
+        db.session.commit()
+
+        assert doc.submitted_by == "test_actor"
+        assert doc.submitted_on is not None
+        assert doc.cancelled_by == "test_actor"
+        assert doc.cancelled_on is not None
 
     def test_new_cancelled_revised_before_flush_stamps_implied_fields(self):
         doc = Document(title="cancelled initial", docstatus=Docstatus.CANCELLED)
