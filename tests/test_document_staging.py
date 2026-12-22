@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 import pytest
 import sqlalchemy as sa
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.exc import SAWarning
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
@@ -214,6 +215,42 @@ class TestDocumentStagingDeclarativeBase:
 
 @pytest.mark.usefixtures("test_client")
 class TestDocumentStaging:
+    def test_delete_unflushed_revision_clears_parent_without_warning(self):
+        import warnings
+
+        doc1 = Document(title="Original")
+        db.session.add(doc1)
+        db.session.commit()
+        doc1.bump()
+        doc1.bump()
+        db.session.commit()
+
+        doc2 = Document(title="Pending revision")
+        doc1.revise(doc2)
+        db.session.add(doc2)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", SAWarning)
+            doc2.delete(db.session)
+            db.session.commit()
+        assert not [w for w in caught if issubclass(w.category, SAWarning)]
+        assert doc1.revision is None
+        assert doc1.docstatus == Docstatus.CANCELLED
+        assert doc1.cancelled_by == "test_actor"
+
+    def test_new_cancelled_revised_before_flush_stamps_implied_fields(self):
+        doc = Document(title="cancelled initial", docstatus=Docstatus.CANCELLED)
+        revised = Document(title="immediate revision")
+        doc.revise(revised)
+        db.session.add_all([doc, revised])
+        db.session.commit()
+
+        assert doc.submitted_by == "test_actor"
+        assert doc.submitted_on is not None
+        assert doc.submitted_on.tzinfo is None
+        assert doc.cancelled_by == "test_actor"
+        assert doc.cancelled_on is not None
+        assert doc.cancelled_on.tzinfo is None
+
     def test_new_submitted_bumped_before_flush_stamps_both_fields(self):
         doc = Document(title="submitted before bump", docstatus=Docstatus.SUBMITTED)
         doc.bump()
