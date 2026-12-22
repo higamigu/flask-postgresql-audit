@@ -66,6 +66,8 @@ pip install flask-migrate
 
 ### 1. Define audited models
 
+Save this as `app.py`:
+
 ``` python
 from flask import Flask
 from flask_migrate import Migrate
@@ -146,6 +148,8 @@ Run the following inside a request or an application context, for example in
 `flask shell`:
 
 ``` python
+from app import Article, audit, db
+
 article = Article(name="Some article")
 db.session.add(article)
 db.session.commit()
@@ -238,31 +242,34 @@ Alembic must also be told to track schemas other than the default one. Set
 shown in [Configure Alembic](#2-configure-alembic).
 
 ## Custom Actor ID getter
-You can customize actor id getter function by doing the following. Here is an example using `current_user` from `flask_jwt_extended` library.
+By default, the actor is `flask_login.current_user.id` when Flask-Login is
+installed, and `NULL` otherwise. Pass `actor_id_getter` to change it.
+
+The getter is called for every `Session` write, whether or not the table is
+audited, and including writes made outside a request, such as in CLI commands and
+background jobs. An exception raised by the getter makes the write fail, so return
+`None` when there is no user.
+
+This example uses `flask_jwt_extended`, whose `current_user` requires a
+`user_lookup_loader`:
 
 ``` python
-from flask_jwt_extended import jwt_required, current_user
+from flask import has_request_context
+from flask_jwt_extended import current_user, verify_jwt_in_request
 
 
-@jwt_required(optional=True)
 def actor_id_getter():
+    if not has_request_context():
+        return None
     try:
-        return current_user.email or None
+        verify_jwt_in_request(optional=True)
+        return current_user.email
     except Exception:
         return None
 
 
-...
-
 audit = PostgreSQLAudit(actor_id_getter=actor_id_getter)
-
-...
 ```
-
-By default, the actor is `flask_login.current_user.id` when Flask-Login is
-installed, and `NULL` otherwise. The getter is called for every audited `Session`
-write, including writes made outside a request, so it should return `None` when
-there is no user.
 
 To link transactions to a user model, pass the model's class name as `actor_cls`.
 `actor_id` then becomes a foreign key to that model's primary key, and
@@ -288,8 +295,12 @@ made:
 
 | Write | `actor_id` and `client_addr` |
 | ----- | ---------------------------- |
-| ORM `Session` writes, and raw DML through `session.execute()` | Set from the getters |
+| `Session` flushes, and DML through `session.execute()` | Set from the getters |
+| `session.bulk_save_objects()`, `session.bulk_insert_mappings()` and `session.bulk_update_mappings()` | `NULL` (placeholder row) |
 | `session.connection().execute()`, Core connections, other database clients, or statements the listener does not recognize as DML | `NULL` (placeholder row) |
+
+For bulk writes that need an actor, use
+`session.execute(insert(Model), [...])` instead of the legacy `bulk_*` methods.
 
 -   Activities always have a non-null `transaction_id`, because the audit trigger
     creates the placeholder row when no transaction row exists.
@@ -459,7 +470,7 @@ into `env.py` as shown in [Configure Alembic](#2-configure-alembic).
 
 `reorder_migration_ops` only reorders `flask_postgresql_audit` entities and
 `PGTrigger`s. Other `alembic_utils` entities keep their generated order, so a
-user entity that calls an audit function (such as `${schema_prefix}jsonb_diff`)
+user entity that calls an audit function (such as `jsonb_diff()`)
 in the same migration must be registered or ordered after the audit entities.
 
 `reorder_migration_ops` also adds the required `USING` clauses when
@@ -470,34 +481,45 @@ autogenerate drops it before creating the replacement non-unique index and
 restores it again on downgrade (recreating the `btree_gist` extension if
 needed), so the generated migration can be applied as-is.
 
-### Upgrading to 1.2.0 or later?
+## Upgrading to 1.2.0 or later?
 
 PostgreSQL 14 or newer is required. The order of deployment and migration depends
 on the version you are upgrading **from**, so follow only the matching checklist.
 Both use `reorder_migration_ops` (see [Configure Alembic](#2-configure-alembic)).
 
-#### From 1.2.x to 1.3.0
+### From 1.2.x to 1.3.0
 
 Deploy the package first, then migrate. 1.2.x code uses
 `ON CONFLICT ON CONSTRAINT` and fails once the migration drops
 `pga_transaction_unique_native_tx_id`.
 
-1.  Correct any invalid `__audit_args__`, and set `jsonb_subtract_verbose=True` if
-    you relied on passing `False` (see [Changes in 1.3.0](#changes-in-130)).
+1.  Prepare the configuration (see [Changes in 1.3.0](#changes-in-130)):
+    -   correct any invalid `__audit_args__`;
+    -   remove unknown `PostgreSQLAudit` options, which now raise `TypeError`;
+    -   set `jsonb_subtract_verbose=True` if you relied on passing `False`;
+    -   if you do not set `schema_name` and the connection's `current_schema()` is
+        not `public`, pass `default_schema="public"` to keep audit functions there.
 2.  Grant the application database role `UPDATE`, `INSERT` and `SELECT` on
     `pga_transaction`.
 3.  Deploy 1.3.0 to **every** application instance.
-4.  Generate and apply the migration. If you audit tables with composite primary
-    keys, read [Composite primary keys](#composite-primary-keys) first.
+4.  Generate and apply the migration soon after. If you audit tables with composite
+    primary keys, read [Composite primary keys](#composite-primary-keys) first.
 
-#### From a version before 1.2.0
+If the database was restored from a dump into a new cluster, stop writes during
+steps 3 and 4. PostgreSQL can then reuse transaction IDs that already exist in
+`pga_transaction`, and 1.3.0 `Session` writes fail with a unique violation until the
+migration has dropped the constraint.
+
+### From a version before 1.2.0
 
 Migrate while writes are stopped. There is no order that works with the
 application running: older code cannot write to the migrated table, and 1.3.0
 cannot write until `native_transaction_id` has been changed from `bigint` to
 `xid8`.
 
-1.  Complete steps 1 and 2 of the checklist above.
+1.  Complete steps 1 and 2 of the checklist above. Versions before 1.2.0 installed
+    psycopg2; either switch the database URL to `postgresql+psycopg://` or install
+    the `psycopg2` extra (see [Database Drivers](#database-drivers)).
 2.  With 1.3.0 installed in development, generate the migration against a database
     that still has the old schema. `reorder_migration_ops` adds the `USING`
     clauses and the constraint swap.
@@ -506,11 +528,14 @@ cannot write until `native_transaction_id` has been changed from `bigint` to
     keys, read [Composite primary keys](#composite-primary-keys) first.
 5.  Deploy 1.3.0 to every application instance, then resume writes.
 
-#### Rolling back to 1.2.x
+### Rolling back from 1.3.0
 
-Downgrade the migration before rolling back the package. The downgrade recreates
-the unique constraint and fails if duplicate `native_transaction_id` rows exist
-(1.3.0 allows them); find them before downgrading with:
+Downgrade the migration first, using 1.3.0, and then roll back the package. To
+return to a version before 1.2.0, stop all writes until both steps are done.
+
+**Duplicate transaction IDs.** The downgrade restores a constraint on
+`pga_transaction.native_transaction_id` and can fail if duplicates exist, which
+1.3.0 allows. Find them before downgrading:
 
 ```sql
 SELECT native_transaction_id, array_agg(id)
@@ -519,10 +544,17 @@ GROUP BY native_transaction_id
 HAVING count(*) > 1;
 ```
 
-If you configured `schema_name`, prefix the table with your audit schema, for
-example `FROM audit.pga_transaction`.
+The rows belong to different transactions, so merging them loses attribution. If
+you accept that, point `pga_activity.transaction_id` at the row you keep, and then
+delete the others. If you configured `schema_name`, prefix the tables with your
+audit schema, for example `FROM audit.pga_transaction`.
 
-#### Changes in 1.3.0
+**Composite primary keys.** The downgrade also restores the old `row_key` order for
+new rows, but does not change existing ones. Follow
+[Restoring the old order](#restoring-the-old-order), or
+`fetch_activity(instance)` will not find them.
+
+### Changes in 1.3.0
 
 `init_app()` checks `server_version_num` and raises `ImproperlyConfigured` when
 the server is older than PostgreSQL 14. The first audited write also raises
@@ -587,7 +619,7 @@ IDs after a `pg_dump`/`pg_restore` into a fresh cluster now get new transaction
 rows alongside historical rows instead of colliding or losing attribution.
 `pg_upgrade` keeps the transaction counter and is not affected.
 
-#### Composite primary keys
+### Composite primary keys
 
 Starting with 1.3.0, composite primary-key `row_key` values are sorted by
 database column name instead of physical or model column order. Regenerate and
@@ -647,6 +679,57 @@ Replace `public.pga_activity`, the schema/table names, and `12345` for each
 affected table; prefix `pga_activity` with the audit schema if configured.
 Single-column keys are unchanged by this reordering. Alternatively, query
 historical rows without the key lookup.
+
+#### Restoring the old order
+
+Do this only when rolling back, with writes stopped, after downgrading the
+migration. It reverses the statement above for rows whose keys are in column-name
+order:
+
+-   If you ran the statement above, those are **all** rows. Use `0` as the lower
+    bound.
+-   If you did not, they are only the rows written after the upgrade migration. Use
+    the highest `pga_activity.id` from before that migration as the lower bound.
+
+Like the first statement, it is **not idempotent**. Run it exactly once per table.
+If you skip it, do not run the first statement again when you upgrade later: it
+would scramble the rows that are still in column-name order.
+
+```sql
+BEGIN;
+
+WITH pk AS (
+    SELECT array_agg(a.attname ORDER BY a.attnum) AS old_order,
+           array_agg(a.attname ORDER BY a.attname) AS new_order
+    FROM pg_catalog.pg_index AS i
+    JOIN pg_catalog.pg_attribute AS a
+      ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+    WHERE i.indrelid = 'public.composite_key_article'::regclass
+      AND i.indisprimary
+),
+restored AS (
+    SELECT activity.id,
+           (
+               SELECT jsonb_agg(
+                   activity.row_key -> (array_position(pk.new_order, c.name) - 1)
+                   ORDER BY c.position
+               )
+               FROM unnest(pk.old_order) WITH ORDINALITY AS c(name, position)
+           ) AS row_key
+    FROM pk, public.pga_activity AS activity
+    WHERE activity.id > 0  -- lower bound, see above
+      AND activity.schema_name = 'public'
+      AND activity.table_name = 'composite_key_article'
+      AND jsonb_array_length(activity.row_key) = cardinality(pk.new_order)
+)
+UPDATE public.pga_activity AS activity
+SET row_key = restored.row_key
+FROM restored
+WHERE activity.id = restored.id
+  AND activity.row_key IS DISTINCT FROM restored.row_key;
+
+COMMIT;
+```
 
 ## Extensions
 
