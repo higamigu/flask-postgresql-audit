@@ -1426,27 +1426,27 @@ class PostgreSQLAudit:
             return
         transaction_bind = self._transaction_bind(session)
         if not _is_same_database(transaction_bind, statement_bind):
-            # get_bind() may choose the bind by the kind of statement, for example to
-            # send only writes to a leader.
             mapper = orm_execute_state.bind_mapper
             if mapper is not None and _is_bulk_dml(orm_execute_state):
                 try:
                     statement_bind = session.get_bind(mapper=mapper.base_mapper)
                 except UnboundExecutionError:
                     return
-            else:
-                write = (
-                    sa.update
-                    if orm_execute_state.is_update
-                    else sa.delete
-                    if orm_execute_state.is_delete
-                    else sa.insert
-                )
-                transaction_bind = self._transaction_bind(
-                    session, write(self.Transaction.__table__)
-                )
-            if not _is_same_database(transaction_bind, statement_bind):
-                return
+        if not _is_same_database(transaction_bind, statement_bind):
+            # get_bind() may choose the bind by the kind of statement, for example to
+            # send only writes to a leader.
+            write = (
+                sa.update
+                if orm_execute_state.is_update
+                else sa.delete
+                if orm_execute_state.is_delete
+                else sa.insert
+            )
+            transaction_bind = self._transaction_bind(
+                session, write(self.Transaction.__table__)
+            )
+        if not _is_same_database(transaction_bind, statement_bind):
+            return
         self._insert_transaction(session, statement_bind, transaction_bind)
 
     def receive_before_flush(self, session: orm.Session, flush_context, instances):
