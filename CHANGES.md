@@ -17,6 +17,7 @@ release.
 -   Support `alembic check` and `flask db check` when the audit schema does not exist yet (contributed by @jay23606), and document the command as the way to find out whether a database needs a migration.
 -   Never let autogenerate propose dropping the audit tables in use. This happened when they were on the `search_path` but not in `current_schema()`, and applying the migration deleted all audit history.
 -   Make `disable()` work for sessions with several binds, without a default bind, or with non-PostgreSQL binds. Before, it raised `UnboundExecutionError` or sent PostgreSQL statements to other databases.
+-   Keep auditing on after a `disable()` block when a savepoint that was created inside the block is rolled back later. Before, the rest of the transaction was not recorded.
 -   Record the actor and client address for DML inside a CTE of a `Session` statement, and for statements that pass a connection in `bind_arguments`.
 -   Keep the audit transaction row in the audit schema when a `schema_translate_map` is used. Before, every `Session` write failed, also for models that are not audited.
 -   Do not fail `Session` writes with a unique violation when a restored database reuses transaction IDs before the 1.3.0 migration is applied.

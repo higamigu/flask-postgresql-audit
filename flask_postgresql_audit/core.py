@@ -984,6 +984,8 @@ class PostgreSQLAudit:
         self._db: SQLAlchemy | None = None
         self._resolved_default_schema: str | None = None
         self._verified_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
+        # Connections whose current transaction was disabled at some point.
+        self._disabled_connections: WeakSet[sa.Connection] = WeakSet()
         self._warned_missing_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
         self._non_postgres_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
 
@@ -1179,6 +1181,7 @@ class PostgreSQLAudit:
         if connection.dialect.name != "postgresql":
             return
         connection.execute(self.set_local("'false'"))
+        self._disabled_connections.add(connection)
         if session is not None:
             disabled = _pg_audit_disabled_sessions.get()
             if disabled is not None and session in disabled.counts:
@@ -1302,16 +1305,26 @@ class PostgreSQLAudit:
                 return
 
     def receive_after_begin(self, session: orm.Session, transaction, connection):
-        if not self._is_enabled_for_session(session):
+        if self._is_enabled_for_session(session):
+            self._disabled_connections.discard(connection)
+        else:
             self._disable_connection(connection, session)
 
     def receive_after_soft_rollback(self, session: orm.Session, transaction):
-        if (
-            not self._is_enabled_for_session(session)
-            and session.in_transaction()
-            and session.is_active
-        ):
+        if not (session.in_transaction() and session.is_active):
+            return
+        if not self._is_enabled_for_session(session):
             self._disable_open_connections(session)
+        elif self._disabled_connections:
+            # A savepoint restores the setting from when it was created, which may
+            # have been inside a disable() block that has ended since.
+            self._enable_connections(
+                [
+                    connection
+                    for connection in _open_connections(session)
+                    if connection in self._disabled_connections
+                ]
+            )
 
     def insert_transaction(self, session: orm.Session):
         self._insert_transaction(_resolve_session(session))
