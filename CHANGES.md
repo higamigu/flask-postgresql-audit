@@ -6,11 +6,16 @@ release.
 ## Unreleased
 
 -   Correct the README: split the upgrade guide into separate checklists for 1.2.x and for versions before 1.2.0, which need opposite deploy and migration orders; make the quick start, Flask-Migrate setup, logging and `PGAggregate` examples work as written; document how to restore composite `row_key` order when rolling back; replace the JWT actor getter example, which failed writes outside a request; list the `Session.bulk_*` methods as unattributed; state that activity is recorded on flush and that `jsonb_diff()` reports removed keys only with `jsonb_subtract_verbose=True`; and document `actor_cls`, `client_address_getter`, `audit.func` and the separate `DocumentStaging` actor getter.
--   Warn in the README that autogenerate can propose dropping tables, including the audit tables, with `include_schemas=True` when they are on the `search_path` but not in `current_schema()`, and explain which `schema_name` and `default_schema` settings are safe there.
+-   Warn in the README that autogenerate can propose dropping tables with `include_schemas=True` when they are on the `search_path` but not in `current_schema()`, and explain which `schema_name` and `default_schema` settings are safe there.
 -   List 1.3.x as the supported release line in `SECURITY.md`.
 -   Check README snippets in the test suite for valid syntax, undefined names and imports that do not resolve.
 -   Check the contents and metadata of the wheel and sdist in CI and before publishing.
 -   Adopt a compatibility policy: a release's migration must keep working with the previous release's code. CI checks it by writing with both versions before and after the migration, and with the previous release after a downgrade.
+-   Create, replace and drop audit triggers correctly on tables whose name or schema needs quoting, such as `Tenant.article` or `public.MixedCase`. Their migrations failed before.
+-   Parse `PGAggregate` definitions that contain parentheses in an option, and reflect aggregates with mixed-case or special-character names, so autogenerate no longer proposes the same aggregate again.
+-   Create the `docstatus_enum` type shared by `DocumentStaging` models only if it is missing, and drop it on downgrade only if nothing uses it. Before, the migration of every staged model after the first failed with `type "docstatus_enum" already exists`.
+-   Support `alembic check` and `flask db check` when the audit schema does not exist yet (contributed by @jay23606), and document the command as the way to find out whether a database needs a migration.
+-   Never let autogenerate propose dropping the audit tables in use. This happened when they were on the `search_path` but not in `current_schema()`, and applying the migration deleted all audit history.
 
 ## 1.3.0 (2026-12-22)
 

@@ -142,6 +142,17 @@ flask db migrate -m "pg audit initial migration"
 flask db upgrade
 ```
 
+Upgrading the Python package does not update the functions, triggers and privileges in
+your database. To find out whether a database needs a new migration, for example in CI
+or after a deployment, run:
+
+```
+flask db check
+```
+
+It fails and lists the differences if anything is missing or outdated. It does not
+notice triggers that exist but were disabled.
+
 ### 4. Write and inspect audited data
 
 Run the following inside a request or an application context, for example in
@@ -238,16 +249,11 @@ On a new installation where `current_schema()` is not `public`, either leave bot
 options unset, which puts the audit tables and functions in `current_schema()`, or use
 a dedicated schema that is not on the `search_path`, such as `schema_name="audit"`:
 
--   Do not set `schema_name="public"` while `public` is also on the `search_path`. The
-    next autogenerate then proposes dropping the audit tables, and applying that
-    migration **deletes all audit history**. If you already use this setup, check every
-    generated migration for `op.drop_table('pga_activity')` and
-    `op.drop_table('pga_transaction')` before applying it. If all your audited tables
-    are in `public` too, you can leave this setup: replace `schema_name="public"` with
-    `default_schema="public"` and add the `include_name` function below. The next
-    migration then only renames an index. Do not switch if audited tables without an
-    explicit schema are elsewhere, because their triggers and history would no longer
-    match.
+-   `schema_name="public"` needs 1.3.1 or later if `public` is also on the
+    `search_path`. With earlier versions the next autogenerate proposes dropping the
+    audit tables, and applying that migration **deletes all audit history**. Check
+    migrations generated with an earlier version for `op.drop_table('pga_activity')` and
+    `op.drop_table('pga_transaction')` before applying them.
 -   `default_schema="public"` moves the functions, triggers and lookups, but not the
     audit tables, so the first migration would fail. It is meant for installations
     whose tables already exist in `public`.
@@ -263,8 +269,8 @@ default one. Set `include_schemas=True` in `env.py`, next to the
 on the `search_path` but not in `current_schema()`, for example in `public` with
 `search_path = app, public`. With `include_schemas=True`, Alembic then sees each of
 them twice, once with and once without a schema, and proposes dropping the one that no
-model matches. That is the real table. This also affects the audit tables if
-`schema_name` is not set, and giving the models an explicit schema does not help. Leave
+model matches. That is the real table. The audit tables are protected since 1.3.1, but
+your own tables are not, and giving the models an explicit schema does not help. Leave
 such models without a schema, and limit the schemas Alembic compares by adding this
 after the `conf_args` lines in `env.py`. Replace `"audit"` with your `schema_name`, or
 leave it out if you set none, and add the other schemas that your models name
