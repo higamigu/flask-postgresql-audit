@@ -460,12 +460,15 @@ def _validate_audit_args(
     if _audit_args_validation_cache.get(cls) == cache_key:
         return columns
     mapper = mapper or sa.inspect(cls)
-    table_columns: set[str] = set()
-    current: orm.Mapper[t.Any] | None = mapper
-    while current is not None:
-        table_columns.update(column.name for column in current.local_table.c)
-        current = current.inherits
+    owners = _table_owners(mapper)
+    table_columns = {column.name for table in owners for column in table.c}
     missing = [column for column in columns if column not in table_columns]
+    if mapper.concrete and mapper.inherits is not None and missing:
+        # The class may have inherited an exclude that names parent-only columns.
+        inherited = getattr(mapper.inherits.class_, "__audit_args__", {})
+        missing = [
+            column for column in missing if column not in inherited.get("exclude", ())
+        ]
     if missing:
         missing_names = ", ".join(missing)
         available = ", ".join(sorted(table_columns))
@@ -475,6 +478,21 @@ def _validate_audit_args(
         )
     _audit_args_validation_cache[cls] = cache_key
     return columns
+
+
+def _table_owners(mapper: orm.Mapper[t.Any]) -> dict[sa.FromClause, type[t.Any]]:
+    """Map each table of a model, nearest first, to the class that configures it.
+
+    With single-table inheritance several classes share a table. Its triggers use the
+    configuration of the topmost one.
+    """
+    owners: dict[sa.FromClause, type[t.Any]] = {}
+    current: orm.Mapper[t.Any] | None = mapper
+    while current is not None:
+        owners[current.local_table] = current.class_
+        # A concrete table does not share rows with the table of its parent.
+        current = None if current.concrete else current.inherits
+    return owners
 
 
 def is_object_modified(obj: object):
@@ -854,7 +872,8 @@ def _mapper_inheritance_chain(
         if isinstance(local_table, sa.Table) and id(local_table) not in seen_tables:
             seen_tables.add(id(local_table))
             mappers.append(current)
-        current = current.inherits
+        # A concrete table does not share rows with the table of its parent.
+        current = None if current.concrete else current.inherits
     return mappers
 
 
