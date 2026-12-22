@@ -1449,14 +1449,17 @@ class PostgreSQLAudit:
             statement_bind = session.get_bind(**bind_arguments)
         except UnboundExecutionError:
             return
+        mapper = orm_execute_state.bind_mapper
+        if mapper is not None and _is_bulk_dml(orm_execute_state):
+            try:
+                mapper_bind = session.get_bind(mapper=mapper.base_mapper)
+            except UnboundExecutionError:
+                return
+            # Keep a connection that was given for the statement: the session uses it
+            # for its engine as well, but cannot add it after the engine.
+            if not _is_same_database(mapper_bind, statement_bind):
+                statement_bind = mapper_bind
         transaction_bind = self._transaction_bind(session)
-        if not _is_same_database(transaction_bind, statement_bind):
-            mapper = orm_execute_state.bind_mapper
-            if mapper is not None and _is_bulk_dml(orm_execute_state):
-                try:
-                    statement_bind = session.get_bind(mapper=mapper.base_mapper)
-                except UnboundExecutionError:
-                    return
         if not _is_same_database(transaction_bind, statement_bind):
             # get_bind() may choose the bind by the kind of statement, for example to
             # send only writes to a leader.
