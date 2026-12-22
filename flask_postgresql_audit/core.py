@@ -894,7 +894,7 @@ def _can_invoke_statement(state: orm.ORMExecuteState) -> bool:
     bind_arguments: dict[str, t.Any] = {**state.bind_arguments, "_sa_skip_events": True}
     try:
         state.session.get_bind(**bind_arguments)
-    except TypeError:
+    except Exception:  # noqa: BLE001
         # The same call without this argument has succeeded before.
         return False
     return True

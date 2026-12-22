@@ -248,11 +248,14 @@ class TestTransactionRow:
             session.commit()
         assert actors(row_id) == ["test_actor"]
 
-    def test_with_a_get_bind_that_calls_a_stricter_function(self, row_id):
+    @pytest.mark.parametrize("error", [TypeError, ValueError])
+    def test_with_a_get_bind_that_calls_a_stricter_function(self, row_id, error):
         """Its own signature does not show which arguments it accepts."""
 
         class RoutingSession(Session):
             def get_bind(self, *args, **kwargs):
+                if not kwargs.keys() <= {"mapper", "clause"}:
+                    raise error(f"unexpected arguments: {kwargs}")
                 return self.choose_engine(*args, **kwargs)
 
             def choose_engine(self, mapper=None, clause=None):
