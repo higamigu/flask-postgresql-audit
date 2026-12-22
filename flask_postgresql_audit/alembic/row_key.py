@@ -1,0 +1,292 @@
+"""Alembic support for reordering composite ``row_key`` values.
+
+Before 1.3.0, ``get_pk_values()`` ordered the values of a composite primary key by
+column position. Since then it orders them by column name, and ``fetch_activity()``
+looks them up in that order. ``op.reorder_pga_row_keys()`` converts existing rows in
+either direction.
+"""
+
+from __future__ import annotations
+
+import typing as t
+
+import sqlalchemy as sa
+from alembic.autogenerate import renderers
+from alembic.operations import MigrateOperation, Operations
+
+from ..utils import quote_identifier, quote_sql_literal
+
+if t.TYPE_CHECKING:
+    from alembic.autogenerate.api import AutogenContext
+
+Order = t.Literal["name", "position"]
+
+# The SQL below must not contain percent signs: they are doubled in the SQL that
+# `alembic upgrade --sql` writes.
+
+# The body of get_pk_values() up to 1.2.x.
+_USES_POSITION_ORDER = """
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_proc AS p
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+        WHERE p.proname = 'get_pk_values'
+          AND n.nspname = {schema}
+          AND p.prosrc ~* 'ORDER\\s+BY\\s+a\\.attnum'
+    )
+"""
+
+_CHECK_FUNCTION_CHANGE = """
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION USING
+            MESSAGE = 'reordering row_key values requires READ COMMITTED isolation';
+    END IF;
+    IF target IS NULL OR ({uses_position_order}) <> {from_position} THEN
+        RETURN;
+    END IF;
+"""
+
+_CHECK_TABLE = """
+    IF target IS NULL THEN
+        RAISE EXCEPTION USING MESSAGE = 'table ' || {table_label} || ' does not exist';
+    END IF;
+"""
+
+_CHECK_UNDECIDED = """
+    SELECT count(*) INTO undecided FROM ({keys}) AS keys
+    WHERE keys.in_source = keys.in_wanted AND keys.new_key <> keys.row_key;
+    IF undecided > 0 THEN
+        RAISE EXCEPTION USING
+            MESSAGE = 'cannot tell the current row_key order of ' || undecided
+                || ' rows of ' || {table_label},
+            HINT = 'Their key columns are excluded or were renamed. Pass max_id '
+                'or min_id to reorder only rows that are known to need it.';
+    END IF;
+"""
+
+# A row is in a given order if every key value that its data contains is at that
+# position. Changed values take precedence, because row_key holds the new key.
+_KEYS = """
+    SELECT activity.id, activity.row_key, checked.*
+    FROM {activity} AS activity
+    CROSS JOIN LATERAL (
+        SELECT
+            coalesce(activity.old_data, '{{}}') || coalesce(activity.changed_data, '{{}}')
+    ) AS recorded(data)
+    CROSS JOIN LATERAL (
+        SELECT
+            bool_and(
+                NOT recorded.data ? name
+                OR recorded.data ->> name
+                    IS NOT DISTINCT FROM activity.row_key ->> source_index
+            ) AS in_source,
+            bool_and(
+                NOT recorded.data ? name
+                OR recorded.data ->> name
+                    IS NOT DISTINCT FROM activity.row_key ->> wanted_index
+            ) AS in_wanted,
+            jsonb_agg(activity.row_key -> source_index ORDER BY wanted_index) AS new_key
+        FROM (
+            SELECT
+                name,
+                array_position(source, name) - 1 AS source_index,
+                array_position(wanted, name) - 1 AS wanted_index
+            FROM unnest(wanted) AS name
+        ) AS columns
+    ) AS checked
+    WHERE activity.schema_name = {schema}
+      AND activity.table_name = {table}
+      AND CASE jsonb_typeof(activity.row_key)
+          WHEN 'array' THEN jsonb_array_length(activity.row_key) = cardinality(wanted)
+          ELSE false
+      END{bounds}
+"""
+
+_REORDER = """DO $pga_row_key$
+DECLARE
+    target regclass := to_regclass({regclass});
+    source text[];
+    wanted text[];
+    undecided bigint;
+BEGIN{check_target}
+    SELECT array_agg(a.attname ORDER BY a.{source_column}),
+           array_agg(a.attname ORDER BY a.{wanted_column})
+    INTO source, wanted
+    FROM pg_catalog.pg_index AS i
+    JOIN pg_catalog.pg_attribute AS a
+      ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+    WHERE i.indrelid = target AND i.indisprimary;
+    IF source IS NULL OR source = wanted THEN
+        RETURN;
+    END IF;
+{check_undecided}
+    UPDATE {activity} AS activity SET row_key = keys.new_key
+    FROM ({keys}) AS keys
+    WHERE activity.id = keys.id
+      AND keys.new_key <> keys.row_key
+      AND (keys.in_source OR NOT keys.in_wanted);
+END
+$pga_row_key$"""
+
+
+@Operations.register_operation("reorder_pga_row_keys")
+class ReorderRowKeysOp(MigrateOperation):
+    """Reorder the ``row_key`` values of a table with a composite primary key."""
+
+    def __init__(
+        self,
+        table_name: str,
+        *,
+        schema: str | None = None,
+        audit_schema: str | None = None,
+        order: Order = "name",
+        min_id: int | None = None,
+        max_id: int | None = None,
+        with_function_change: bool = False,
+    ) -> None:
+        if order not in t.get_args(Order):
+            raise ValueError(f"order must be 'name' or 'position', not {order!r}")
+        self.table_name = table_name
+        self.schema = schema
+        self.audit_schema = audit_schema
+        self.order = order
+        self.min_id = min_id
+        self.max_id = max_id
+        self.with_function_change = with_function_change
+
+    @classmethod
+    def reorder_pga_row_keys(
+        cls,
+        operations: Operations,
+        table_name: str,
+        *,
+        schema: str | None = None,
+        audit_schema: str | None = None,
+        order: Order = "name",
+        min_id: int | None = None,
+        max_id: int | None = None,
+        with_function_change: bool = False,
+    ) -> None:
+        """Reorder existing composite ``row_key`` values of an audited table.
+
+        ``order="name"`` converts rows written before 1.3.0 so that
+        ``fetch_activity()`` finds them. ``order="position"`` converts them back, after
+        downgrading to an older version.
+
+        Rows that already have the requested order are recognized by the key values in
+        ``old_data`` and ``changed_data``, and are left alone. This is not possible if
+        the key columns are excluded from auditing or were renamed. Such rows raise an
+        error, unless ``min_id`` or ``max_id`` (``pga_activity.id``, inclusive) limits
+        the operation to rows that are known to need reordering.
+
+        :param schema: schema of the audited table, by default ``current_schema()``.
+        :param audit_schema: schema of ``pga_activity``, by default the one found
+            through ``search_path``.
+        :param with_function_change: used by generated migrations, directly before
+            ``get_pk_values()`` is replaced. Blocks writes to audited tables until the
+            transaction ends, and does nothing if the installed function already uses
+            the requested order.
+        """
+        operations.invoke(
+            cls(
+                table_name,
+                schema=schema,
+                audit_schema=audit_schema,
+                order=order,
+                min_id=min_id,
+                max_id=max_id,
+                with_function_change=with_function_change,
+            )
+        )
+
+    @property
+    def statements(self) -> list[str]:
+        activity = "pga_activity"
+        function_schema = "current_schema()"
+        if self.audit_schema:
+            activity = f"{quote_identifier(self.audit_schema, schema=True)}.{activity}"
+            function_schema = quote_sql_literal(self.audit_schema)
+        # Quoted unconditionally, because to_regclass() folds unquoted names.
+        quoted = [
+            '"' + name.replace('"', '""') + '"'
+            for name in (self.schema, self.table_name)
+            if name
+        ]
+        label = quote_sql_literal(".".join(quoted))
+        schema = quote_sql_literal(self.schema) if self.schema else "current_schema()"
+        bounds = "".join(
+            f"\n      AND activity.id {operator} {int(bound)}"
+            for operator, bound in ((">=", self.min_id), ("<=", self.max_id))
+            if bound is not None
+        )
+        keys = _KEYS.format(
+            activity=activity,
+            schema=schema,
+            table=quote_sql_literal(self.table_name),
+            bounds=bounds,
+        )
+        if self.with_function_change:
+            check_target = _CHECK_FUNCTION_CHANGE.format(
+                uses_position_order=_USES_POSITION_ORDER.format(schema=function_schema),
+                from_position="true" if self.order == "name" else "false",
+            )
+        else:
+            check_target = _CHECK_TABLE.format(table_label=label)
+        check_undecided = ""
+        if not (self.with_function_change or bounds):
+            check_undecided = _CHECK_UNDECIDED.format(keys=keys, table_label=label)
+        columns = ("attnum", "attname")
+        source, wanted = columns if self.order == "name" else reversed(columns)
+        reorder = _REORDER.format(
+            regclass=label,
+            check_target=check_target,
+            source_column=source,
+            wanted_column=wanted,
+            check_undecided=check_undecided,
+            activity=activity,
+            keys=keys,
+        )
+        if self.with_function_change:
+            # A separate statement, because PostgreSQL rejects it outside a transaction,
+            # where the lock would be released too early.
+            lock = f"LOCK TABLE {activity} IN SHARE ROW EXCLUSIVE MODE"
+            return [lock, reorder]
+        return [reorder]
+
+    def reverse(self) -> ReorderRowKeysOp:
+        return ReorderRowKeysOp(
+            self.table_name,
+            schema=self.schema,
+            audit_schema=self.audit_schema,
+            order="position" if self.order == "name" else "name",
+            min_id=self.min_id,
+            max_id=self.max_id,
+            with_function_change=self.with_function_change,
+        )
+
+    def to_diff_tuple(self) -> tuple[t.Any, ...]:
+        return ("reorder_row_keys", self.schema, self.table_name, self.order)
+
+
+@Operations.implementation_for(ReorderRowKeysOp)
+def reorder_row_keys(operations: Operations, operation: ReorderRowKeysOp) -> None:
+    for statement in operation.statements:
+        # Keep names that contain a colon from being read as bind parameters.
+        operations.execute(sa.text(statement.replace(":", "\\:")))
+
+
+@renderers.dispatch_for(ReorderRowKeysOp)
+def render_reorder_row_keys(
+    autogen_context: AutogenContext, op: ReorderRowKeysOp
+) -> str:
+    # The import registers the operation.
+    autogen_context.imports.add("import flask_postgresql_audit.alembic")
+    arguments = [repr(op.table_name)]
+    for name in ("schema", "audit_schema", "order", "min_id", "max_id"):
+        value = getattr(op, name)
+        if value is not None:
+            arguments.append(f"{name}={value!r}")
+    if op.with_function_change:
+        arguments.append("with_function_change=True")
+    lines = "".join(f"    {argument},\n" for argument in arguments)
+    return f"op.reorder_pga_row_keys(\n{lines})"

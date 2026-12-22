@@ -3,6 +3,7 @@
 import contextlib
 import io
 import shutil
+import typing as t
 import uuid
 from collections.abc import Generator
 from pathlib import Path
@@ -42,6 +43,9 @@ with context.begin_transaction():
 
 
 class MigrationProject:
+    # Set by tests that use a single audited model.
+    model: t.Any
+
     def __init__(self, directory: Path, database: str, audit: PostgreSQLAudit):
         self.directory = directory
         self.audit = audit
