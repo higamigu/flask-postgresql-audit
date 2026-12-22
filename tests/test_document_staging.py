@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 import pytest
 import sqlalchemy as sa
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import event
 from sqlalchemy.exc import SAWarning
 from sqlalchemy.orm import (
     DeclarativeBase,
@@ -619,3 +620,82 @@ class TestDocumentStaging:
         # #25 decision: deleting a revision re-stamps the parent's cancelled_* fields.
         assert doc1.cancelled_by == "test_actor"
         assert doc1.cancelled_on is not None
+
+
+class TestDeleteWithOneActiveDocument:
+    """A constraint that allows one active document per title, see issue #167."""
+
+    @pytest.fixture(autouse=True)
+    def constraint(self):
+        # The transaction of the test session is rolled back afterwards.
+        db.session.execute(
+            sa.text(
+                "CREATE UNIQUE INDEX uix_document_active ON document (title) "
+                "WHERE docstatus <> 'REVISED'"
+            )
+        )
+        db.session.commit()
+
+    @pytest.fixture
+    def documents(self, constraint):
+        parent = Document(title="one active")
+        db.session.add(parent)
+        parent.bump()
+        parent.bump()
+        db.session.commit()
+        revision = parent.revise(Document(title="one active"))
+        db.session.commit()
+        return parent, revision
+
+    @pytest.mark.parametrize("parent_loaded", [True, False])
+    def test_parent_becomes_active_again(self, documents, parent_loaded):
+        parent_id, revision_id = (document.id for document in documents)
+        db.session.expunge_all()
+        revision = db.session.get_one(Document, revision_id)
+        if parent_loaded:
+            assert revision.revision_of is not None
+
+        revision.delete(db.session)
+        db.session.commit()
+
+        assert db.session.get(Document, revision_id) is None
+        parent = db.session.get_one(Document, parent_id)
+        assert parent.docstatus == Docstatus.CANCELLED
+        assert parent.cancelled_by == "test_actor"
+
+    @pytest.mark.parametrize("revision_loaded", [True, False])
+    def test_parent_can_be_revised_again_before_the_commit(
+        self, documents, revision_loaded
+    ):
+        parent, revision = documents
+        if revision_loaded:
+            assert parent.revision is revision
+
+        revision.delete(db.session)
+        replacement = parent.revise(Document(title="one active"))
+        db.session.commit()
+
+        assert parent.revision is replacement
+        assert parent.docstatus == Docstatus.REVISED
+
+
+def test_delete_revision_inside_a_flush():
+    parent = Document(title="parent")
+    db.session.add(parent)
+    parent.bump()
+    parent.bump()
+    db.session.commit()
+    revision = parent.revise(Document(title="revision"))
+    db.session.commit()
+    revision_id = revision.id
+
+    def delete_revision(session, flush_context, instances):
+        if revision not in session.deleted:
+            revision.delete(session)
+
+    event.listen(db.session(), "before_flush", delete_revision)
+    parent.title = "changed"
+    db.session.commit()
+
+    assert db.session.get(Document, revision_id) is None
+    assert parent.docstatus == Docstatus.CANCELLED

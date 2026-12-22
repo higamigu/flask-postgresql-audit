@@ -165,6 +165,10 @@ class DocumentStaging:
                 parent.revision = None
         elif state.persistent:
             actual_session.delete(self)
+            # A flush sends updates before deletes, but a constraint may allow only one
+            # of both documents to be active. A before_flush listener cannot flush.
+            if parent is not None and not actual_session._flushing:
+                actual_session.flush()
         if parent is not None:
             parent.docstatus = Docstatus.CANCELLED
             parent._record_transition(Docstatus.CANCELLED)
