@@ -766,9 +766,16 @@ Not every row can be converted safely:
 
 #### Converting rows later
 
-Do this if 1.3.0 generated your migration, or if you removed the calls. Once the migration
-is applied, convert the rows in a separate one, with one call per table. This does not
-block writes:
+Do this if 1.3.0 generated the migration that replaced `get_pk_values()`, or if you removed
+the calls.
+
+**If you already ran the SQL from the 1.3.0 README for a table**, and have not rolled back
+since, its rows are converted. Do not convert them again: with `max_id`, that scrambles rows
+whose key columns are excluded from auditing or were renamed. If you may still roll back,
+only add the calls for that case, shown at the end of this section, without `min_id`.
+
+Otherwise, once the migration is applied, convert the rows in a separate one, with one call
+per table. This does not block writes:
 
 ``` python
 from alembic import op
@@ -803,6 +810,7 @@ inclusive:
 -   **You rolled back from 1.3.0 before and left rows in the new order.** Use two calls that
     leave those rows out: one with `max_id` set to the last ID before them, and one with
     `min_id` set to the first ID after them, and `max_id` as above. Run each exactly once.
+    Omit a call if there are no such rows.
 -   **A key column was dropped and added again.** The operation cannot convert rows written
     before that, because it only knows the current column positions. Also pass `min_id`, set
     to the first ID written after the column was added again, so that the older rows are left
