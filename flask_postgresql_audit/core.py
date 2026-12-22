@@ -23,6 +23,7 @@ from sqlalchemy.exc import (
     UnboundExecutionError,
 )
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.ext.horizontal_shard import ShardedSession
 from sqlalchemy.orm.interfaces import MANYTOMANY, ONETOMANY
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql.elements import ClauseElement, TextClause
@@ -1528,6 +1529,15 @@ class PostgreSQLAudit:
         session = orm_execute_state.session
         self._sync_connections(session)
         bind_arguments = getattr(orm_execute_state, "bind_arguments", None) or {}
+        # Before the shard chooser runs, a mapperless write has no single
+        # bind. Let the chooser fan it out and the triggers on each shard
+        # supply a placeholder rather than attributing it to a guessed bind.
+        if (
+            isinstance(session, ShardedSession)
+            and bind_arguments.get("mapper") is None
+            and bind_arguments.get("shard_id") is None
+        ):
+            return
         try:
             statement_bind = session.get_bind(**bind_arguments)
         except UnboundExecutionError:

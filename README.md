@@ -356,10 +356,17 @@ made:
 
 | Write | `actor_id` and `client_addr` |
 | ----- | ---------------------------- |
-| `Session` flushes, and DML through `session.execute()` | Set from the getters |
+| Core or textual DML through a `ShardedSession` without a mapper or shard ID in the bind arguments | No actor supplied by the listener (see below) |
+| Other `Session` flushes and DML through `session.execute()` | Set from the getters |
 | `session.bulk_save_objects()`, `session.bulk_insert_mappings()` and `session.bulk_update_mappings()` | `NULL` (placeholder row) |
 | `session.connection().execute()`, Core connections, other database clients, or statements the listener does not recognize as DML | `NULL` (placeholder row) |
 | Any write on a connection in `AUTOCOMMIT` mode, unless you send `BEGIN` yourself | `NULL` (placeholder row) |
+
+A mapperless statement may be routed to several shards. Before routing,
+the listener cannot choose a single transaction to attribute. Each shard's
+trigger uses the transaction row already present there or creates a placeholder
+with a null actor and client address. Do not rely on these writes alone to
+record an actor.
 
 For bulk writes that need an actor, use
 `session.execute(insert(Model), [...])` instead of the legacy `bulk_*` methods.
