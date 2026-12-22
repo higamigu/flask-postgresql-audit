@@ -375,6 +375,13 @@ For bulk writes that need an actor, use
     placeholder rows from that database's audit trigger.
 -   If `pga_transaction` is missing on the PostgreSQL bind, Session writes log one
     warning and skip the transaction row instead of failing on the missing table.
+-   Session writes through an engine with a `schema_translate_map` record their
+    transaction in the configured audit schema, not in the translated one. Tenant
+    schemas are otherwise not supported: triggers are generated only for each model's
+    own schema, so tables in the translated schemas are not audited unless you create
+    their triggers yourself, and `audit.fetch_activity()` looks only at the model's own
+    schema. Your own queries on `audit.Activity` and `audit.Transaction` are translated
+    like any other, so set `schema_name` or run them without the map.
 
 Placeholder rows require the 1.3.0 version of `create_activity()`; see
 [Upgrading](#upgrading-to-120-or-later).
@@ -459,7 +466,8 @@ Unknown `PostgreSQLAudit` keyword arguments raise `TypeError`.
 ### Disabling auditing
 
 Use `with audit.disable(session):` to disable auditing for one session. Other
-sessions remain audited. `audit.pg_audit_enabled` is a context-wide property and
+sessions remain audited. This covers every PostgreSQL connection the session uses,
+also with several binds. `audit.pg_audit_enabled` is a context-wide property and
 reports `False` while any `disable()` block is active in the current context;
 use `audit.is_enabled_for(session)` to check whether a specific session is
 currently audited.
@@ -576,10 +584,13 @@ Deploy the package first, then migrate. 1.2.x code uses
 4.  Generate and apply the migration soon after. If you audit tables with composite
     primary keys, read [Composite primary keys](#composite-primary-keys) first.
 
-If the database was restored from a dump into a new cluster, stop writes during
-steps 3 and 4. PostgreSQL can then reuse transaction IDs that already exist in
+If the database was restored from a dump into a new cluster, deploy 1.3.1 or later
+instead of 1.3.0. PostgreSQL can then reuse transaction IDs that already exist in
 `pga_transaction`, and 1.3.0 `Session` writes fail with a unique violation until the
-migration has dropped the constraint.
+migration has dropped the constraint. With 1.3.1 these writes succeed, but until the
+migration is applied their activity has no `transaction_id`, or points to the old
+transaction, and so to the wrong actor, if that is less than a day old. Stop writes
+during steps 3 and 4 if you need the correct actor for every write.
 
 ### From a version before 1.2.0
 
