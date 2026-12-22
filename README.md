@@ -528,8 +528,14 @@ needed), so the generated migration can be applied as-is.
 
 ## Upgrading to 1.2.0 or later?
 
-PostgreSQL 14 or newer is required. The order of deployment and migration depends
-on the version you are upgrading **from**, so follow only the matching checklist.
+After 1.3.0, migrations are designed to work with the previous release's code, so
+you can deploy and migrate in either order. Any exception is marked
+**BREAKING CHANGE** in [CHANGES.md](https://github.com/higamigu/flask-postgresql-audit/blob/main/CHANGES.md)
+with the order to follow.
+
+Upgrades *to* 1.3.0 are not covered by that rule. They require PostgreSQL 14 or
+newer, and the order of deployment and migration depends on the version you are
+upgrading **from**, so follow only the matching checklist.
 Both use `reorder_migration_ops` (see [Configure Alembic](#2-configure-alembic)).
 
 ### From 1.2.x to 1.3.0
@@ -889,6 +895,12 @@ and drop objects in it:
 The default driver is psycopg 3. For psycopg2, select the matching environment:
 
     tox -e py315-pg18-schemaDefault-psycopg2
+
+To check that the previous release and your checkout can share a database, before
+and after a migration, run this with [uv](https://docs.astral.sh/uv/) installed. It
+uses the same `POSTGRES_*` settings, and creates and drops its own databases:
+
+    python scripts/check_release_compat.py
 
 ## Pre-commit hooks
 
