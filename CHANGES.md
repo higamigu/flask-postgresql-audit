@@ -5,7 +5,7 @@ release.
 
 ## Unreleased
 
--   Do not write a `pga_transaction` row for `Session` writes that change no audited table. Since 1.3.0, each such transaction added an unused row. Changes that these writes cause in audited tables through a trigger or cascade keep their actor. **Behaviour change**: if only a deferred constraint trigger changes an audited table, during the commit, its activity no longer has an actor. (#168).
+-   Do not write a `pga_transaction` row for `Session` writes that change no audited table. Since 1.3.0, each such transaction added an unused row. Changes that these writes cause in audited tables through a trigger or cascade keep their actor. **Behaviour change**: if only a deferred constraint trigger changes an audited table, during the commit, its activity no longer has an actor. The README explains how to delete the existing unused rows (#168).
 -   Do not fail `Session` writes to unaudited tables until `pga_transaction.native_transaction_id` is migrated to `xid8`. This was the case since 1.3.0; now they log one warning and succeed. Until the migration, changes that such a write causes in audited tables through a trigger or cascade have no `transaction_id`, as before 1.3.0. Writes to audited tables and textual SQL still raise `ImproperlyConfigured` (#169).
 -   Stop recording writes when `pg_audit_enabled` is set to `False` while a session's transaction is open, and keep them off when a `disable()` block ends while the flag is `False`. Before, these writes were recorded without an actor (#162).
 -   Do not write an unused `pga_transaction` row for an ORM `INSERT` or `UPDATE` with a list of parameters if SQLAlchemy sends it to another database than the one of the statement's bind (#163).
