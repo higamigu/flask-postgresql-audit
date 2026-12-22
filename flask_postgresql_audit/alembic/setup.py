@@ -29,6 +29,7 @@ from .docstatus import add_docstatus_enum_op, render_docstatus_enum
 from .entities import AUDIT_ENTITY_MARKER, AUDIT_FUNCTION_SIGNATURES
 from .privileges import RevokeCreateActivityExecuteOp, public_execute_revoke_op
 from .schema import SchemaCreate, SchemaDrop
+from .tables import discard_audit_table_drops
 from .trigger import discard_unquoted_trigger_drops
 from .xid8 import XID8AlterColumnOp, apply_xid8_type_changes, register_xid8_type
 
@@ -98,15 +99,8 @@ def setup_db(audit: "PostgreSQLAudit"):
     _metadata_audits[audit.Base.metadata] = weakref.ref(audit)
 
 
-@comparators.dispatch_for("schema", priority=DispatchPriority.FIRST)
-def compare_audit_schema(
-    autogen_context: AutogenContext,
-    upgrade_ops: ops.UpgradeOps,
-    schemas: set[None] | set[str | None],
-) -> None:
-    restore_blind_entities()
-    _install_render_item(autogen_context)
-
+def _find_audit(autogen_context: AutogenContext) -> "PostgreSQLAudit | None":
+    """Return the audit instance that belongs to the target metadata."""
     metadata = autogen_context.metadata
     audit = None
     metadata_items = (
@@ -144,12 +138,25 @@ def compare_audit_schema(
                 "Target metadata does not match the registered audit metadata; "
                 "using the only registered PostgreSQLAudit"
             )
+    if audit is None and registered_audits:
+        logger.warning(
+            "Ambiguous or unknown target metadata for PostgreSQLAudit; "
+            "skipping audit comparator"
+        )
+    return audit
+
+
+@comparators.dispatch_for("schema", priority=DispatchPriority.FIRST)
+def compare_audit_schema(
+    autogen_context: AutogenContext,
+    upgrade_ops: ops.UpgradeOps,
+    schemas: set[None] | set[str | None],
+) -> None:
+    restore_blind_entities()
+    _install_render_item(autogen_context)
+
+    audit = _find_audit(autogen_context)
     if audit is None:
-        if registered_audits:
-            logger.warning(
-                "Ambiguous or unknown target metadata for PostgreSQLAudit; "
-                "skipping audit comparator"
-            )
         return
 
     from ..core import _validate_audit_args
@@ -194,6 +201,13 @@ def finalize_audit_operations(
     schemas: set[None] | set[str | None],
 ) -> None:
     """Correct operations proposed by Alembic and alembic_utils."""
+    audit = _find_audit(autogen_context)
+    if audit is not None and autogen_context.connection is not None:
+        discard_audit_table_drops(
+            autogen_context.connection,
+            upgrade_ops,
+            (audit.Activity.__table__, audit.Transaction.__table__),
+        )
     discard_unquoted_trigger_drops(upgrade_ops)
     add_docstatus_enum_op(upgrade_ops)
 

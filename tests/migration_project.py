@@ -31,7 +31,7 @@ from flask_postgresql_audit.alembic import (
 context.configure(
     connection=context.config.attributes["connection"],
     target_metadata=context.config.attributes["target_metadata"],
-    include_schemas=True,
+    include_schemas=context.config.attributes["include_schemas"],
     process_revision_directives=chain_revision_directives(reorder_migration_ops),
 )
 with context.begin_transaction():
@@ -43,6 +43,7 @@ class MigrationProject:
     def __init__(self, directory: Path, database: str, audit: PostgreSQLAudit):
         self.directory = directory
         self.audit = audit
+        self.include_schemas = True
         self.db = SQLAlchemy()
         self.app = Flask(database)
         self.app.config["SQLALCHEMY_DATABASE_URI"] = (
@@ -61,6 +62,7 @@ class MigrationProject:
         with self.db.engine.begin() as connection:
             config.attributes["connection"] = connection
             config.attributes["target_metadata"] = self.db.metadata
+            config.attributes["include_schemas"] = self.include_schemas
             action(config, *args, **kwargs)
 
     def revision(self, rev_id: str) -> str:
@@ -80,6 +82,18 @@ class MigrationProject:
     def check(self) -> None:
         """Run `alembic check`, which raises when there are pending changes."""
         self._run(command.check)
+
+    def set_search_path(self, search_path: str) -> None:
+        """Change the default search_path, like a role or database setting would."""
+        database = self.db.engine.url.database
+        self.execute(f'ALTER DATABASE "{database}" SET search_path = {search_path}')
+        # SQLAlchemy reads the default schema only on an engine's first connection.
+        self.db.engine.dispose()
+        with self.db.engine.connect() as connection:
+            dialect = connection.dialect
+            dialect.default_schema_name = connection.scalar(
+                sa.text("SELECT current_schema()")
+            )
 
     def execute(self, statement: str) -> None:
         with self.db.engine.begin() as connection:
