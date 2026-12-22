@@ -240,11 +240,14 @@ a dedicated schema that is not on the `search_path`, such as `schema_name="audit
 
 -   Do not set `schema_name="public"` while `public` is also on the `search_path`. The
     next autogenerate then proposes dropping the audit tables, and applying that
-    migration **deletes all audit history**. If you already use this setup, replace
-    `schema_name="public"` with `default_schema="public"` and add the `include_name`
-    function below. The next migration then only renames an index. Until you have done
-    so, check every generated migration for `op.drop_table('pga_activity')` and
-    `op.drop_table('pga_transaction')` before applying it.
+    migration **deletes all audit history**. If you already use this setup, check every
+    generated migration for `op.drop_table('pga_activity')` and
+    `op.drop_table('pga_transaction')` before applying it. If all your audited tables
+    are in `public` too, you can leave this setup: replace `schema_name="public"` with
+    `default_schema="public"` and add the `include_name` function below. The next
+    migration then only renames an index. Do not switch if audited tables without an
+    explicit schema are elsewhere, because their triggers and history would no longer
+    match.
 -   `default_schema="public"` moves the functions, triggers and lookups, but not the
     audit tables, so the first migration would fail. It is meant for installations
     whose tables already exist in `public`.
@@ -263,8 +266,10 @@ them twice, once with and once without a schema, and proposes dropping the one t
 model matches. That is the real table. This also affects the audit tables if
 `schema_name` is not set, and giving the models an explicit schema does not help. Leave
 such models without a schema, and limit the schemas Alembic compares by adding this
-after the `conf_args` lines in `env.py`. Replace `"audit"` with your `schema_name`, and
-add every other schema that your models name explicitly:
+after the `conf_args` lines in `env.py`. Replace `"audit"` with your `schema_name`, or
+leave it out if you set none, and add the other schemas that your models name
+explicitly. Never list a schema that is on the `search_path`, such as `public`: that
+brings the drops back.
 
 ```python
 def include_name(name, type_, parent_names):
