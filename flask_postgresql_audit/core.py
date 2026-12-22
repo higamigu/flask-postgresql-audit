@@ -1507,7 +1507,6 @@ class PostgreSQLAudit:
                     "with different init_app() keyword arguments."
                 )
 
-        self.pg_audit_enabled = True
         self.Base = base
         self._app = app
         self._db = db
