@@ -44,7 +44,9 @@ BEGIN
                 FROM old_rows
                 FULL OUTER JOIN new_rows
                     ON old_rows.row_key = new_rows.row_key
+                    AND old_rows.row_key <> '[]'::jsonb
             )
+            -- Keep this predicate in sync with the activities filter below.
             SELECT EXISTS (
                 SELECT 1
                 FROM paired
@@ -100,6 +102,7 @@ BEGIN
             FROM old_rows
             FULL OUTER JOIN new_rows
                 ON old_rows.row_key = new_rows.row_key
+                AND old_rows.row_key <> '[]'::jsonb
         ),
         activities AS (
             SELECT
@@ -129,6 +132,7 @@ BEGIN
                     ) - excluded_cols
                 END AS changed_data
             FROM paired
+            -- Keep this predicate in sync with the _has_rows check above.
             WHERE old_row_key IS NULL
                 OR new_row_key IS NULL
                 OR EXISTS (
@@ -153,7 +157,12 @@ BEGIN
             activities.old_data,
             activities.changed_data,
             _transaction_id AS transaction_id
-        FROM activities;
+        FROM activities
+        ORDER BY CASE activities.verb
+            WHEN 'delete' THEN 0
+            WHEN 'update' THEN 1
+            ELSE 2
+        END;
     ELSIF (TG_OP = 'INSERT') THEN
         INSERT INTO ${schema_prefix}pga_activity(
             id, schema_name, table_name, relid, issued_at, native_transaction_id,
