@@ -28,6 +28,7 @@ from .constraint import legacy_constraint_op
 from .entities import AUDIT_ENTITY_MARKER, AUDIT_FUNCTION_SIGNATURES
 from .privileges import RevokeCreateActivityExecuteOp, public_execute_revoke_op
 from .schema import SchemaCreate, SchemaDrop
+from .trigger import discard_unquoted_trigger_drops
 from .xid8 import XID8AlterColumnOp, apply_xid8_type_changes, register_xid8_type
 
 if TYPE_CHECKING:
@@ -181,6 +182,16 @@ def compare_audit_schema(
             connection, audit.context["schema_name"]
         ):
             upgrade_ops.ops.append(privilege_op)
+
+
+@comparators.dispatch_for("schema", priority=DispatchPriority.LAST)
+def finalize_audit_operations(
+    autogen_context: AutogenContext,
+    upgrade_ops: ops.UpgradeOps,
+    schemas: set[None] | set[str | None],
+) -> None:
+    """Correct operations proposed by Alembic and alembic_utils."""
+    discard_unquoted_trigger_drops(upgrade_ops)
 
 
 def _is_audit_entity(target: object) -> bool:

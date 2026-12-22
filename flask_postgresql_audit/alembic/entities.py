@@ -5,6 +5,7 @@ from alembic_utils.pg_function import PGFunction
 from alembic_utils.pg_trigger import PGTrigger
 
 from ..utils import parse_template, quote_sql_literal
+from .trigger import QuotedPGTrigger, quoted_table_name, requires_quoted_trigger
 
 AUDIT_ENTITY_MARKER = "_pg_audit_entity"
 
@@ -70,40 +71,33 @@ def create_activity_factory(**context):
     )
 
 
-def trigger_delete_factory(**context):
-    sql = parse_template("audit_trigger_delete.sql", **context)
+def _trigger_entity(signature: str, **context):
+    schema, table = context["table_schema"], context["table_name"]
+    trigger_class = PGTrigger
+    if requires_quoted_trigger(schema, table):
+        trigger_class = QuotedPGTrigger
+        context["table_name"] = quoted_table_name(schema, table)
+    sql = parse_template(f"{signature}.sql", **context)
     return _audit_entity(
-        PGTrigger(
-            schema=context["table_schema"],
-            signature="audit_trigger_delete",
-            on_entity=f"{context['table_schema']}.{context['table_name']}",
+        trigger_class(
+            schema=schema,
+            signature=signature,
+            on_entity=f"{schema}.{table}",
             definition=sql["definition"],
         )
     )
+
+
+def trigger_delete_factory(**context):
+    return _trigger_entity("audit_trigger_delete", **context)
 
 
 def trigger_insert_factory(**context):
-    sql = parse_template("audit_trigger_insert.sql", **context)
-    return _audit_entity(
-        PGTrigger(
-            schema=context["table_schema"],
-            signature="audit_trigger_insert",
-            on_entity=f"{context['table_schema']}.{context['table_name']}",
-            definition=sql["definition"],
-        )
-    )
+    return _trigger_entity("audit_trigger_insert", **context)
 
 
 def trigger_update_factory(**context):
-    sql = parse_template("audit_trigger_update.sql", **context)
-    return _audit_entity(
-        PGTrigger(
-            schema=context["table_schema"],
-            signature="audit_trigger_update",
-            on_entity=f"{context['table_schema']}.{context['table_name']}",
-            definition=sql["definition"],
-        )
-    )
+    return _trigger_entity("audit_trigger_update", **context)
 
 
 def get_pk_values(**context):

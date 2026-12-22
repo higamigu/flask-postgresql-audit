@@ -1,0 +1,127 @@
+"""A throwaway application with its own database and Alembic migrations."""
+
+import contextlib
+import shutil
+import uuid
+from collections.abc import Generator
+from pathlib import Path
+
+import sqlalchemy as sa
+from alembic import command
+from alembic.config import Config
+from alembic_utils.replaceable_entity import registry
+from flask import Flask
+from flask_sqlalchemy import SQLAlchemy
+
+from flask_postgresql_audit import PostgreSQLAudit
+from flask_postgresql_audit.alembic import setup as alembic_setup
+from tests.app import DefaultConfig
+from tests.app import audit as global_audit
+from tests.app import db as global_db
+from tests.utils import REPO_ROOT
+
+ENV_PY = """
+from alembic import context
+
+from flask_postgresql_audit.alembic import (
+    chain_revision_directives,
+    reorder_migration_ops,
+)
+
+context.configure(
+    connection=context.config.attributes["connection"],
+    target_metadata=context.config.attributes["target_metadata"],
+    include_schemas=True,
+    process_revision_directives=chain_revision_directives(reorder_migration_ops),
+)
+with context.begin_transaction():
+    context.run_migrations()
+"""
+
+
+class MigrationProject:
+    def __init__(self, directory: Path, database: str, audit: PostgreSQLAudit):
+        self.directory = directory
+        self.audit = audit
+        self.db = SQLAlchemy()
+        self.app = Flask(database)
+        self.app.config["SQLALCHEMY_DATABASE_URI"] = (
+            sa.engine.make_url(DefaultConfig.SQLALCHEMY_DATABASE_URI)
+            .set(database=database)
+            .render_as_string(hide_password=False)
+        )
+        self.db.init_app(self.app)
+
+    def init_audit(self) -> None:
+        self.audit.init_app(self.app, self.db)
+
+    def _run(self, action, *args, **kwargs) -> None:
+        config = Config()
+        config.set_main_option("script_location", str(self.directory))
+        with self.db.engine.begin() as connection:
+            config.attributes["connection"] = connection
+            config.attributes["target_metadata"] = self.db.metadata
+            action(config, *args, **kwargs)
+
+    def revision(self, rev_id: str) -> str:
+        """Autogenerate a revision and return its source."""
+        self._run(command.revision, message="test", autogenerate=True, rev_id=rev_id)
+        (path,) = (self.directory / "versions").glob(f"{rev_id}_*.py")
+        source = path.read_text()
+        compile(source, str(path), "exec")
+        return source
+
+    def upgrade(self) -> None:
+        self._run(command.upgrade, "head")
+
+    def downgrade(self, revision: str) -> None:
+        self._run(command.downgrade, revision)
+
+    def check(self) -> None:
+        """Run `alembic check`, which raises when there are pending changes."""
+        self._run(command.check)
+
+    def execute(self, statement: str) -> None:
+        with self.db.engine.begin() as connection:
+            connection.execute(sa.text(statement))
+
+    def scalars(self, statement: str) -> list:
+        with self.db.engine.connect() as connection:
+            return list(connection.scalars(sa.text(statement)))
+
+
+@contextlib.contextmanager
+def migration_project(
+    directory: Path, audit: PostgreSQLAudit | None = None
+) -> Generator[MigrationProject]:
+    """Yield a project, isolated from the test application's global state."""
+    database = f"pga_project_{uuid.uuid4().hex[:12]}"
+    (directory / "versions").mkdir(parents=True)
+    (directory / "env.py").write_text(ENV_PY)
+    shutil.copy(REPO_ROOT / "tests/migrations/script.py.mako", directory)
+
+    entities = registry._entities.copy()
+    blind_entities = list(alembic_setup._blind_entities)
+    admin = global_db.engine.execution_options(isolation_level="AUTOCOMMIT")
+    with admin.connect() as connection:
+        connection.execute(sa.text(f'CREATE DATABASE "{database}"'))
+
+    project = MigrationProject(directory, database, audit or PostgreSQLAudit())
+    global_audit.remove_listeners()
+    registry._entities.clear()
+    alembic_setup._blind_entities.clear()
+    try:
+        with project.app.app_context():
+            yield project
+    finally:
+        project.audit.remove_listeners()
+        global_audit.attach_listeners()
+        registry._entities.clear()
+        registry._entities.update(entities)
+        alembic_setup._blind_entities[:] = blind_entities
+        with project.app.app_context():
+            project.db.engine.dispose()
+        with admin.connect() as connection:
+            connection.execute(
+                sa.text(f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)')
+            )
