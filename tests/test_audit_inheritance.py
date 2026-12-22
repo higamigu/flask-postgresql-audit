@@ -14,6 +14,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from flask_postgresql_audit import Audit, PostgreSQLAudit, core
 from flask_postgresql_audit.core import ImproperlyConfigured
 from tests.app import JtiChild, JtiParent, audit, db
+from tests.migration_project import migration_project
 
 
 def models(parent_exclude=(), child: dict[str, Any] | None = None, *, kind: str):
@@ -257,6 +258,80 @@ class TestExcludedProperties:
                 "changed"
             ]
         engine.dispose()
+
+
+@pytest.mark.usefixtures("test_client")
+class TestJoinedTables:
+    def test_fetch_activity_with_another_key_name_on_every_level(self, tmp_path):
+        with migration_project(tmp_path / "migrations") as project:
+
+            class Top(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "top"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            class Middle(Top):
+                __tablename__ = "middle"
+                middle_id: Mapped[int] = mapped_column(
+                    sa.ForeignKey("top.id"), primary_key=True
+                )
+
+            class Bottom(Middle):
+                __tablename__ = "bottom"
+                bottom_id: Mapped[int] = mapped_column(
+                    sa.ForeignKey("middle.middle_id"), primary_key=True
+                )
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            session = project.db.session
+            session.add_all([Bottom(id=7), Bottom(id=8), Middle(id=9)])
+            session.commit()
+
+            def activity(instance) -> set[tuple[str, tuple[str, ...]]]:
+                rows = session.execute(project.audit.fetch_activity(instance))
+                return {(row.table_name, tuple(row.row_key)) for row in rows}
+
+            assert activity(session.get_one(Bottom, 7)) == {
+                ("top", ("7",)),
+                ("middle", ("7",)),
+                ("bottom", ("7",)),
+            }
+            assert activity(session.get_one(Middle, 9)) == {
+                ("top", ("9",)),
+                ("middle", ("9",)),
+            }
+            session.remove()
+
+    def test_composite_keys_with_other_names_on_every_level(self):
+        class Base(DeclarativeBase):
+            pass
+
+        class Top(Base):
+            __tablename__ = "top"
+            a: Mapped[int] = mapped_column(primary_key=True)
+            b: Mapped[int] = mapped_column(primary_key=True)
+
+        class Middle(Top):
+            __tablename__ = "middle"
+            c: Mapped[int] = mapped_column(primary_key=True)
+            d: Mapped[int] = mapped_column(primary_key=True)
+            __table_args__ = (sa.ForeignKeyConstraint(["c", "d"], ["top.b", "top.a"]),)
+
+        class Bottom(Middle):
+            __tablename__ = "bottom"
+            e: Mapped[int] = mapped_column(primary_key=True)
+            f: Mapped[int] = mapped_column(primary_key=True)
+            __table_args__ = (
+                sa.ForeignKeyConstraint(["e", "f"], ["middle.d", "middle.c"]),
+            )
+
+        # Top.a is 1 and Top.b is 2, so Middle.c is 2 and d is 1; Bottom.e is 1, f is 2.
+        for model, expected in ((Top, [1, 2]), (Middle, [2, 1]), (Bottom, [1, 2])):
+            expression = core._row_key_expression(sa.inspect(model), (1, 2))
+            compiled = expression.compile(dialect=postgresql.dialect())
+            values = [v for v in compiled.params.values() if isinstance(v, int)]
+            assert values == expected, model.__name__
 
 
 @pytest.mark.usefixtures("test_client")
