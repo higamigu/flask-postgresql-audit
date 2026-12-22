@@ -1143,9 +1143,10 @@ class PostgreSQLAudit:
             return False
         if bind in self._non_postgres_binds:
             return False
-        if bind in self._verified_binds:
-            return True
-        if _is_alembic_context_active():
+        # A migration can create, alter or drop the table between two writes, so the
+        # result of an earlier check says nothing about the next one.
+        is_migrating = _is_alembic_context_active()
+        if bind in self._verified_binds and not is_migrating:
             return True
         dialect = getattr(bind, "dialect", None)
         if dialect is not None and getattr(dialect, "name", None) != "postgresql":
@@ -1154,8 +1155,11 @@ class PostgreSQLAudit:
         connection = session.connection(
             bind_arguments={"bind": bind if write_bind is None else write_bind}
         )
-        raw_version = connection.execute(sa.text("SHOW server_version_num")).scalar()
-        self._validate_server_version(raw_version)
+        if not is_migrating:
+            raw_version = connection.execute(
+                sa.text("SHOW server_version_num")
+            ).scalar()
+            self._validate_server_version(raw_version)
         table = self.Transaction.__table__
         if table.schema is None:
             relname = table.name
@@ -1177,6 +1181,10 @@ class PostgreSQLAudit:
             ),
             {"relname": relname},
         ).scalar()
+        if is_migrating:
+            # Revisions older than the audit tables, or than their xid8 columns, are
+            # expected here. They cannot record an actor, but must not fail.
+            return type_name == "xid8"
         if type_name is None:
             if bind not in self._warned_missing_binds:
                 logger.warning(
