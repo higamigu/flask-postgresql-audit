@@ -12,7 +12,7 @@ release.
 -   Check the contents and metadata of the wheel and sdist in CI and before publishing.
 -   Adopt a compatibility policy: a release's migration must keep working with the previous release's code. CI checks it by writing with both versions before and after the migration, and with the previous release after a downgrade.
 -   Create, replace and drop audit triggers correctly on tables whose name or schema needs quoting, such as `Tenant.article` or `public.MixedCase`. Their migrations failed before. Names that contain double quotes or backslashes are not supported and now raise `ValueError` when a migration is generated.
--   Parse `PGAggregate` definitions that contain parentheses in an option, and reflect aggregates with mixed-case or special-character names, so migrations that drop or downgrade such an aggregate no longer contain invalid SQL.
+-   Parse `PGAggregate` definitions that contain parentheses in an option, and reflect aggregates with mixed-case or special-character names, so autogenerate no longer fails or generates invalid SQL for them.
 -   Create the `docstatus_enum` type shared by `DocumentStaging` models only if it is missing, and drop it on downgrade only if nothing uses it. Before, the migration of every staged model after the first failed with `type "docstatus_enum" already exists`.
 -   Support `alembic check` and `flask db check` when the audit schema does not exist yet (contributed by @jay23606), and document the command as the way to find out whether a database needs a migration.
 -   Never let autogenerate propose dropping the audit tables in use. This happened when they were on the `search_path` but not in `current_schema()`, and applying the migration deleted all audit history.
