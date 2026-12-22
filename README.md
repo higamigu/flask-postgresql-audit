@@ -933,7 +933,7 @@ too: `attach_listener(actor_id_getter=my_actor_id)`.
 - **`Docstatus` states**: `DRAFT` (`"draft"`), `SUBMITTED` (`"submitted"`), `CANCELLED` (`"cancelled"`), `REVISED` (`"revised"`). The `docstatus_enum` PostgreSQL type stores member names (`DRAFT`, `SUBMITTED`, ...), so audit `changed_data` shows `'docstatus': 'DRAFT'`.
 - **`doc.bump()`**: Advances document status (`DRAFT` -> `SUBMITTED` -> `CANCELLED`).
 - **`doc.revise(new_doc)`**: Creates a new revision `new_doc` from a `CANCELLED` document and sets state to `REVISED`.
-- **`doc.delete(session)`**: Deletes a `DRAFT` document. If it was a revision, reverts parent document status back to `CANCELLED`.
+- **`doc.delete(session)`**: Deletes a `DRAFT` document. If it was a revision, reverts parent document status back to `CANCELLED`, after flushing the session so that a constraint which allows one active document is not violated.
 - **Automatic Fields**: `created_by`, `created_on`, `submitted_by`, `submitted_on`, `cancelled_by`, `cancelled_on` are automatically set during session flush events.
 
 ### Custom PostgreSQL Aggregates (`alembic_utils`)
