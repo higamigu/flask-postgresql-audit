@@ -675,6 +675,25 @@ new rows. It converts existing rows only if the migration contains
 `op.reorder_pga_row_keys()` calls, which 1.3.1 and later generate; otherwise see
 [Converting rows later](#converting-rows-later).
 
+### Unused transaction rows of 1.3.0 to 1.3.2
+
+These versions added a `pga_transaction` row for every `Session` transaction that wrote
+to any table. Later versions do not, but the existing rows stay. They are harmless. To
+delete them, add a temporary index first, because every deleted row is looked up in
+`pga_activity`:
+
+``` sql
+CREATE INDEX CONCURRENTLY pga_activity_cleanup_idx ON pga_activity (transaction_id);
+
+DELETE FROM pga_transaction AS t
+WHERE NOT EXISTS (SELECT 1 FROM pga_activity AS a WHERE a.transaction_id = t.id);
+
+DROP INDEX CONCURRENTLY pga_activity_cleanup_idx;
+```
+
+If you configured `schema_name`, prefix the tables and the index in `DROP INDEX` with
+your audit schema.
+
 ### Changes in 1.3.0
 
 `init_app()` checks `server_version_num` and raises `ImproperlyConfigured` when
