@@ -374,7 +374,8 @@ For bulk writes that need an actor, use
     performs a DML statement or flush, even if no audited table changes.
 -   Session listeners skip non-PostgreSQL binds and binds other than the one
     containing `pga_transaction`. Writes on another PostgreSQL database get
-    placeholder rows from that database's audit trigger.
+    placeholder rows from that database's audit trigger. Connections of that bind and
+    engines made from it with `execution_options()` are not skipped.
 -   If `pga_transaction` is missing on the PostgreSQL bind, Session writes log one
     warning and skip the transaction row instead of failing on the missing table.
 -   Session writes through an engine with a `schema_translate_map` record their

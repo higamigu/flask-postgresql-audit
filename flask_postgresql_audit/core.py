@@ -52,9 +52,6 @@ def _is_alembic_context_active() -> bool:
 
 
 _pg_audit_enabled: ContextVar[bool] = ContextVar("pg_audit_enabled", default=True)
-_inserting_audit_transaction: ContextVar[bool] = ContextVar(
-    "pg_audit_inserting_transaction", default=False
-)
 
 _SQL_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[(),;]")
 _DOLLAR_QUOTE_TAG = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
@@ -479,14 +476,11 @@ def is_object_modified(obj: object):
     return False
 
 
-def _is_same_bind(
-    bind: sa.Connection | sa.Engine, transaction_bind: sa.Connection | sa.Engine
+def _is_same_database(
+    first: sa.Connection | sa.Engine, second: sa.Connection | sa.Engine
 ) -> bool:
-    """Return whether a write on ``bind`` belongs to a row on ``transaction_bind``."""
-    if isinstance(bind, sa.Connection):
-        # Engine.execution_options() returns another engine with the same pool.
-        return bind.engine.pool is transaction_bind.engine.pool
-    return bind is transaction_bind or bind is transaction_bind.engine
+    # Engine.execution_options() returns another engine with the same pool.
+    return first.engine.pool is second.engine.pool
 
 
 def _open_connections(session: orm.Session) -> t.Collection[sa.Connection]:
@@ -984,8 +978,8 @@ class PostgreSQLAudit:
         self._db: SQLAlchemy | None = None
         self._resolved_default_schema: str | None = None
         self._verified_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
-        # Connections whose current transaction was disabled at some point.
-        self._disabled_connections: WeakSet[sa.Connection] = WeakSet()
+        # Open database transactions in which auditing was disabled at some point.
+        self._disabled_transactions: WeakSet[sa.Transaction] = WeakSet()
         self._warned_missing_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
         self._non_postgres_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
 
@@ -1058,23 +1052,15 @@ class PostgreSQLAudit:
         self, session: orm.Session
     ) -> sa.Connection | sa.Engine | None:
         try:
-            return session.get_bind(mapper=self.Transaction)
+            # get_bind() overrides expect a mapper, not a class.
+            return session.get_bind(mapper=self.Transaction.__mapper__)
         except UnboundExecutionError:
             return None
-
-    def _transaction_bind_arguments(
-        self, session: orm.Session, used_connection: sa.Connection | None
-    ) -> dict[str, t.Any]:
-        arguments: dict[str, t.Any] = {"mapper": self.Transaction}
-        # Only if needed, because a get_bind() override may not accept "bind".
-        if used_connection not in (None, self._transaction_bind(session)):
-            arguments["bind"] = used_connection
-        return arguments
 
     def _check_transaction_column_type(
         self,
         session: orm.Session,
-        used_connection: sa.Connection | None = None,
+        write_bind: sa.Connection | sa.Engine | None = None,
     ) -> bool:
         bind = self._transaction_bind(session)
         if bind is None:
@@ -1090,7 +1076,7 @@ class PostgreSQLAudit:
             self._non_postgres_binds.add(bind)
             return False
         connection = session.connection(
-            bind_arguments=self._transaction_bind_arguments(session, used_connection)
+            bind_arguments={"bind": bind if write_bind is None else write_bind}
         )
         raw_version = connection.execute(sa.text("SHOW server_version_num")).scalar()
         self._validate_server_version(raw_version)
@@ -1181,7 +1167,9 @@ class PostgreSQLAudit:
         if connection.dialect.name != "postgresql":
             return
         connection.execute(self.set_local("'false'"))
-        self._disabled_connections.add(connection)
+        transaction = connection.get_transaction()
+        if transaction is not None:
+            self._disabled_transactions.add(transaction)
         if session is not None:
             disabled = _pg_audit_disabled_sessions.get()
             if disabled is not None and session in disabled.counts:
@@ -1192,6 +1180,27 @@ class PostgreSQLAudit:
     def _disable_open_connections(self, session: orm.Session) -> None:
         for connection in _open_connections(session):
             self._disable_connection(connection, session)
+
+    def _restore_connections(self, connections: t.Iterable[sa.Connection]) -> None:
+        """Enable connections again where a savepoint may have kept them disabled.
+
+        Rolling back a savepoint restores the setting from when it was created,
+        which may have been inside a ``disable()`` block that has ended since.
+        """
+        disabled = _pg_audit_disabled_sessions.get()
+        in_use = (
+            [c for held in disabled.connections.values() for c in held]
+            if disabled is not None
+            else []
+        )
+        self._enable_connections(
+            [
+                connection
+                for connection in connections
+                if connection.get_transaction() in self._disabled_transactions
+                and connection not in in_use
+            ]
+        )
 
     def _enable_connections(self, connections: list[sa.Connection]) -> None:
         for connection in connections:
@@ -1230,9 +1239,10 @@ class PostgreSQLAudit:
             token = _pg_audit_disabled_sessions.set(disabled)
         disabled.counts[actual_session] = disabled.counts.get(actual_session, 0) + 1
         try:
-            if isinstance(actual_session.bind, sa.Connection):
+            bind = self._transaction_bind(actual_session)
+            if isinstance(bind, sa.Connection):
                 # Cover statements that are executed on this connection directly.
-                actual_session.connection()
+                actual_session.connection(bind_arguments={"bind": bind})
             # after_begin covers connections the session starts using later.
             self._disable_open_connections(actual_session)
             yield
@@ -1254,8 +1264,6 @@ class PostgreSQLAudit:
         return load_template(tmpl_name).substitute(**self.context)
 
     def receive_do_orm_execute(self, orm_execute_state: orm.ORMExecuteState):
-        if _inserting_audit_transaction.get():
-            return
         statement = getattr(orm_execute_state, "statement", None)
         if not (
             orm_execute_state.is_insert
@@ -1284,7 +1292,7 @@ class PostgreSQLAudit:
             statement_bind = session.get_bind(**bind_arguments)
         except UnboundExecutionError:
             return
-        if not _is_same_bind(statement_bind, transaction_bind):
+        if not _is_same_database(statement_bind, transaction_bind):
             return
         self._insert_transaction(session, statement_bind)
 
@@ -1295,18 +1303,25 @@ class PostgreSQLAudit:
         transaction_bind = self._transaction_bind(session)
         if transaction_bind is None:
             return
-        for obj in (*session.new, *session.deleted, *session.dirty):
+        write_binds: set[sa.Connection | sa.Engine] = set()
+        # A flush uses the bind of the base mapper for all rows of an object.
+        for mapper in {
+            sa.inspect(obj).mapper.base_mapper
+            for obj in (*session.new, *session.deleted, *session.dirty)
+        }:
             try:
-                object_bind = session.get_bind(mapper=sa.inspect(obj).mapper)
+                bind = session.get_bind(mapper=mapper)
             except UnboundExecutionError:
                 continue
-            if _is_same_bind(object_bind, transaction_bind):
-                self._insert_transaction(session, object_bind)
-                return
+            if _is_same_database(bind, transaction_bind):
+                write_binds.add(bind)
+        # A session that already uses an engine rejects a connection given for it.
+        for bind in sorted(write_binds, key=lambda b: isinstance(b, sa.Engine)):
+            self._insert_transaction(session, bind)
 
     def receive_after_begin(self, session: orm.Session, transaction, connection):
         if self._is_enabled_for_session(session):
-            self._disabled_connections.discard(connection)
+            self._restore_connections([connection])
         else:
             self._disable_connection(connection, session)
 
@@ -1315,16 +1330,8 @@ class PostgreSQLAudit:
             return
         if not self._is_enabled_for_session(session):
             self._disable_open_connections(session)
-        elif self._disabled_connections:
-            # A savepoint restores the setting from when it was created, which may
-            # have been inside a disable() block that has ended since.
-            self._enable_connections(
-                [
-                    connection
-                    for connection in _open_connections(session)
-                    if connection in self._disabled_connections
-                ]
-            )
+        else:
+            self._restore_connections(_open_connections(session))
 
     def insert_transaction(self, session: orm.Session):
         self._insert_transaction(_resolve_session(session))
@@ -1334,80 +1341,73 @@ class PostgreSQLAudit:
         session: orm.Session,
         write_bind: sa.Connection | sa.Engine | None = None,
     ) -> None:
-        # The session can use only one connection per engine, so if the write uses a
-        # given connection, the transaction row must use it too.
-        used_connection = write_bind if isinstance(write_bind, sa.Connection) else None
-        if self._is_enabled_for_session(
-            session
-        ) and self._check_transaction_column_type(session, used_connection):
+        """Record the actor in the transaction that a write on ``write_bind`` uses."""
+        if write_bind is None:
+            write_bind = self._transaction_bind(session)
+        if (
+            write_bind is not None
+            and self._is_enabled_for_session(session)
+            and self._check_transaction_column_type(session, write_bind)
+        ):
             values = {
                 "client_addr": _normalize_client_addr(self.get_client_addr()),
                 "actor_id": self.get_actor_id(),
             }
 
-            token = _inserting_audit_transaction.set(True)
-            try:
-                table = self.Transaction.__table__
-                current_time = sa.func.timezone("UTC", sa.func.now())
-                current_transaction = sa.and_(
-                    table.c.native_transaction_id == sa.func.pg_current_xact_id(),
-                    table.c.issued_at >= current_time,
+            table = self.Transaction.__table__
+            current_time = sa.func.timezone("UTC", sa.func.now())
+            current_transaction = sa.and_(
+                table.c.native_transaction_id == sa.func.pg_current_xact_id(),
+                table.c.issued_at >= current_time,
+            )
+            execute = partial(
+                session.connection(bind_arguments={"bind": write_bind}).execute,
+                # The trigger functions name the audit schema explicitly, so the
+                # audit tables must not follow a schema_translate_map.
+                execution_options={"schema_translate_map": {None: None}},
+            )
+            execute(
+                sa.update(table)
+                .where(
+                    current_transaction,
+                    table.c.actor_id.is_(None),
+                    table.c.client_addr.is_(None),
                 )
-                execute = partial(
-                    session.execute,
-                    bind_arguments=self._transaction_bind_arguments(
-                        session, used_connection
-                    ),
-                    # The trigger functions name the audit schema explicitly, so the
-                    # audit tables must not follow a schema_translate_map.
-                    execution_options={"schema_translate_map": {None: None}},
+                .values(
+                    actor_id=values["actor_id"],
+                    client_addr=values["client_addr"],
                 )
-                execute(
-                    sa.update(table)
-                    .where(
-                        current_transaction,
-                        table.c.actor_id.is_(None),
-                        table.c.client_addr.is_(None),
-                    )
-                    .values(
-                        actor_id=values["actor_id"],
-                        client_addr=values["client_addr"],
-                    )
-                )
-                execute(
-                    postgresql.insert(table)
-                    .from_select(
-                        [
-                            "native_transaction_id",
-                            "issued_at",
-                            "client_addr",
-                            "actor_id",
-                        ],
-                        sa.select(
-                            sa.func.pg_current_xact_id(),
-                            current_time,
-                            sa.literal(
-                                values["client_addr"],
-                                type_=table.c.client_addr.type,
-                            ),
-                            sa.literal(
-                                values["actor_id"],
-                                type_=table.c.actor_id.type,
-                            ),
-                        ).where(
-                            ~sa.exists(
-                                sa.select(1)
-                                .select_from(table)
-                                .where(current_transaction)
-                            )
+            )
+            execute(
+                postgresql.insert(table)
+                .from_select(
+                    [
+                        "native_transaction_id",
+                        "issued_at",
+                        "client_addr",
+                        "actor_id",
+                    ],
+                    sa.select(
+                        sa.func.pg_current_xact_id(),
+                        current_time,
+                        sa.literal(
+                            values["client_addr"],
+                            type_=table.c.client_addr.type,
                         ),
-                    )
-                    # The unique constraint used before 1.3.0 also rejects an old row
-                    # with a reused transaction ID, which must not fail the write.
-                    .on_conflict_do_nothing()
+                        sa.literal(
+                            values["actor_id"],
+                            type_=table.c.actor_id.type,
+                        ),
+                    ).where(
+                        ~sa.exists(
+                            sa.select(1).select_from(table).where(current_transaction)
+                        )
+                    ),
                 )
-            finally:
-                _inserting_audit_transaction.reset(token)
+                # The unique constraint used before 1.3.0 also rejects an old row
+                # with a reused transaction ID, which must not fail the write.
+                .on_conflict_do_nothing()
+            )
 
     def _resolve_actor_cls(
         self, base: type[orm.DeclarativeBase] | type | None

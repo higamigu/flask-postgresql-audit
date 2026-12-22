@@ -138,7 +138,8 @@ class TestTransactionColumnGuard:
     def _audit(self, monkeypatch):
         audit = PostgreSQLAudit()
         audit.Transaction = SimpleNamespace(
-            __table__=SimpleNamespace(schema="public", name="pga_transaction")
+            __mapper__=None,
+            __table__=SimpleNamespace(schema="public", name="pga_transaction"),
         )
         return audit
 
