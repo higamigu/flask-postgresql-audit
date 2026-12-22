@@ -52,6 +52,82 @@ def exclude(*columns: str) -> dict[str, Any]:
     return {"__audit_args__": {"exclude": list(columns)}}
 
 
+class TestExclude:
+    @pytest.mark.parametrize("kind", ["single", "joined"])
+    def test_column_audited_by_the_table_owner_is_rejected(self, kind):
+        _, child = models(child=exclude("secret"), kind=kind)
+        with pytest.raises(
+            ImproperlyConfigured, match=r"Child.*secret.*Parent\.__audit_args__"
+        ):
+            core._validate_audit_args(child)
+
+    def test_own_column_in_the_shared_table_is_rejected(self):
+        _, child = models(child=exclude("own"), kind="single")
+        with pytest.raises(ImproperlyConfigured, match=r"own.*Parent\.__audit_args__"):
+            core._validate_audit_args(child)
+
+    @pytest.mark.parametrize("kind", ["single", "joined"])
+    @pytest.mark.parametrize("child", [{}, exclude("secret")])
+    def test_column_excluded_by_the_table_owner_is_accepted(self, kind, child):
+        _, model = models(["secret"], child, kind=kind)
+        assert core._validate_audit_args(model) == ["secret"]
+        assert not core.is_object_modified(_changed(model, secret="new"))
+        assert core.is_object_modified(_changed(model, own="new"))
+
+    def test_joined_child_excludes_its_own_columns(self):
+        _, child = models(child=exclude("own", "id"), kind="joined")
+        assert core._validate_audit_args(child) == ["own", "id"]
+        assert not core.is_object_modified(_changed(child, own="new"))
+        assert core.is_object_modified(_changed(child, secret="new"))
+        # The parent table still audits its own "id".
+        assert core.is_object_modified(_changed(child, id=2))
+
+    def test_child_cannot_audit_what_the_table_owner_excludes(self):
+        """The owner's trigger decides, so flush detection must agree with it."""
+        _, child = models(["secret"], exclude(), kind="single")
+        assert not core.is_object_modified(_changed(child, secret="new"))
+
+    def test_columns_of_an_unaudited_parent_table_can_be_excluded(self):
+        class Base(DeclarativeBase):
+            pass
+
+        class Plain(Base):
+            __tablename__ = "plain"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            secret: Mapped[str | None]
+
+        class Child(Plain, Audit):
+            __tablename__ = "child"
+            __audit_args__ = {"exclude": ["secret"]}  # noqa: RUF012
+            id: Mapped[int] = mapped_column(sa.ForeignKey(Plain.id), primary_key=True)
+
+        assert core._validate_audit_args(Child) == ["secret"]
+        assert not core.is_object_modified(_changed(Child, secret="new"))
+
+    def test_startup_reports_a_conflicting_exclude(self):
+        app = Flask(__name__)
+        app.config["SQLALCHEMY_DATABASE_URI"] = db.engine.url
+        local_db = SQLAlchemy()
+        local_db.init_app(app)
+
+        class Parent(local_db.Model, Audit):  # ty: ignore[unsupported-base]
+            __tablename__ = "conflict_parent"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            secret: Mapped[str | None]
+
+        class Child(Parent):
+            __audit_args__ = {"exclude": ["secret"]}  # noqa: RUF012
+
+        local_audit = PostgreSQLAudit(schema_name="public")
+        try:
+            with pytest.raises(ImproperlyConfigured, match="Child"):
+                local_audit.init_app(app, local_db)
+                orm.configure_mappers()
+        finally:
+            local_audit.remove_listeners()
+            core._registry_audits.pop(sa.inspect(Parent).registry, None)
+
+
 def _changed(model: type[Any], **changes: Any):
     """Return a clean persistent instance with the given changes."""
     obj = model(id=1)

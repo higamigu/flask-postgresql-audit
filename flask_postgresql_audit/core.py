@@ -476,8 +476,29 @@ def _validate_audit_args(
             f"{model_name}.__audit_args__['exclude'] references unknown database "
             f"column(s): {missing_names}. Available columns: {available}"
         )
+    for column in columns:
+        owner = next(
+            (
+                owner
+                for table, owner in owners.items()
+                if column in _column_names(table)
+            ),
+            cls,
+        )
+        if owner is cls or column in _excluded_columns(owner, cls):
+            continue
+        raise ImproperlyConfigured(
+            f"{model_name}.__audit_args__['exclude'] contains {column!r}, but the "
+            f"triggers of that column's table use {owner.__name__}.__audit_args__, "
+            f"which does not exclude it, so it would still be audited. Exclude it in "
+            f"{owner.__name__}.__audit_args__ instead."
+        )
     _audit_args_validation_cache[cls] = cache_key
     return columns
+
+
+def _column_names(table: sa.FromClause) -> set[str]:
+    return {column.name for column in table.c}
 
 
 def _table_owners(mapper: orm.Mapper[t.Any]) -> dict[sa.FromClause, type[t.Any]]:
@@ -495,12 +516,27 @@ def _table_owners(mapper: orm.Mapper[t.Any]) -> dict[sa.FromClause, type[t.Any]]
     return owners
 
 
+def _excluded_columns(owner: type[t.Any], cls: type[Audit]) -> list[str]:
+    # A table whose class is not audited has no triggers to agree with.
+    config = owner if issubclass(owner, Audit) else cls
+    return _validate_audit_args(config, check_columns=False)
+
+
 def is_object_modified(obj: object):
     if isinstance(obj, Audit):
-        state = sa.inspect(obj)
-        excluded = set(_validate_audit_args(obj.__class__, state.mapper))
-        modified = {col.name for col in get_modified_columns(obj)}  # type: ignore
-        return bool(modified - excluded)
+        cls = obj.__class__
+        mapper = sa.inspect(obj).mapper
+        _validate_audit_args(cls, mapper)
+        # Decide like the triggers do: each table follows the class that owns it.
+        excluded = {
+            table: _excluded_columns(owner, cls)
+            for table, owner in _table_owners(mapper).items()
+        }
+        own = excluded[mapper.local_table]
+        return any(
+            column.name not in excluded.get(getattr(column, "table", None), own)
+            for column in get_modified_columns(obj)  # type: ignore
+        )
     return False
 
 
