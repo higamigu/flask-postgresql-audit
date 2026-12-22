@@ -229,14 +229,17 @@ def get_modified_columns(obj: orm.DeclarativeBase):
     state = sa.inspect(obj)
     mapper = state.mapper
     for key, attr in state.attrs.items():
-        prop = mapper.attrs.get(key)
-        # Synonyms repeat another attribute. With concrete-table inheritance there are
-        # also placeholders for the parent's columns, whose history cannot be read.
-        if not isinstance(prop, (orm.ColumnProperty, orm.RelationshipProperty)):
+        if key in mapper.synonyms:
             continue
-        if not attr.history.has_changes():
+        try:
+            if not attr.history.has_changes():
+                continue
+        except NotImplementedError:
+            # With concrete-table inheritance, a class has placeholders for attributes
+            # of its parent that it does not map itself.
             continue
 
+        prop = mapper.attrs[key]
         if isinstance(prop, orm.ColumnProperty):
             modified.update(prop.columns)
         if isinstance(prop, orm.RelationshipProperty) and prop.local_remote_pairs:
@@ -257,11 +260,11 @@ def _qualified_table_name(table: sa.Table) -> str:
     return ".".join(f'"{str(part).replace(chr(34), chr(34) * 2)}"' for part in parts)
 
 
-def _stored_column_name(column: sa.Column[t.Any]) -> str:
-    """Return the column's name as PostgreSQL stores it, limited to 63 bytes."""
-    name = column.name
+def _stored_name(name: str) -> str:
+    """Return a column name as PostgreSQL stores it, limited to 63 bytes."""
     if getattr(name, "quote", None) is False:
-        name = name.lower()
+        # PostgreSQL folds only ASCII letters in a UTF-8 database.
+        name = re.sub("[A-Z]+", lambda match: match[0].lower(), name)
     return name.encode()[:63].decode(errors="ignore")
 
 
@@ -281,7 +284,7 @@ def _audit_properties_for(
             argument
             for column in key_columns
             for argument in (
-                sa.cast(sa.literal(_stored_column_name(column)), sa.Text),
+                sa.cast(sa.literal(_stored_name(column.name)), sa.Text),
                 column,
             )
         )
@@ -890,7 +893,7 @@ def _row_key_expression(
             value_by_column[equivalent] = value
     local_pk_columns = sorted(
         (column for column in mapper.local_table.c if column.primary_key),
-        key=lambda column: column.name,
+        key=lambda column: _stored_name(column.name),
     )
     key_parts = []
     for column in local_pk_columns:

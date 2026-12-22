@@ -8,6 +8,7 @@ from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import orm
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.ext.declarative import ConcreteBase
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from flask_postgresql_audit import Audit, PostgreSQLAudit, core
@@ -176,6 +177,30 @@ class TestConcreteTables:
         obj.own = "new"
         assert core.is_object_modified(obj)
 
+    def test_changed_columns_of_a_concrete_base_subclass(self):
+        class Base(DeclarativeBase):
+            pass
+
+        class Parent(ConcreteBase, Base, Audit):
+            __tablename__ = "parent"
+            __mapper_args__ = {"polymorphic_identity": "parent", "concrete": True}  # noqa: RUF012
+            id: Mapped[int] = mapped_column(primary_key=True)
+            name: Mapped[str | None]
+
+        class Child(Parent):
+            __tablename__ = "child"
+            __mapper_args__ = {"polymorphic_identity": "child", "concrete": True}  # noqa: RUF012
+            id: Mapped[int] = mapped_column(primary_key=True)
+            name: Mapped[str | None]
+
+        orm.configure_mappers()
+        for model in (Parent, Child):
+            obj = model(id=1)
+            orm.make_transient_to_detached(obj)
+            assert not core.is_object_modified(obj)
+            obj.name = "new"
+            assert core.is_object_modified(obj)
+
     def test_child_of_a_concrete_child_stops_at_the_concrete_table(self):
         _, child = models(kind="concrete")
 
@@ -237,11 +262,11 @@ class TestDeferredProperties:
         (sa.quoted_name("MyId", quote=True), "MyId"),
         ("k" * 70, "k" * 63),
         ("é" * 40, "é" * 31),
+        (sa.quoted_name("ÉID", quote=False), "Éid"),
     ],
 )
 @pytest.mark.usefixtures("test_client")
 def test_name_that_postgresql_stores(name, expected):
-    table = sa.Table("pga_names", sa.MetaData(), sa.Column(name, sa.Integer))
     with db.engine.connect() as connection:
         connection.execute(
             sa.text(f"CREATE TEMP TABLE pga_names ({_quote(name)} integer)")
@@ -252,7 +277,22 @@ def test_name_that_postgresql_stores(name, expected):
                 "WHERE attrelid = 'pga_names'::regclass AND attnum = 1"
             )
         )
-    assert core._stored_column_name(table.c[name]) == stored == expected
+    assert core._stored_name(name) == stored == expected
+
+
+def test_row_key_order_follows_the_stored_names():
+    class Base(DeclarativeBase):
+        pass
+
+    class Model(Base, Audit):
+        __tablename__ = "pga_key_order"
+        first: Mapped[int] = mapped_column(
+            sa.quoted_name("B", quote=False), primary_key=True
+        )
+        second: Mapped[int] = mapped_column("a", primary_key=True)
+
+    expression = core._row_key_expression(sa.inspect(Model), (1, 2))
+    assert list(expression.compile().params.values()) == [2, 1]
 
 
 def _quote(name: str) -> str:
