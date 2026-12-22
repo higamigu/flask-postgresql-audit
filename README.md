@@ -366,7 +366,9 @@ A mapperless statement may be routed to several shards. Before routing,
 the listener cannot choose a single transaction to attribute. Each shard's
 trigger uses the transaction row already present there or creates a placeholder
 with a null actor and client address. Do not rely on these writes alone to
-record an actor.
+record an actor. For a write to one known shard, pass its ID explicitly,
+for example `session.execute(statement, bind_arguments={"shard_id": "b"})`.
+The listener then uses that shard for the audit transaction.
 
 For bulk writes that need an actor, use
 `session.execute(insert(Model), [...])` instead of the legacy `bulk_*` methods.
