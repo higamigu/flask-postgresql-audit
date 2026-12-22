@@ -485,6 +485,21 @@ class TestRoutingByClause:
         assert actors(row_id) == ["test_actor"] * 2
         assert len(transaction_ids() - before) == 2
 
+    def test_bulk_dml_of_a_model_routed_by_its_mapper(self, row_id, follower):
+        class RoutingSession(Session):
+            def get_bind(self, mapper=None, clause=None, **kwargs):
+                is_article = mapper is not None and mapper.class_ is Article
+                if is_article or isinstance(clause, (Insert, Update)):
+                    return db.engine
+                return follower
+
+        with RoutingSession() as session:
+            session.execute(sa.insert(Article), [{"id": row_id, "name": "a"}])
+            session.commit()
+            session.execute(sa.update(Article), [{"id": row_id, "name": "b"}])
+            session.commit()
+        assert actors(row_id) == ["test_actor"] * 2
+
     def test_text_routed_to_the_leader_keeps_the_actor(self, row_id, follower):
         class RoutingSession(Session):
             def get_bind(self, mapper=None, clause=None, **kwargs):
