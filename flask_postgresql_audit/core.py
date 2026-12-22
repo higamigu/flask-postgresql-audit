@@ -769,7 +769,10 @@ def _row_key_expression(
         # primary key columns across joined-table inheritance.
         for equivalent in mapper._equivalent_columns.get(base_column, ()):
             value_by_column[equivalent] = value
-    local_pk_columns = [column for column in mapper.local_table.c if column.primary_key]
+    local_pk_columns = sorted(
+        (column for column in mapper.local_table.c if column.primary_key),
+        key=lambda column: column.name,
+    )
     key_parts = []
     for column in local_pk_columns:
         if column not in value_by_column:
