@@ -7,12 +7,15 @@ import importlib.util
 import re
 import subprocess
 import sys
+import textwrap
 
 import pytest
 
 from tests.utils import REPO_ROOT
 
-FENCED_BLOCK = re.compile(r"^``` ?(\w+)\n(.*?)^```$", re.DOTALL | re.MULTILINE)
+FENCE = re.compile(r"^\s*(`{3,}|~{3,})\s*(.*?)\s*$")
+# Any other info string fails, so that no Python snippet is skipped unnoticed.
+LANGUAGES = {"", "ini", "python", "sql"}
 
 # Names a snippet may use without defining them, because the surrounding text
 # says where they come from.
@@ -38,9 +41,30 @@ def join_transaction_mode():
     yield
 
 
+def fenced_blocks(markdown: str) -> list[tuple[str, str]]:
+    """Return the language and the dedented body of every fenced block."""
+    blocks = []
+    fence = None
+    language, body = "", []
+    for line in markdown.splitlines():
+        match = FENCE.match(line)
+        if fence is None:
+            if match is not None:
+                fence, language = match.groups()
+                assert language in LANGUAGES, f"unknown code block style: {line!r}"
+                body = []
+        elif match is not None and match[1].startswith(fence) and not match[2]:
+            blocks.append((language, textwrap.dedent("\n".join(body)) + "\n"))
+            fence = None
+        else:
+            body.append(line)
+    assert fence is None, "the last code block is not closed"
+    return blocks
+
+
 def readme_blocks(language: str) -> list[str]:
     readme = (REPO_ROOT / "README.md").read_text()
-    return [body for lang, body in FENCED_BLOCK.findall(readme) if lang == language]
+    return [body for lang, body in fenced_blocks(readme) if lang == language]
 
 
 def undefined_names(blocks: list[str]) -> list[str]:
@@ -78,7 +102,11 @@ def broken_imports(blocks: list[str]) -> list[str]:
             except ImportError:
                 broken.append(module)
                 continue
-            if name is not None and not hasattr(imported, name):
+            if name in (None, "*") or hasattr(imported, name):
+                continue
+            try:
+                importlib.import_module(f"{module}.{name}")
+            except ImportError:
                 broken.append(f"{module}.{name}")
     return broken
 
@@ -103,6 +131,36 @@ def test_broken_imports_reports_missing_modules_and_names():
     assert broken_imports(["from flask_postgresql_audit import Nope"]) == [
         "flask_postgresql_audit.Nope"
     ]
+
+
+def test_broken_imports_accepts_submodules_and_star_imports():
+    assert broken_imports(["from sqlalchemy.ext import mutable"]) == []
+    assert broken_imports(["from flask_postgresql_audit.base import *"]) == []
+
+
+@pytest.mark.parametrize(
+    "markdown",
+    [
+        "```python\nx = 1\n```",
+        "``` python \nx = 1\n```",
+        "~~~python\nx = 1\n~~~",
+        "````python\nx = 1\n````",
+        "1.  Item\n\n    ```python\n    x = 1\n    ```",
+    ],
+)
+def test_fenced_blocks_finds_every_fence_style(markdown):
+    assert fenced_blocks(f"Text\n{markdown}\nText") == [("python", "x = 1\n")]
+
+
+@pytest.mark.parametrize("info", ["py", "Python", "python3", 'python title="x"'])
+def test_fenced_blocks_rejects_unknown_languages(info):
+    with pytest.raises(AssertionError, match="unknown code block style"):
+        fenced_blocks(f"```{info}\nx = 1\n```")
+
+
+def test_fenced_blocks_rejects_an_unclosed_block():
+    with pytest.raises(AssertionError, match="not closed"):
+        fenced_blocks("```python\nx = 1")
 
 
 def test_readme_has_python_snippets():
