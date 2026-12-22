@@ -243,27 +243,43 @@ class TestTransactionRow:
                 return db.engine
 
         with RoutingSession() as session:
-            assert core._can_invoke_statement(session)
             insert_parent(session, row_id, "orm")
             insert_article_directly(session, row_id)
             session.commit()
         assert actors(row_id) == ["test_actor"]
 
-    def test_with_a_get_bind_without_a_signature(self, row_id):
-        """As for some callables that are written in C."""
+    def test_with_a_get_bind_that_calls_a_stricter_function(self, row_id):
+        """Its own signature does not show which arguments it accepts."""
 
-        class Router:
-            __signature__ = "unknown"
+        class RoutingSession(Session):
+            def get_bind(self, *args, **kwargs):
+                return self.choose_engine(*args, **kwargs)
 
-            def __call__(self, mapper=None, clause=None):
+            def choose_engine(self, mapper=None, clause=None):
                 return db.engine
 
-        with Session() as session:
-            cast(Any, session).get_bind = Router()
+        with RoutingSession() as session:
             insert_parent(session, row_id, "orm")
             insert_article_directly(session, row_id)
             session.commit()
         assert actors(row_id) == ["test_actor"]
+
+    def test_with_a_cached_get_bind(self, family):
+        """The cache accepts all arguments, so nothing has to wait for the commit."""
+
+        class RoutingSession(Session):
+            @functools.lru_cache  # noqa: B019
+            def get_bind(self, mapper=None, clause=None, **kw):
+                return db.engine
+
+        table = audit.Transaction.__table__
+        with RoutingSession() as session:
+            delete_parent(session, family, "orm")
+            assert session.scalars(
+                sa.select(table.c.actor_id).where(
+                    table.c.native_transaction_id == sa.func.pg_current_xact_id()
+                )
+            ).all() == ["test_actor"]
 
     def test_with_a_get_bind_that_is_not_hashable(self, row_id):
         class Router:

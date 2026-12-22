@@ -3,7 +3,6 @@ import inspect
 import ipaddress
 import logging
 import re
-import sys
 import typing as t
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
@@ -71,9 +70,6 @@ class _DisabledSessions:
 _pg_audit_disabled_sessions: ContextVar[_DisabledSessions | None] = ContextVar(
     "pg_audit_disabled_sessions", default=None
 )
-
-if sys.version_info >= (3, 14):
-    import annotationlib
 
 if t.TYPE_CHECKING:
     from sqlalchemy.sql.functions import _FunctionGenerator
@@ -889,29 +885,18 @@ def _has_no_actor(table: t.Any) -> sa.ColumnElement[bool]:
     return sa.and_(table.c.actor_id.is_(None), table.c.client_addr.is_(None))
 
 
-def _can_invoke_statement(session: orm.Session) -> bool:
+def _can_invoke_statement(state: orm.ORMExecuteState) -> bool:
     """Return whether ``ORMExecuteState.invoke_statement()`` works for the session.
 
-    It passes an argument to ``get_bind()`` that not every override accepts.
+    It passes one more argument to ``get_bind()``, which not every override accepts.
+    The signature of an override does not tell if it passes the argument on.
     """
-    options: dict[str, t.Any] = {}
-    if sys.version_info >= (3, 14):
-        # Annotations may have names that are only imported for type checking.
-        options["annotation_format"] = annotationlib.Format.STRING
-    # A decorator and the function in it must both accept the argument.
-    for follow_wrapped in (True, False):
-        try:
-            parameters = inspect.signature(
-                session.get_bind, follow_wrapped=follow_wrapped, **options
-            ).parameters
-        except (TypeError, ValueError):
-            # Not every callable has a signature.
-            return False
-        if "_sa_skip_events" not in parameters and not any(
-            parameter.kind is inspect.Parameter.VAR_KEYWORD
-            for parameter in parameters.values()
-        ):
-            return False
+    bind_arguments: dict[str, t.Any] = {**state.bind_arguments, "_sa_skip_events": True}
+    try:
+        state.session.get_bind(**bind_arguments)
+    except TypeError:
+        # The same call without this argument has succeeded before.
+        return False
     return True
 
 
@@ -1580,7 +1565,7 @@ class PostgreSQLAudit:
         connection = self._attribute_late(
             session, statement_bind, transaction_bind, audited=audited is None
         )
-        if connection is None or not _can_invoke_statement(session):
+        if connection is None or not _can_invoke_statement(orm_execute_state):
             return
         result = orm_execute_state.invoke_statement()
         self._fill_placeholder_late(connection)

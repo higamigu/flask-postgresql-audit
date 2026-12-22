@@ -704,8 +704,9 @@ the server is older than PostgreSQL 14. The first audited write also raises
 `Session` writes raise it as well. Since 1.3.3, a write whose target tables are known
 not to be audited logs one warning and succeeds. If it reaches an audited table through
 a trigger or cascade before the migration, that activity has no `transaction_id`, as in
-releases before 1.3.0. Textual SQL still raises the error, because its tables are not
-known. While Alembic is running,
+releases before 1.3.0. The same applies to audited objects that a `before_flush`
+listener of the application adds to a flush without any. Textual SQL still raises the
+error, because its tables are not known. While Alembic is running,
 `Session` writes skip the transaction row instead if the table is missing or not
 migrated yet. The `init_app()` version check also runs under Alembic, and is
 skipped only when the database cannot be reached (a warning is logged).
