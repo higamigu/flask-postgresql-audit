@@ -77,6 +77,19 @@ class TestQuotedSchemaNames:
         assert len(statements) == 1
         assert str(statements[0]) == 'DROP SCHEMA "a""b";'
 
+    def test_schema_ops_report_diff_tuples(self):
+        from alembic.operations import ops as alembic_ops
+
+        upgrade = alembic_ops.UpgradeOps(
+            ops=[SchemaCreate("audit"), SchemaDrop("old_audit")]
+        )
+        assert upgrade.as_diffs() == [
+            ("create_schema", "audit"),
+            ("drop_schema", "old_audit"),
+        ]
+        assert SchemaCreate('a"b').to_diff_tuple() == ("create_schema", 'a"b')
+        assert SchemaDrop("audit").to_diff_tuple() == ("drop_schema", "audit")
+
     def test_excluded_columns_array_literal(self):
         assert postgres_array_literal([]) == "'{}'"
         assert postgres_array_literal(["secret"]) == "'{secret}'"
