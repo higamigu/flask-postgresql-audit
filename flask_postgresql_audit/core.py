@@ -1056,6 +1056,8 @@ class PostgreSQLAudit:
         self._verified_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
         # Open database transactions in which auditing was disabled at some point.
         self._disabled_transactions: WeakSet[sa.Transaction] = WeakSet()
+        # Those of them in which it has not been enabled again since.
+        self._paused_transactions: WeakSet[sa.Transaction] = WeakSet()
         self._warned_missing_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
         self._non_postgres_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
 
@@ -1254,6 +1256,7 @@ class PostgreSQLAudit:
         transaction = connection.get_transaction()
         if transaction is not None:
             self._disabled_transactions.add(transaction)
+            self._paused_transactions.add(transaction)
         if session is not None:
             disabled = _pg_audit_disabled_sessions.get()
             if disabled is not None and session in disabled.counts:
@@ -1307,6 +1310,20 @@ class PostgreSQLAudit:
                 # A failed transaction must be rolled back, which also undoes
                 # SET LOCAL false; do not block restoring the other connections.
                 continue
+            transaction = connection.get_transaction()
+            if transaction is not None:
+                self._paused_transactions.discard(transaction)
+
+    def _resume_connections(self, session: orm.Session) -> None:
+        """Enable connections again that began while ``pg_audit_enabled`` was off."""
+        if self._paused_transactions and self._is_enabled_for_session(session):
+            self._restore_connections(
+                [
+                    connection
+                    for connection in _open_connections(session)
+                    if connection.get_transaction() in self._paused_transactions
+                ]
+            )
 
     @contextmanager
     def disable(self, session: orm.Session | orm.scoped_session[t.Any]):
@@ -1375,6 +1392,7 @@ class PostgreSQLAudit:
         for mapper in audit_mappers:
             _validate_audit_args(mapper.class_, mapper)
         session = orm_execute_state.session
+        self._resume_connections(session)
         transaction_bind = self._transaction_bind(session)
         if transaction_bind is None:
             return
@@ -1392,6 +1410,7 @@ class PostgreSQLAudit:
         modified = is_session_modified(session)
         if not (modified or session.new or session.deleted or session.dirty):
             return
+        self._resume_connections(session)
         transaction_bind = self._transaction_bind(session)
         if transaction_bind is None:
             return
