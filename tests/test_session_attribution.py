@@ -562,6 +562,38 @@ class TestRoutingByClause:
             session.commit()
         assert actors(row_id) == ["test_actor"] * 2
 
+    @pytest.mark.parametrize("use_connection", [True, False])
+    def test_bulk_dml_written_to_another_bind(self, row_id, use_connection):
+        """Only the bind of the statement is the one with the transaction table."""
+        other = sa.create_engine(db.engine.url)
+
+        class RoutingSession(Session):
+            def get_bind(self, mapper=None, clause=None, **kwargs):
+                if mapper is not None and mapper.class_ is Article and clause is None:
+                    return other
+                return super().get_bind(mapper=mapper, clause=clause, **kwargs)
+
+        before = transaction_ids()
+        with db.engine.connect() as connection:
+            bind = connection if use_connection else db.engine
+            with RoutingSession(bind) as session:
+                session.execute(sa.insert(Article), [{"id": row_id, "name": "a"}])
+                session.commit()
+        other.dispose()
+        # The trigger writes the only row, in the transaction of the other engine.
+        assert actors(row_id) == [None]
+        assert len(transaction_ids() - before) == 1
+
+    def test_bulk_dml_with_a_connection_as_bind_argument(self, row_id):
+        with db.engine.connect() as connection, Session(db.engine) as session:
+            session.execute(
+                sa.insert(Article),
+                [{"id": row_id, "name": "a"}],
+                bind_arguments={"bind": connection},
+            )
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
     def test_text_routed_to_the_leader_keeps_the_actor(self, row_id, follower):
         class RoutingSession(Session):
             def get_bind(self, mapper=None, clause=None, **kwargs):

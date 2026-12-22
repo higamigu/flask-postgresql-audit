@@ -6,6 +6,7 @@ release.
 ## Unreleased
 
 -   Stop recording writes when `pg_audit_enabled` is set to `False` while a session's transaction is open, and keep them off when a `disable()` block ends while the flag is `False`. Before, these writes were recorded without an actor (#162).
+-   Do not write an unused `pga_transaction` row for an ORM `INSERT` or `UPDATE` with a list of parameters if SQLAlchemy sends it to another database than the one of the statement's bind (#163).
 
 ## 1.3.2 (2026-12-22)
 
