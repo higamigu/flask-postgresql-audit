@@ -224,7 +224,7 @@ stmt = audit.fetch_activity([article1, article2])
 activities = db.session.execute(stmt).all()
 ```
 
-The returned statement is a SQLAlchemy `select` object that joins `Activity` and `Transaction` tables, ordered by activity ID descending. It selects `id`, `verb`, `table_name`, the activity and transaction timestamps, transaction address and actor, `old_data`, and `changed_data`, with `schema_name`, `row_key`, and `transaction_id` appended as additional columns at the end. Row keys are computed from primary key values, so newly flushed, detached, expired, and deleted instances can be queried without reloading. Composite primary-key values are ordered by database column name in both stored `row_key` values and `fetch_activity(instance)` lookups, independent of physical or model column order. For joined-table inheritance, querying a subclass model or instance includes activity for its own table and every inherited table in its mapper chain. For concrete-table inheritance, it includes only the class's own table. Passing a string, bytes, a non-`Audit` model or instance, or a sequence containing non-`Audit` values raises `TypeError`. You can further customize or execute this statement.
+The returned statement is a SQLAlchemy `select` object that joins `Activity` and `Transaction` tables, ordered by activity ID descending. It selects `id`, `verb`, `table_name`, the activity and transaction timestamps, transaction address and actor, `old_data`, and `changed_data`, with `schema_name`, `row_key`, and `transaction_id` appended as additional columns at the end. Row keys are computed from primary key values, so newly flushed, detached, expired, and deleted instances can be queried without reloading. Composite primary-key values are ordered by database column name in both stored `row_key` values and `fetch_activity(instance)` lookups, independent of physical or model column order. The model must declare the same primary key as its database table. For joined-table inheritance, querying a subclass model or instance includes activity for its own table and every inherited table in its mapper chain. For concrete-table inheritance, it includes only the class's own table. Passing a string, bytes, a non-`Audit` model or instance, or a sequence containing non-`Audit` values raises `TypeError`. You can further customize or execute this statement.
 
 ## Different Schema
 You can isolate `pg_audit` objects entirely to a different schema by doing
@@ -483,10 +483,14 @@ Unknown `PostgreSQLAudit` keyword arguments raise `TypeError`.
 
 Use `with audit.disable(session):` to disable auditing for one session. Other
 sessions remain audited. This covers every PostgreSQL connection the session uses,
-also with several binds, except connections in `AUTOCOMMIT` mode. `audit.pg_audit_enabled` is a context-wide property and
-reports `False` while any `disable()` block is active in the current context;
-use `audit.is_enabled_for(session)` to check whether a specific session is
-currently audited.
+also with several binds, except connections in `AUTOCOMMIT` mode. Statements that you
+execute directly on a connection are covered only while the session has a transaction
+open on it, so not between a commit or rollback and the session's next statement.
+
+`audit.pg_audit_enabled` is a context-wide property and reports `False` while any
+`disable()` block is active in the current context; use
+`audit.is_enabled_for(session)` to check whether a specific session is currently
+audited.
 
 ## Enable Alembic Logger
 To see `pg_audit` messages while generating migrations, edit `alembic.ini`

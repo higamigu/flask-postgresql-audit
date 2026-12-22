@@ -150,6 +150,32 @@ class TestConcreteTables:
         _, child = models(["secret"], kind="concrete")
         assert core._validate_audit_args(child) == ["secret"]
 
+    @pytest.mark.parametrize("kind", ["single", "joined", "concrete"])
+    def test_inherited_exclude_below_a_concrete_class(self, kind):
+        _, child = models(["secret"], kind="concrete")
+        namespace: dict[str, Any] = {}
+        if kind != "single":
+            foreign_key = [sa.ForeignKey("child.id")] if kind == "joined" else []
+            namespace = {
+                "__tablename__": "grandchild",
+                "id": mapped_column(sa.Integer, *foreign_key, primary_key=True),
+            }
+        if kind == "concrete":
+            namespace["__mapper_args__"] = {"concrete": True}
+        grandchild = type("Grandchild", (child,), namespace)
+        assert core._validate_audit_args(grandchild) == ["secret"]
+        grandchild.__audit_args__ = {"exclude": ["typo"]}
+        with pytest.raises(ImproperlyConfigured, match="unknown.*typo"):
+            core._validate_audit_args(grandchild)
+
+    def test_changed_columns_ignore_attributes_of_the_parent_only(self):
+        _, child = models(kind="concrete")
+        obj = child(id=1)
+        orm.make_transient_to_detached(obj)
+        assert not core.is_object_modified(obj)
+        obj.own = "new"
+        assert core.is_object_modified(obj)
+
     def test_child_of_a_concrete_child_stops_at_the_concrete_table(self):
         _, child = models(kind="concrete")
 
@@ -201,6 +227,36 @@ class TestDeferredProperties:
             {"relid": child.__dict__["__audit_relid__"]},
         )
         assert table in ("jti_parent", "jti_child")
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("MyId", "MyId"),
+        (sa.quoted_name("MyId", quote=False), "myid"),
+        (sa.quoted_name("MyId", quote=True), "MyId"),
+        ("k" * 70, "k" * 63),
+        ("é" * 40, "é" * 31),
+    ],
+)
+@pytest.mark.usefixtures("test_client")
+def test_name_that_postgresql_stores(name, expected):
+    table = sa.Table("pga_names", sa.MetaData(), sa.Column(name, sa.Integer))
+    with db.engine.connect() as connection:
+        connection.execute(
+            sa.text(f"CREATE TEMP TABLE pga_names ({_quote(name)} integer)")
+        )
+        stored = connection.scalar(
+            sa.text(
+                "SELECT attname FROM pg_attribute "
+                "WHERE attrelid = 'pga_names'::regclass AND attnum = 1"
+            )
+        )
+    assert core._stored_column_name(table.c[name]) == stored == expected
+
+
+def _quote(name: str) -> str:
+    return postgresql.dialect().identifier_preparer.quote(name)
 
 
 def test_init_app_keeps_auditing_switched_off():
