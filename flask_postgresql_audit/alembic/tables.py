@@ -116,12 +116,17 @@ def _foreign_key_signature(
     def action(name: str) -> str:
         return (op.kw.get(name) or "no action").lower()
 
+    # INITIALLY DEFERRED implies DEFERRABLE
+    if (op.kw.get("initially") or "").lower() == "deferred":
+        timing = "initially deferred"
+    else:
+        timing = "deferrable" if op.kw.get("deferrable") else "not deferrable"
+
     return (
         referent or (schema, op.referent_table),
         tuple(op.local_cols),
         tuple(op.remote_cols),
         action("onupdate"),
         action("ondelete"),
-        bool(op.kw.get("deferrable")),
-        (op.kw.get("initially") or "immediate").lower(),
+        timing,
     )
