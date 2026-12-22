@@ -433,9 +433,8 @@ migration keep their old `row_key` order and will not match
 `fetch_activity(instance)` lookups for composite keys.
 
 Before applying the migration, record the highest `pga_activity.id` that exists.
-Do this during a write freeze or maintenance window (or read it in the same
-transaction that replaces `get_pk_values()`), because rows written after the
-recorded ID but before the migration commits still use the old order and are
+Do this during a write freeze or maintenance window, because rows written after
+the recorded ID but before the migration commits still use the old order and are
 excluded from the update below. Historical keys can be reordered from the
 primary-key catalog because their old order is `pg_attribute.attnum` order; this
 works even when a key column is excluded from `old_data`/`changed_data`. Update
