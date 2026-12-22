@@ -374,12 +374,13 @@ For bulk writes that need an actor, use
     performs a DML statement or flush, even if no audited table changes.
 -   Session listeners skip non-PostgreSQL binds and binds other than the one
     containing `pga_transaction`. Writes on another PostgreSQL database get
-    placeholder rows from that database's audit trigger. Connections of that bind and
-    engines made from it with `execution_options()` are not skipped.
+    placeholder rows from that database's audit trigger. So do writes through another
+    engine for the same database, including one made with `execution_options()`,
+    because they run in a separate transaction.
 -   If `pga_transaction` is missing on the PostgreSQL bind, Session writes log one
     warning and skip the transaction row instead of failing on the missing table.
--   Session writes through an engine with a `schema_translate_map` record their
-    transaction in the configured audit schema, not in the translated one. Tenant
+-   Writes of a Session that is bound to an engine with a `schema_translate_map` record
+    their transaction in the configured audit schema, not in the translated one. Tenant
     schemas are otherwise not supported: triggers are generated only for each model's
     own schema, so tables in the translated schemas are not audited unless you create
     their triggers yourself, and `audit.fetch_activity()` looks only at the model's own
@@ -470,7 +471,7 @@ Unknown `PostgreSQLAudit` keyword arguments raise `TypeError`.
 
 Use `with audit.disable(session):` to disable auditing for one session. Other
 sessions remain audited. This covers every PostgreSQL connection the session uses,
-also with several binds. `audit.pg_audit_enabled` is a context-wide property and
+also with several binds, except connections in `AUTOCOMMIT` mode. `audit.pg_audit_enabled` is a context-wide property and
 reports `False` while any `disable()` block is active in the current context;
 use `audit.is_enabled_for(session)` to check whether a specific session is
 currently audited.

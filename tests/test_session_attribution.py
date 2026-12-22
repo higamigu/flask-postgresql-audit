@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import event
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from flask_postgresql_audit.core import _is_dml_statement
@@ -183,6 +184,20 @@ class TestDisable:
             first.commit()
         assert actors(row_id) == []
 
+    @pytest.mark.parametrize("savepoint", [True, False])
+    def test_connection_with_a_failed_transaction(self, row_id, savepoint):
+        with Session(db.engine) as session:
+            if savepoint:
+                session.begin_nested()
+            with pytest.raises(DBAPIError):
+                session.execute(sa.text("SELECT 1 / 0"))
+            with audit.disable(session):
+                session.rollback()
+                session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            rename(session, row_id, "b")
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
     def test_direct_writes_on_a_connection_from_get_bind(self, row_id):
         with db.engine.connect() as connection:
 
@@ -283,7 +298,24 @@ class TestExplicitBind:
             connection.commit()
         recorded = actors(row_id), actors(row_id, "user")
         cleanup_audited_row(User, row_id)
-        assert recorded == (["test_actor"], ["test_actor"])
+        # The other engine is a separate transaction, which gets no row.
+        assert recorded == (
+            ["test_actor" if bind == "connection" else None],
+            ["test_actor"],
+        )
+
+    def test_unchanged_object_on_a_read_only_engine(self, row_id):
+        with db.engine.begin() as connection:
+            connection.execute(sa.insert(Article.__table__).values(id=row_id, name="a"))
+        read_only = db.engine.execution_options(postgresql_readonly=True)
+        with Session(db.engine, binds={Article: read_only}) as session:
+            article = session.get_one(Article, row_id)
+            article.name = article.name
+            session.add(User(id=row_id, name="u"))
+            session.commit()
+        recorded = actors(row_id, "user")
+        cleanup_audited_row(User, row_id)
+        assert recorded == ["test_actor"]
 
     def test_mapper_bound_to_a_connection_of_the_default_bind(self, row_id):
         with (
@@ -291,20 +323,6 @@ class TestExplicitBind:
             Session(db.engine, binds={Article: connection}) as session,
         ):
             session.add(Article(id=row_id, name="a"))
-            session.commit()
-            connection.commit()
-        assert actors(row_id) == ["test_actor"]
-
-    @pytest.mark.parametrize("already_used", [True, False])
-    def test_connection_of_an_engine_with_other_options(self, row_id, already_used):
-        engine = db.engine.execution_options(isolation_level="SERIALIZABLE")
-        with engine.connect() as connection, Session(db.engine) as session:
-            if already_used:
-                assert session.get(Article, row_id) is None
-            session.execute(
-                sa.insert(Article).values(id=row_id, name="a"),
-                bind_arguments={"bind": connection},
-            )
             session.commit()
             connection.commit()
         assert actors(row_id) == ["test_actor"]
