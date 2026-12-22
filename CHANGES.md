@@ -6,7 +6,7 @@ release.
 ## Unreleased
 
 -   Correct the README: split the upgrade guide into separate checklists for 1.2.x and for versions before 1.2.0, which need opposite deploy and migration orders; make the quick start, Flask-Migrate setup, logging and `PGAggregate` examples work as written; document how to restore composite `row_key` order when rolling back; replace the JWT actor getter example, which failed writes outside a request; list the `Session.bulk_*` methods as unattributed; state that activity is recorded on flush and that `jsonb_diff()` reports removed keys only with `jsonb_subtract_verbose=True`; and document `actor_cls`, `client_address_getter`, `audit.func` and the separate `DocumentStaging` actor getter.
--   Warn in the README that autogenerate can propose dropping tables, including the audit tables, when `current_schema()` is not the schema they are in, and explain which `schema_name` and `default_schema` settings are safe there.
+-   Warn in the README that autogenerate can propose dropping tables, including the audit tables, with `include_schemas=True` when they are on the `search_path` but not in `current_schema()`, and explain which `schema_name` and `default_schema` settings are safe there.
 -   List 1.3.x as the supported release line in `SECURITY.md`.
 
 ## 1.3.0 (2026-12-22)
