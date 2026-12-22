@@ -14,7 +14,10 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Mapped, mapped_column
 
 from flask_postgresql_audit import Audit, PostgreSQLAudit
-from flask_postgresql_audit.alembic.tables import discard_audit_table_drops
+from flask_postgresql_audit.alembic.tables import (
+    discard_audit_table_drops,
+    discard_unchanged_foreign_keys,
+)
 from flask_postgresql_audit.extensions.alembic_utils import PGAggregate
 from flask_postgresql_audit.extensions.document_staging import (
     Docstatus,
@@ -445,17 +448,34 @@ class TestExplicitDefaultSchema:
         upgrade = project.revision("2").split("def downgrade")[0]
         assert upgrade.count("op.create_foreign_key(") == 1
 
-    def test_foreign_key_to_a_table_of_the_same_name_is_replaced(self, project):
-        name = "pga_activity_transaction_id_fkey"
+    @pytest.mark.parametrize(
+        ("existing_schema", "is_unchanged"), [(None, True), ("other", False)]
+    )
+    def test_only_a_foreign_key_to_the_same_table_is_unchanged(
+        self, project, existing_schema, is_unchanged
+    ):
+        """Alembic 1.18.0 cannot compare a foreign key to a table it did not reflect."""
         project.execute("CREATE SCHEMA other")
         project.execute("CREATE TABLE other.pga_transaction (id bigint PRIMARY KEY)")
-        project.execute(
-            f"ALTER TABLE pga_activity DROP CONSTRAINT {name}, "
-            f"ADD CONSTRAINT {name} FOREIGN KEY (transaction_id) "
-            "REFERENCES other.pga_transaction (id)"
+        drop, create = (
+            ops.CreateForeignKeyOp(
+                "pga_activity_transaction_id_fkey",
+                "pga_activity",
+                "pga_transaction",
+                ["transaction_id"],
+                ["id"],
+                referent_schema=schema,
+            )
+            for schema in (existing_schema, "public")
         )
-        upgrade = project.revision("2").split("def downgrade")[0]
-        assert upgrade.count("op.create_foreign_key(") == 1
+        table_ops = ops.ModifyTableOps("pga_activity", [drop.reverse(), create])
+        upgrade_ops = ops.UpgradeOps([table_ops])
+        with project.db.engine.connect() as connection:
+            discard_unchanged_foreign_keys(
+                connection, upgrade_ops, [project.audit.Activity.__table__]
+            )
+        assert upgrade_ops.is_empty() is is_unchanged
+        assert len(table_ops.ops) == (0 if is_unchanged else 2)
 
 
 def dropped_tables(source: str) -> set[str]:
