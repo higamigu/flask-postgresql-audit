@@ -250,9 +250,26 @@ a dedicated schema that is not on the `search_path`, such as `schema_name="audit
 Old `public.*` audit functions are not removed automatically when the default schema
 changes.
 
-Alembic must also be told to track schemas other than the default one. Set
-`include_schemas=True` in `env.py`, next to the `reorder_migration_ops` setup
-shown in [Configure Alembic](#2-configure-alembic).
+With a custom `schema_name`, Alembic must also be told to track schemas other than the
+default one. Set `include_schemas=True` in `env.py`, next to the
+`reorder_migration_ops` setup shown in [Configure Alembic](#2-configure-alembic).
+
+**Check generated migrations for unexpected `op.drop_table()` calls** if your tables are
+on the `search_path` but not in `current_schema()`, for example in `public` with
+`search_path = app, public`. With `include_schemas=True`, Alembic then sees each of
+them twice, once with and once without a schema, and proposes dropping the one that no
+model matches. That is the real table. This also affects the audit tables if
+`schema_name` is not set, and giving the models an explicit schema does not help. Leave
+such models without a schema and limit the schemas Alembic compares:
+
+```python
+def include_name(name, type_, parent_names):
+    if type_ == "schema":
+        return name in (None, "audit")  # None: tables found through search_path
+    return True
+
+conf_args["include_name"] = include_name
+```
 
 ## Custom Actor ID getter
 By default, the actor is `flask_login.current_user.id` when Flask-Login is
@@ -513,7 +530,9 @@ Deploy the package first, then migrate. 1.2.x code uses
     -   if the connection's `current_schema()` is not `public`, pass
         `default_schema="public"`. 1.2.x assumed `public` for models without an
         explicit schema, so this keeps their triggers and lookups there, along with
-        the audit functions if you do not set `schema_name`.
+        the audit functions if you do not set `schema_name`. Read the warning about
+        `include_schemas=True` in [Different Schema](#different-schema) before
+        generating a migration.
 2.  Grant the application database role `UPDATE`, `INSERT` and `SELECT` on
     `pga_transaction`.
 3.  Deploy 1.3.0 to **every** application instance.
@@ -726,10 +745,10 @@ After running it, treat your next upgrade like the first one: record the highest
 
 If you skip it, record the highest `pga_activity.id` after the downgrade and before
 resuming writes. When you upgrade again later, record the highest ID as before and
-add `AND activity.id > <ID recorded after the downgrade>` to the first statement. Without that lower bound it
-would scramble the rows that are still in column-name order. If you never ran the
-first statement, also run it once for the rows from before the original upgrade
-migration, using that migration's recorded ID as the upper bound.
+add `AND activity.id > <ID recorded after the downgrade>` to the first statement.
+Without that lower bound it would scramble the rows that are still in column-name
+order. If you never ran the first statement, also run it once for the rows from before
+the original upgrade migration, using that migration's recorded ID as the upper bound.
 
 ```sql
 BEGIN;
