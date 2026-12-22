@@ -171,6 +171,27 @@ class TestReorderMigrationOps:
             DropOp,
         ]
 
+    def test_create_activity_privilege_op_follows_audit_function(self):
+        from flask_postgresql_audit.alembic import entities
+        from flask_postgresql_audit.alembic.privileges import (
+            RevokeCreateActivityExecuteOp,
+        )
+
+        function = entities.create_activity_factory(
+            schema_name="public",
+            schema_prefix="public.",
+            jsonb_subtract_join_type="LEFT",
+        )
+        privilege = RevokeCreateActivityExecuteOp("public")
+        directive = _reorder(
+            upgrade=[privilege, CreateOp(function)],
+        )
+
+        assert [type(op) for op in directive.upgrade_ops.ops] == [
+            CreateOp,
+            RevokeCreateActivityExecuteOp,
+        ]
+
 
 class TestSchemaDrop:
     def test_drop_schema_does_not_cascade(self):

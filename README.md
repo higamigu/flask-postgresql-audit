@@ -486,14 +486,24 @@ Single-column keys are unchanged by this reordering. Alternatively, query
 historical rows without the key lookup.
 
 Starting with 1.3.0, `create_activity()` uses
-`SET search_path = pg_catalog, pg_temp` and `get_pk_values()` schema-qualifies
-`pg_catalog.pg_index` and `pg_catalog.pg_attribute`. Upgrading the Python package
-alone does not update already-deployed database functions: regenerate and apply
-migrations after upgrading. `ALTER FUNCTION <audit_schema>.create_activity() SET
-search_path = pg_catalog, pg_temp;` updates only `create_activity()`'s search
-path immediately; it is sufficient to mitigate the `SECURITY DEFINER` search-path
-issue, while migrations are still needed to update `get_pk_values()` and other
-1.3.0 function changes.
+`SET search_path = pg_catalog, pg_temp`, `get_pk_values()` schema-qualifies
+`pg_catalog.pg_index` and `pg_catalog.pg_attribute`, and generated migrations
+revoke `EXECUTE` on `create_activity()` from `PUBLIC` so only the function owner
+can attach it as a trigger (existing triggers on audited tables keep working for
+normal DML roles). Upgrading the Python package alone does not update
+already-deployed database functions or privileges: regenerate and apply
+migrations after upgrading. To remediate immediately without waiting for a
+migration, run as the function owner:
+
+```sql
+ALTER FUNCTION <audit_schema>.create_activity() SET search_path = pg_catalog, pg_temp;
+REVOKE EXECUTE ON FUNCTION <audit_schema>.create_activity() FROM PUBLIC;
+```
+
+The `ALTER FUNCTION` statement updates only `create_activity()`'s search path;
+the `REVOKE` limits trigger attachment, while migrations are still needed to
+update `get_pk_values()` and other 1.3.0 function changes. Downgrading the
+migration keeps `EXECUTE` revoked from `PUBLIC`.
 
 Starting with 1.3.0, placeholder `pga_transaction` rows for Core/database-client
 writes and database-level cascades are created by an updated `create_activity()`
