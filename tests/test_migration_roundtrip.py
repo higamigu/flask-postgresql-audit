@@ -481,21 +481,56 @@ class TestExplicitDefaultSchema:
         wanted = {"referent_schema": "public", "initially": "DEFERRED"}
         assert self.is_discarded(project, existing, wanted) is is_unchanged
 
+    @pytest.mark.parametrize(
+        "changed",
+        [
+            {"onupdate": "CASCADE"},
+            {"ondelete": "CASCADE"},
+            {"local_cols": ["id"]},
+            {"remote_cols": ["native_transaction_id"]},
+        ],
+        ids=lambda changed: next(iter(changed)),
+    )
+    def test_a_changed_foreign_key_is_replaced(self, project, changed):
+        wanted = {"referent_schema": "public"}
+        assert self.is_discarded(project, {}, wanted)
+        assert not self.is_discarded(project, changed, wanted)
+
+    @pytest.mark.parametrize(
+        ("table_name", "schema"), [("article", None), ("pga_activity", "other")]
+    )
+    def test_foreign_keys_of_other_tables_are_left_alone(
+        self, project, table_name, schema
+    ):
+        project.execute("CREATE SCHEMA other")
+        name = f"{schema}.{table_name}" if schema else table_name
+        project.execute(f"CREATE TABLE {name} (transaction_id bigint)")
+        wanted = {"referent_schema": "public"}
+        assert not self.is_discarded(project, {}, wanted, table_name, schema)
+
     @staticmethod
-    def is_discarded(project, existing: dict, wanted: dict) -> bool:
+    def is_discarded(
+        project,
+        existing: dict,
+        wanted: dict,
+        table_name: str = "pga_activity",
+        schema: str | None = None,
+    ) -> bool:
         """Whether replacing the `existing` foreign key by `wanted` is discarded."""
+        columns = {"local_cols": ["transaction_id"], "remote_cols": ["id"]}
         drop, create = (
             ops.CreateForeignKeyOp(
-                "pga_activity_transaction_id_fkey",
-                "pga_activity",
+                f"{table_name}_transaction_id_fkey",
+                table_name,
                 "pga_transaction",
-                ["transaction_id"],
-                ["id"],
-                **options,
+                source_schema=schema,
+                **{**columns, **options},
             )
             for options in (existing, wanted)
         )
-        table_ops = ops.ModifyTableOps("pga_activity", [drop.reverse(), create])
+        table_ops = ops.ModifyTableOps(
+            table_name, [drop.reverse(), create], schema=schema
+        )
         upgrade_ops = ops.UpgradeOps([table_ops])
         with project.db.engine.connect() as connection:
             discard_unchanged_foreign_keys(
