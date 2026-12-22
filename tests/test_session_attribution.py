@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy import event
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from flask_postgresql_audit.core import _is_dml_statement
@@ -124,6 +125,38 @@ class TestDisable:
             session.commit()
             connection.commit()
         assert actors(row_id) == ["test_actor"]
+
+    @pytest.mark.parametrize("nested", [1, 2])
+    def test_savepoint_rolled_back_after_the_block(self, row_id, nested):
+        with Session(db.engine) as session:
+            session.add(Article(id=row_id, name="a"))
+            session.flush()
+            with audit.disable(session):
+                savepoint = session.begin_nested()
+                for _ in range(nested - 1):
+                    session.begin_nested()
+                rename(session, row_id, "b")
+            savepoint.rollback()
+            rename(session, row_id, "c")
+            session.commit()
+        assert actors(row_id) == ["test_actor", "test_actor"]
+
+    def test_savepoint_rollback_sends_nothing_unless_disabled(self, row_id):
+        statements = []
+
+        def record(conn, cursor, statement, *_):
+            statements.append(statement)
+
+        event.listen(db.engine, "before_cursor_execute", record)
+        try:
+            with Session(db.engine) as session:
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+                session.begin_nested().rollback()
+                session.rollback()
+        finally:
+            event.remove(db.engine, "before_cursor_execute", record)
+        assert not [s for s in statements if "enable_audit" in s and "SET" in s]
 
 
 class TestExplicitBind:
