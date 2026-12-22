@@ -31,10 +31,17 @@ def _load_check_dist():
     return module
 
 
-def _build_dist(directory: Path, *, skip: tuple[str, ...] = (), typed: bool = True):
+def _build_dist(
+    directory: Path,
+    *,
+    skip: tuple[str, ...] = (),
+    typed: bool = True,
+    add: tuple[str, ...] = (),
+):
     check_dist = _load_check_dist()
     version = check_dist.package_version()
     files = {name: b"" for name in check_dist.package_files() if name not in skip}
+    assert files
     metadata = f"Name: x\nVersion: {version}\nRequires-Python: >=3.11\n"
     if typed:
         metadata += "Classifier: Typing :: Typed\n"
@@ -48,7 +55,7 @@ def _build_dist(directory: Path, *, skip: tuple[str, ...] = (), typed: bool = Tr
         name: metadata.encode()
         for name in check_dist.REQUIRED_SDIST_FILES
         if name not in skip
-    }
+    } | {name: b"" for name in add}
     with tarfile.open(directory / "x.tar.gz", "w:gz") as sdist:
         for name, body in (files | extra).items():
             info = tarfile.TarInfo(f"x-1/{name}")
@@ -71,6 +78,15 @@ def test_check_dist_reports_missing_files(tmp_path):
         "sdist is missing CHANGES.md",
         f"sdist is missing {marker}",
         f"sdist is missing {template}",
+    ]
+
+
+def test_check_dist_reports_unexpected_sdist_files(tmp_path):
+    expected = ("pyproject.toml", ".gitignore", "tests/conftest.py")
+    stray = ("scripts/check_dist.py", "tests/local_credentials.json")
+
+    assert _build_dist(tmp_path, add=expected + stray) == [
+        f"sdist has unexpected {name}" for name in stray
     ]
 
 
