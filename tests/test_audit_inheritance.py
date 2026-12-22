@@ -2,9 +2,12 @@
 
 import pytest
 import sqlalchemy as sa
+from flask import Flask
+from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import orm
 
-from tests.app import JtiChild, JtiParent, db
+from flask_postgresql_audit import PostgreSQLAudit
+from tests.app import JtiChild, JtiParent, audit, db
 
 
 @pytest.mark.usefixtures("test_client")
@@ -33,3 +36,18 @@ class TestDeferredProperties:
             {"relid": child.__dict__["__audit_relid__"]},
         )
         assert table in ("jti_parent", "jti_child")
+
+
+def test_init_app_keeps_auditing_switched_off():
+    app = Flask(__name__)
+    app.config["SQLALCHEMY_DATABASE_URI"] = db.engine.url
+    local_db = SQLAlchemy()
+    local_db.init_app(app)
+    local_audit = PostgreSQLAudit()
+    audit.pg_audit_enabled = False
+    try:
+        local_audit.init_app(app, local_db)
+        assert audit.pg_audit_enabled is False
+    finally:
+        audit.pg_audit_enabled = True
+        local_audit.remove_listeners()
