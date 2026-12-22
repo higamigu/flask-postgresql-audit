@@ -1,6 +1,13 @@
 from pathlib import Path
 
+import pytest
+
 import flask_postgresql_audit
+
+
+@pytest.fixture(autouse=True)
+def join_transaction_mode():
+    yield
 
 
 def test_py_typed_marker_is_installed():
