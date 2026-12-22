@@ -262,7 +262,10 @@ class TestExcludedProperties:
 
 @pytest.mark.usefixtures("test_client")
 class TestJoinedTables:
-    def test_fetch_activity_with_another_key_name_on_every_level(self, tmp_path):
+    @pytest.mark.parametrize(
+        ("middle_key", "bottom_key"), [("middle_id", "bottom_id"), ("id", "id")]
+    )
+    def test_fetch_activity_with_three_levels(self, tmp_path, middle_key, bottom_key):
         with migration_project(tmp_path / "migrations") as project:
 
             class Top(project.db.Model, Audit):  # ty: ignore[unsupported-base]
@@ -271,14 +274,16 @@ class TestJoinedTables:
 
             class Middle(Top):
                 __tablename__ = "middle"
-                middle_id: Mapped[int] = mapped_column(
-                    sa.ForeignKey("top.id"), primary_key=True
+                locals()[middle_key] = mapped_column(
+                    sa.Integer, sa.ForeignKey("top.id"), primary_key=True
                 )
 
             class Bottom(Middle):
                 __tablename__ = "bottom"
-                bottom_id: Mapped[int] = mapped_column(
-                    sa.ForeignKey("middle.middle_id"), primary_key=True
+                locals()[bottom_key] = mapped_column(
+                    sa.Integer,
+                    sa.ForeignKey(f"middle.{middle_key}"),
+                    primary_key=True,
                 )
 
             project.init_audit()
