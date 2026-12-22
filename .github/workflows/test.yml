@@ -127,9 +127,18 @@ jobs:
           - name: "Lowest declared dependencies / Python 3.12 / PostgreSQL 18"
             python: "3.12"
             install: lowest
+            driver: psycopg
+            schema: ""
+          - name: "Lowest declared dependencies (psycopg2) / Python 3.12 / PostgreSQL 18 / audit schema"
+            python: "3.12"
+            install: lowest-psycopg2
+            driver: psycopg2
+            schema: audit
           - name: "Latest SQLAlchemy 2.0.x / Python 3.12 / PostgreSQL 18"
             python: "3.12"
             install: sqlalchemy-2.0
+            driver: psycopg
+            schema: ""
     steps:
       - uses: actions/checkout@v7
 
@@ -139,10 +148,16 @@ jobs:
 
       - uses: astral-sh/setup-uv@v10.4.2
 
+      - name: Install libpq for psycopg2
+        if: matrix.install == 'lowest-psycopg2'
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev
+
       - name: Install dependencies
         run: |
           if [ "${{ matrix.install }}" = "lowest" ]; then
             uv pip install --system --resolution lowest-direct -e . "pytest>=8.4.2"
+          elif [ "${{ matrix.install }}" = "lowest-psycopg2" ]; then
+            uv pip install --system --resolution lowest-direct -e ".[psycopg2]" "pytest>=8.4.2"
           else
             uv pip install --system -e . "pytest>=8.4.2" "sqlalchemy>=2.0.45,<2.1"
           fi
@@ -153,4 +168,6 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
           POSTGRES_PORT: 5432
+          POSTGRES_DRIVER: ${{ matrix.driver }}
+          SCHEMA_NAME: ${{ matrix.schema }}
         run: pytest tests -q
