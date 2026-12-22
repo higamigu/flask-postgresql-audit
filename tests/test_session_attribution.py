@@ -2,6 +2,7 @@
 
 import itertools
 import logging
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -61,6 +62,11 @@ def actors(row_id: int, table_name: str = "article") -> list[str | None]:
                 .order_by(activity.c.id)
             )
         )
+
+
+def transaction_ids() -> set[int]:
+    with db.engine.connect() as connection:
+        return set(connection.scalars(sa.select(audit.Transaction.__table__.c.id)))
 
 
 def rename(session: Session, row_id: int, name: str) -> None:
@@ -361,13 +367,8 @@ class TestAutocommit:
         caplog.set_level(logging.WARNING, logger="flask_postgresql_audit.core")
         return caplog
 
-    @staticmethod
-    def transaction_ids() -> set[int]:
-        with db.engine.connect() as connection:
-            return set(connection.scalars(sa.select(audit.Transaction.__table__.c.id)))
-
     def test_only_the_row_of_the_activity_is_written(self, row_id, new_session):
-        before = self.transaction_ids()
+        before = transaction_ids()
         with new_session() as session:
             session.add(Article(id=row_id, name="a"))
             session.commit()
@@ -383,7 +384,7 @@ class TestAutocommit:
                 )
             ).all()
         assert len(used) == 2
-        assert self.transaction_ids() - before == set(used)
+        assert transaction_ids() - before == set(used)
         assert actors(row_id) == [None, None]
 
     def test_warns_once_per_database(self, row_id, new_session, messages):
@@ -401,6 +402,15 @@ class TestAutocommit:
             rename(session, row_id, "b")
             session.commit()
         assert actors(row_id) == [None, "test_actor"]
+
+    def test_driver_without_a_transaction_status_is_not_skipped(self, messages):
+        """Drivers such as pg8000 do not tell whether BEGIN was sent."""
+        connection: Any = SimpleNamespace(
+            connection=SimpleNamespace(autocommit=True, dbapi_connection=object()),
+            engine=db.engine,
+        )
+        assert audit._is_autocommit(connection) is False
+        assert "AUTOCOMMIT" not in messages.text
 
     @pytest.mark.parametrize("begin", ["event", "statement"])
     def test_explicit_transaction_keeps_the_actor(self, row_id, messages, begin):
@@ -456,6 +466,24 @@ class TestRoutingByClause:
         writes = 4 if Insert in routed else 3
         assert actors(row_id) == ["test_actor"] * writes
         assert follower not in audit._verified_binds
+
+    def test_bulk_dml_uses_the_bind_of_the_mapper(self, row_id):
+        """SQLAlchemy ignores the clause for these, so they go to the other engine."""
+        other = sa.create_engine(db.engine.url)
+
+        class RoutingSession(Session):
+            def get_bind(self, mapper=None, clause=None, **kwargs):
+                return db.engine if isinstance(clause, (Insert, Update)) else other
+
+        before = transaction_ids()
+        with RoutingSession() as session:
+            session.execute(sa.insert(Article), [{"id": row_id, "name": "a"}])
+            session.commit()
+            session.execute(sa.update(Article), [{"id": row_id, "name": "b"}])
+            session.commit()
+        other.dispose()
+        assert actors(row_id) == ["test_actor"] * 2
+        assert len(transaction_ids() - before) == 2
 
     def test_text_routed_to_the_leader_keeps_the_actor(self, row_id, follower):
         class RoutingSession(Session):
