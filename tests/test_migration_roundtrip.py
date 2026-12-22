@@ -457,6 +457,33 @@ class TestExplicitDefaultSchema:
         """Alembic 1.18.0 cannot compare a foreign key to a table it did not reflect."""
         project.execute("CREATE SCHEMA other")
         project.execute("CREATE TABLE other.pga_transaction (id bigint PRIMARY KEY)")
+        assert (
+            self.is_discarded(
+                project,
+                {"referent_schema": existing_schema},
+                {"referent_schema": "public"},
+            )
+            is is_unchanged
+        )
+
+    @pytest.mark.parametrize(
+        ("existing", "is_unchanged"),
+        [
+            ({"deferrable": True, "initially": "DEFERRED"}, True),
+            ({"deferrable": True}, False),
+            ({}, False),
+        ],
+    )
+    def test_initially_deferred_implies_deferrable(
+        self, project, existing, is_unchanged
+    ):
+        """PostgreSQL reports DEFERRABLE even if the metadata leaves it out."""
+        wanted = {"referent_schema": "public", "initially": "DEFERRED"}
+        assert self.is_discarded(project, existing, wanted) is is_unchanged
+
+    @staticmethod
+    def is_discarded(project, existing: dict, wanted: dict) -> bool:
+        """Whether replacing the `existing` foreign key by `wanted` is discarded."""
         drop, create = (
             ops.CreateForeignKeyOp(
                 "pga_activity_transaction_id_fkey",
@@ -464,9 +491,9 @@ class TestExplicitDefaultSchema:
                 "pga_transaction",
                 ["transaction_id"],
                 ["id"],
-                referent_schema=schema,
+                **options,
             )
-            for schema in (existing_schema, "public")
+            for options in (existing, wanted)
         )
         table_ops = ops.ModifyTableOps("pga_activity", [drop.reverse(), create])
         upgrade_ops = ops.UpgradeOps([table_ops])
@@ -474,8 +501,8 @@ class TestExplicitDefaultSchema:
             discard_unchanged_foreign_keys(
                 connection, upgrade_ops, [project.audit.Activity.__table__]
             )
-        assert upgrade_ops.is_empty() is is_unchanged
-        assert len(table_ops.ops) == (0 if is_unchanged else 2)
+        assert len(table_ops.ops) in (0, 2)
+        return upgrade_ops.is_empty()
 
 
 def dropped_tables(source: str) -> set[str]:
