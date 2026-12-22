@@ -171,16 +171,16 @@ def compare_audit_schema(
         ):
             upgrade_ops.ops.append(constraint_op)
 
-        if privilege_op := public_execute_revoke_op(
-            connection, audit.context["schema_name"]
-        ):
-            upgrade_ops.ops.append(privilege_op)
-
         blind_cache = {}
         for ent in audit.pg_audit_entities:
             if op := get_blind_migration_op(ent, connection, blind_cache):
                 _hide_registry_entity(ent)
                 upgrade_ops.ops.append(op)
+
+        if privilege_op := public_execute_revoke_op(
+            connection, audit.context["schema_name"]
+        ):
+            upgrade_ops.ops.append(privilege_op)
 
 
 def _is_audit_entity(target: object) -> bool:
@@ -198,8 +198,8 @@ def _operation_bucket(op: ops.MigrateOperation) -> int:
 
     Both upgrade and downgrade operation lists are ordered the same way:
     schema creation, trigger drops, table and other schema operations,
-    audit function creation/replacement, audit trigger creation/replacement,
-    audit function drops, schema drops.
+    audit function creation/replacement, create_activity() privilege revocation
+    and audit trigger creation/replacement, audit function drops, schema drops.
     """
     if isinstance(op, SchemaCreate):
         return 0
@@ -291,7 +291,8 @@ def reorder_migration_ops(context, revision, directives: list[MigrationScript]):
     1. Schema creation
     2. Trigger drops, before their tables are dropped
     3. Table, index, constraint and unrelated entity operations
-    4. Audit functions, then audit triggers
+    4. Audit functions, create_activity() privilege revocation, then audit
+       triggers
     5. Audit function drops
     6. Schema drops
 
