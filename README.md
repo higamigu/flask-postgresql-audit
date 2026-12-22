@@ -759,10 +759,10 @@ Not every row can be converted safely:
     `with_function_change=True` warns about them.
 -   Rows without recorded key values, because the key columns are excluded from auditing
     or were renamed, are assumed to have the old order that the current column positions
-    give. This is wrong if a key column was dropped and added again since, or if you rolled
-    back from 1.3.0 before and left rows in the new order. In these cases, remove the calls
-    and convert only the rows that need it, by passing `min_id` and `max_id` as described
-    below.
+    give. This scrambles rows if you rolled back from 1.3.0 before and left some in the new
+    order, or if a key column was dropped and added again since. In both cases, remove the
+    calls and follow [Converting rows later](#converting-rows-later), which explains how to
+    leave those rows out.
 
 #### Converting rows later
 
@@ -797,6 +797,17 @@ in UTC, with the time the migration was applied. With `max_id`, run the call **e
 once** per table, because it reorders every row up to that ID that it cannot recognize.
 The ID is different in every database, so do not use it for another one.
 
+If your table has such rows, `max_id` alone is not enough in two cases. Both IDs are
+inclusive:
+
+-   **You rolled back from 1.3.0 before and left rows in the new order.** Use two calls that
+    leave those rows out: one with `max_id` set to the last ID before them, and one with
+    `min_id` set to the first ID after them, and `max_id` as above. Run each exactly once.
+-   **A key column was dropped and added again.** The operation cannot convert rows written
+    before that, because it only knows the current column positions. Also pass `min_id`, set
+    to the first ID written after the column was added again, so that the older rows are left
+    alone. `fetch_activity()` finds them only if they happen to have the new order.
+
 If you may still roll back, also edit the migration that replaced `get_pk_values()`, even
 though it is already applied. Import `flask_postgresql_audit.alembic` in it, and add a call
 for each table directly before the `op.replace_entity()` call for `get_pk_values()`, in
@@ -829,9 +840,10 @@ def downgrade():
 If you passed `max_id` above, make two more changes. Otherwise a rollback scrambles rows
 that cannot be recognized:
 
--   Add `min_id`, set to that ID plus one, to both of these calls.
--   In the separate migration, replace `pass` in `downgrade()` with the call from its
-    `upgrade()`, and add `order="position"`.
+-   Add `min_id`, set to the highest ID from before the replacement plus one, to both of
+    these calls.
+-   In the separate migration, replace `pass` in `downgrade()` with the calls from its
+    `upgrade()`, and add `order="position"` to each.
 
 ## Extensions
 
