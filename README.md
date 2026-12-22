@@ -433,12 +433,21 @@ migration keep their old `row_key` order and will not match
 `fetch_activity(instance)` lookups for composite keys.
 
 Before applying the migration, record the highest `pga_activity.id` that exists.
-Historical keys can be reordered from the primary-key catalog because their old
-order is `pg_attribute.attnum` order; this works even when a key column is
-excluded from `old_data`/`changed_data`. Update only rows up to that recorded ID
-so a second run cannot scramble keys already written in column-name order:
+Do this during a write freeze or maintenance window (or read it in the same
+transaction that replaces `get_pk_values()`), because rows written after the
+recorded ID but before the migration commits still use the old order and are
+excluded from the update below. Historical keys can be reordered from the
+primary-key catalog because their old order is `pg_attribute.attnum` order; this
+works even when a key column is excluded from `old_data`/`changed_data`. Update
+only rows up to that recorded ID so rows written in column-name order after the
+migration are left alone. The statement is **not idempotent**: each run reorders
+the keys again, so run it exactly once per table inside a transaction
+(`BEGIN ... COMMIT`). If it fails, make sure the transaction rolled back before
+running it again.
 
 ```sql
+BEGIN;
+
 WITH pk AS (
     SELECT array_agg(a.attname ORDER BY a.attnum) AS old_order,
            array_agg(a.attname ORDER BY a.attname) AS new_order
@@ -468,6 +477,8 @@ SET row_key = reordered.row_key
 FROM reordered
 WHERE activity.id = reordered.id
   AND activity.row_key IS DISTINCT FROM reordered.row_key;
+
+COMMIT;
 ```
 
 Replace `public.pga_activity`, the schema/table names, and `12345` for each
