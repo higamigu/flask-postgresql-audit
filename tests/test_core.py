@@ -948,6 +948,93 @@ class TestRawAndCascadeAttribution:
             cleanup_audited_row(NullifyChild, nullify_id)
 
 
+class TestUpdateTriggerMatching:
+    def test_multi_row_update_pairs_rows_by_primary_key(self):
+        first_id = 990001
+        second_id = 990002
+        try:
+            with Session(db.engine) as session:
+                session.add_all(
+                    [
+                        Article(id=first_id, name="one"),
+                        Article(id=second_id, name="two"),
+                    ]
+                )
+                session.commit()
+                session.execute(
+                    sa.text(
+                        "UPDATE article SET name = CASE "
+                        "WHEN id = :first_id THEN 'changed' ELSE name END "
+                        "WHERE id IN (:first_id, :second_id)"
+                    ),
+                    {"first_id": first_id, "second_id": second_id},
+                )
+                session.commit()
+
+            with Session(db.engine) as session:
+                activities = session.scalars(
+                    sa.select(audit.Activity).where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.verb == "update",
+                    )
+                ).all()
+                by_key = {tuple(activity.row_key): activity for activity in activities}
+                assert set(by_key) == {(str(first_id),)}
+                first = by_key[(str(first_id),)]
+                assert first.old_data["name"] == "one"
+                assert first.changed_data == {"name": "changed"}
+        finally:
+            cleanup_audited_row(Article, first_id)
+            cleanup_audited_row(Article, second_id)
+
+    def test_primary_key_update_records_delete_and_insert(self):
+        old_id = 990003
+        new_id = 990013
+        try:
+            with Session(db.engine) as session:
+                session.add(Article(id=old_id, name="before"))
+                session.commit()
+                session.execute(
+                    sa.text(
+                        "UPDATE article SET id = :new_id, name = 'after' "
+                        "WHERE id = :old_id"
+                    ),
+                    {"old_id": old_id, "new_id": new_id},
+                )
+                session.commit()
+
+            with Session(db.engine) as session:
+                old_activities = session.scalars(
+                    sa.select(audit.Activity)
+                    .where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key == [str(old_id)],
+                    )
+                    .order_by(audit.Activity.id)
+                ).all()
+                assert [activity.verb for activity in old_activities] == [
+                    "insert",
+                    "delete",
+                ]
+                assert old_activities[-1].old_data["id"] == old_id
+                assert old_activities[-1].old_data["name"] == "before"
+                assert old_activities[-1].changed_data == {}
+
+                new_activity = session.scalars(
+                    sa.select(audit.Activity).where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key == [str(new_id)],
+                    )
+                ).one()
+                assert new_activity.verb == "insert"
+                assert new_activity.old_data == {}
+                assert new_activity.changed_data["id"] == new_id
+                assert new_activity.changed_data["name"] == "after"
+        finally:
+            cleanup_audited_row(Article, old_id)
+            cleanup_audited_row(Article, new_id)
+
+
 class TestNewRowsWithoutTrackedChanges:
     def test_server_default_only_row_gets_transaction(self, audit_getters):
         with Session(db.engine) as session:
@@ -1684,7 +1771,8 @@ class TestJsonbSubtractVerboseOption:
         assert context["jsonb_subtract_join_type"] == "FULL"
         definition = entities.create_activity_factory(**context).definition
         assert "jsonb_subtract(" not in definition
-        assert "OUTER JOIN" not in definition
+        assert "jsonb_diff(" not in definition
+        assert "jsonb_typeof" not in definition
 
     def test_false_does_not_enable_full_outer_join(self):
         assert "jsonb_subtract_join_type" not in PostgreSQLAudit().context

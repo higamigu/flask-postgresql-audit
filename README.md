@@ -287,7 +287,10 @@ parent class because each table's trigger uses the class that owns that table.
 For `update` activities, `changed_data` contains the full new value of every
 changed top-level column. Nested JSONB objects are not recursively diffed, so
 removed nested keys are included in the new column value. Use `jsonb_diff()` if
-you need a recursive nested diff at query time.
+you need a recursive nested diff at query time. Rows are correlated between the
+old and new transition tables by primary key; an `UPDATE` that changes a
+primary key is recorded as a `delete` activity for the old row and an `insert`
+activity for the new row.
 
 ### Recording removed JSONB keys
 
