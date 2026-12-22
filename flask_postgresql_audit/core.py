@@ -911,6 +911,14 @@ def _row_key_expression(
         # primary key columns across joined-table inheritance.
         for equivalent in mapper._equivalent_columns.get(base_column, ()):
             value_by_column[equivalent] = value
+    # With more than two levels, a key may refer to the root only through others.
+    pending = list(value_by_column)
+    while pending:
+        column = pending.pop()
+        for equivalent in mapper._equivalent_columns.get(column, ()):
+            if equivalent not in value_by_column:
+                value_by_column[equivalent] = value_by_column[column]
+                pending.append(equivalent)
     local_pk_columns = sorted(
         (column for column in mapper.local_table.c if column.primary_key),
         key=lambda column: _stored_name(column.name),
