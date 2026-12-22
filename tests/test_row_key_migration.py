@@ -4,6 +4,8 @@ import contextlib
 import json
 import logging
 import re
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Generator
@@ -25,6 +27,7 @@ from flask_postgresql_audit.alembic.row_key import (
     add_row_key_reordering,
 )
 from tests.migration_project import MigrationProject, migration_project
+from tests.utils import REPO_ROOT
 
 pytestmark = pytest.mark.usefixtures("test_client")
 
@@ -105,10 +108,35 @@ def reorder(project: MigrationProject, **options) -> None:
 
 
 @pytest.fixture
-def warnings(caplog, monkeypatch) -> pytest.LogCaptureFixture:
-    monkeypatch.setattr(row_key.logger, "disabled", False)
+def warnings(caplog) -> pytest.LogCaptureFixture:
     caplog.set_level(logging.WARNING, logger=row_key.logger.name)
     return caplog
+
+
+def test_warnings_survive_the_logging_setup_of_alembic(tmp_path):
+    """env.py calls fileConfig(), which disables loggers that already exist."""
+    config = tmp_path / "alembic.ini"
+    config.write_text(
+        "[loggers]\nkeys = root,alembic\n"
+        "[handlers]\nkeys = console\n"
+        "[formatters]\nkeys =\n"
+        "[logger_root]\nlevel = WARNING\nhandlers = console\n"
+        "[logger_alembic]\nlevel = INFO\nhandlers =\nqualname = alembic\n"
+        "[handler_console]\nclass = StreamHandler\nargs = (sys.stderr,)\n"
+    )
+    script = (
+        "import sys; from logging.config import fileConfig\n"
+        "from flask_postgresql_audit.alembic.row_key import logger\n"
+        "fileConfig(sys.argv[1]); logger.warning('visible')"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(config)],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=REPO_ROOT,
+    )
+    assert "visible" in result.stderr
 
 
 class TestReorderOperation:

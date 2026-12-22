@@ -34,7 +34,8 @@ if t.TYPE_CHECKING:
     from alembic.autogenerate.api import AutogenContext
     from alembic_utils.replaceable_entity import ReplaceableEntity
 
-logger = logging.getLogger("pg_audit.row_key")
+# Below "alembic", because the usual env.py disables other loggers that exist already.
+logger = logging.getLogger("alembic.pg_audit.row_key")
 
 Order = t.Literal["name", "position"]
 
