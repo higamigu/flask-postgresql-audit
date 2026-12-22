@@ -32,6 +32,8 @@ release.
 -   Configure `DocumentStaging` revision columns and foreign keys from a global mapper instrumentation listener so SQLAlchemy 2.0 `DeclarativeBase` and `SQLAlchemy(model_class=Base)` models work.
 -   Fix `DocumentStaging` unflushed transitions, self-referential FK ambiguity and naive UTC timestamp handling: guard missing `docstatus` defaults in `bump()`/`revise()`/`delete()`, disambiguate `foreign_keys` and `back_populates` on revision relationships, keep naive timestamp columns and write naive UTC from Python defaults/listener, and stamp created plus initial submitted/cancelled fields for non-DRAFT inserts; also fix annotations and remove unused `__unique_docstatus__`. Existing rows written with a non-UTC session `TimeZone` are not converted; new rows use naive UTC. Deleting an unflushed revision clears the parent revision link and cancels the parent without a session warning.
 -   Deleting a revision re-stamps the parent document's `cancelled_by` and `cancelled_on` fields with the deletion actor and time.
+-   Add the missing `from sqlalchemy import desc, select` import to the README usage example.
+-   Add the PEP 561 `flask_postgresql_audit/py.typed` marker so downstream type checkers use the package's inline annotations.
 
 ## 1.2.3 (2026-12-21)
 
