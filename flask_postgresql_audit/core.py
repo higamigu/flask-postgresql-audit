@@ -263,7 +263,16 @@ def _audit_properties_for(
     relid = _AuditSchemaFunction(
         "get_table_relid", class_, sa.literal(_qualified_table_name(table))
     )
-    jsonb = sa.func.to_jsonb(table.table_valued())
+    # get_pk_values() reads only the primary key. Passing plain columns instead of the
+    # whole row lets SQLAlchemy adapt them to joins, aliases and subqueries.
+    key_columns = [column for column in table.c if column.primary_key]
+    jsonb = sa.func.jsonb_build_object(
+        *(
+            argument
+            for column in key_columns
+            for argument in (sa.cast(sa.literal(column.name), sa.Text), column)
+        )
+    )
     rowkey = _AuditSchemaFunction("get_pk_values", class_, relid, jsonb)
     return {
         "__audit_relid__": orm.column_property(relid, deferred=True, group="__audit__"),
