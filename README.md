@@ -371,11 +371,12 @@ For bulk writes that need an actor, use
     and so do all activities in that transaction.
 -   Database-level `ON DELETE CASCADE` and `SET NULL` changes on audited child
     tables follow the same rules.
--   A `pga_transaction` row is created before writes to audited tables, and before ORM
-    deletes of objects with a relationship to an audited model. It stays unused if they
-    change no audited row. If another `Session` write reaches an audited table through a
-    trigger or cascade, the audit trigger creates the row, and it receives the actor
-    right after the write and again when the transaction commits. For
+-   A `pga_transaction` row is created before a `Session` write that is expected to change
+    an audited table. It stays unused if no activity is recorded, for example because the
+    write matches no row, changes only excluded columns, or only adds a child to a
+    collection of an audited object. If another `Session` write reaches an audited table
+    through a trigger or cascade, the audit trigger creates the row, and it receives the
+    actor right after the write and again when the transaction commits. For
     `session.execute()` with a custom `Session.get_bind()` that does not accept `**kw`,
     this happens only when the transaction commits. If the current role cannot read or
     update `pga_transaction` at that point, the commit succeeds and a warning is logged.
@@ -687,10 +688,10 @@ new rows. It converts existing rows only if the migration contains
 ### Unused transaction rows of 1.3.0 to 1.3.2
 
 These versions added a `pga_transaction` row for every `Session` transaction that wrote
-to any table. Later versions leave an unused row only if a write to an audited table, or
-an ORM delete of an object with a relationship to an audited model, changes no audited
-row. Existing unused rows stay. They are harmless. To delete them, add a temporary index
-first, because every deleted row is looked up in `pga_activity`:
+to any table. Later versions add far fewer unused rows, but can still leave one if a write
+that involves an audited model records no activity. Existing unused rows stay. They are
+harmless. To delete them, add a temporary index first, because every deleted row is
+looked up in `pga_activity`:
 
 ``` sql
 CREATE INDEX CONCURRENTLY pga_activity_cleanup_idx ON pga_activity (transaction_id);
