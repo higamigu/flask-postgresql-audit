@@ -112,6 +112,8 @@ flask db upgrade
 Now we can check the newly created activity.
 
 ``` python
+from sqlalchemy import desc, select
+
 activity = db.session.scalar(select(audit.Activity))
 activity.id  # 1
 activity.table_name  # 'article'
