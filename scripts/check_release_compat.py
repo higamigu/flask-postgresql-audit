@@ -20,11 +20,14 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from check_dist import package_version
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPAT = ROOT / "scripts" / "release_compat"
@@ -36,13 +39,20 @@ PREVIOUS_AFTER = "previous code after the migration"
 CURRENT_AFTER = "current code after the migration"
 PREVIOUS_DOWNGRADED = "previous code after the downgrade"
 
-# Deliberate incompatibilities, by previous version. Each one must also be a
-# BREAKING CHANGE in CHANGES.md that states the required deploy order. A listed
-# scenario that works again is reported too, so the list cannot go stale.
-KNOWN_INCOMPATIBLE: dict[str, dict[str, str]] = {
+# Deliberate incompatibilities, by previous version: the reason, and a text that each
+# reported problem must contain, so that other failures are not hidden. Since 1.3.1,
+# each one must also be a BREAKING CHANGE in CHANGES.md that states the required deploy
+# order. A listed scenario that works again is reported too, so the list cannot go stale.
+KNOWN_INCOMPATIBLE: dict[str, dict[str, tuple[str, str]]] = {
     "1.2.3": {
-        CURRENT_BEFORE: "1.3.0 orders composite row_key values by column name",
-        PREVIOUS_AFTER: "1.3.0 drops pga_transaction_unique_native_tx_id",
+        CURRENT_BEFORE: (
+            "1.3.0 orders composite row_key values by column name",
+            "fetch_activity(compat_membership) found 0 of 2 rows",
+        ),
+        PREVIOUS_AFTER: (
+            "1.3.0 drops the constraint named by 1.2.x inserts",
+            'constraint "pga_transaction_unique_native_tx_id"',
+        ),
     },
 }
 
@@ -81,15 +91,16 @@ def database_url(name: str) -> str:
 
 def execute(python: Path, statement: str) -> None:
     code = (
-        "import sys, sqlalchemy as sa\n"
-        "engine = sa.create_engine(sys.argv[1], isolation_level='AUTOCOMMIT')\n"
+        "import os, sys, sqlalchemy as sa\n"
+        "url = os.environ['COMPAT_DATABASE_URL']\n"
+        "engine = sa.create_engine(url, isolation_level='AUTOCOMMIT')\n"
         "with engine.connect() as connection:\n"
-        "    connection.execute(sa.text(sys.argv[2]))\n"
+        "    connection.execute(sa.text(sys.argv[1]))\n"
     )
     maintenance = os.environ.get("POSTGRES_DB", "postgres")
-    subprocess.run(
-        [python, "-c", code, database_url(maintenance), statement], check=True
-    )
+    # Arguments are printed when the command fails, and the URL has a password.
+    env = {**os.environ, "COMPAT_DATABASE_URL": database_url(maintenance)}
+    subprocess.run([python, "-c", code, statement], check=True, env=env)
 
 
 def run_step(python: Path, env: dict[str, str], *args: str) -> list[str]:
@@ -127,6 +138,14 @@ def check_schema(
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     results: dict[str, list[str]] = {}
+    operations: list[str] = []
+
+    def alembic(step: str, python: Path, action: str) -> list[str]:
+        try:
+            return run_step(python, env, action, str(migrations))
+        except StepFailed as exc:
+            results[step] = [str(exc)]
+            raise
 
     def write(scenario: str, python: Path) -> None:
         try:
@@ -136,14 +155,16 @@ def check_schema(
 
     execute(current, f'CREATE DATABASE "{database}"')
     try:
-        run_step(previous, env, "migrate", str(migrations))
+        alembic("creating the previous version's tables", previous, "migrate")
         write(PREVIOUS_BEFORE, previous)
         write(CURRENT_BEFORE, current)
-        operations = run_step(current, env, "migrate", str(migrations))
+        operations = alembic("applying the migration", current, "migrate")
         write(PREVIOUS_AFTER, previous)
         write(CURRENT_AFTER, current)
-        run_step(current, env, "downgrade", str(migrations))
+        alembic("downgrading the migration", current, "downgrade")
         write(PREVIOUS_DOWNGRADED, previous)
+    except StepFailed:
+        pass  # recorded in the results; the next steps depend on this one
     finally:
         execute(current, f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)')
     return results, operations
@@ -153,14 +174,15 @@ def report(
     schema: str,
     results: dict[str, list[str]],
     operations: list[str],
-    known: dict[str, str],
+    known: dict[str, tuple[str, str]],
 ) -> bool:
     print(f"\n{schema or 'default'} schema")
     print(f"  migration operations: {', '.join(operations) or 'none'}")
     ok = True
     for scenario, problems in results.items():
-        if problems and scenario in known:
-            print(f"  KNOWN  {scenario}: {known[scenario]}")
+        reason, expected = known.get(scenario, ("", ""))
+        if problems and reason and all(expected in problem for problem in problems):
+            print(f"  KNOWN  {scenario}: {reason}")
             for problem in problems:
                 print(f"         {problem}")
         elif problems:
@@ -168,7 +190,7 @@ def report(
             print(f"  FAIL   {scenario}")
             for problem in problems:
                 print(f"         {problem}")
-        elif scenario in known:
+        elif reason:
             ok = False
             print(f"  FAIL   {scenario}: works, but is listed in KNOWN_INCOMPATIBLE")
         else:
@@ -180,10 +202,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--previous",
-        help="previous version to compare with (default: the latest on PyPI)",
+        help="previous version to compare with (default: the latest on PyPI that is "
+        "not newer than this checkout)",
     )
     args = parser.parse_args()
-    requirement = DISTRIBUTION + (f"=={args.previous}" if args.previous else "")
+    wanted = f"=={args.previous}" if args.previous else f"<={package_version()}"
+    requirement = DISTRIBUTION + wanted
+    # Exit normally, so that the databases and environments are removed.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
 
     with tempfile.TemporaryDirectory(prefix="pga-compat-") as name:
         workdir = Path(name)
@@ -204,13 +230,10 @@ def main() -> int:
                 for schema in ("", "audit")
             }
             known = KNOWN_INCOMPATIBLE.get(version, {})
-            outcomes = []
-            for schema, check in checks.items():
-                try:
-                    outcomes.append(report(schema, *check.result(), known))
-                except StepFailed as exc:
-                    print(f"\n{schema or 'default'} schema\n  FAIL   migration: {exc}")
-                    outcomes.append(False)
+            outcomes = [
+                report(schema, *check.result(), known)
+                for schema, check in checks.items()
+            ]
     return 0 if all(outcomes) else 1
 
 

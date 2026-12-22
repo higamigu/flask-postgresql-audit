@@ -59,6 +59,8 @@ def write(number: str) -> list[str]:
                     activity.verb,
                     transaction.actor_id,
                     sa.func.host(transaction.client_addr),
+                    activity.old_data["name"].astext,
+                    activity.changed_data["name"].astext,
                 )
                 .select_from(activity)
                 .outerjoin(transaction, activity.transaction_id == transaction.id)
@@ -66,7 +68,9 @@ def write(number: str) -> list[str]:
                 .order_by(activity.id)
             ).all()
             expected = [
-                (verb, ACTOR, CLIENT_ADDR) for verb in ("insert", "update", "delete")
+                ("insert", ACTOR, CLIENT_ADDR, None, "old"),
+                ("update", ACTOR, CLIENT_ADDR, "old", "new"),
+                ("delete", ACTOR, CLIENT_ADDR, "new", None),
             ]
             if [tuple(row) for row in rows] != expected:
                 problems.append(f"{table} was audited as {[tuple(r) for r in rows]}")

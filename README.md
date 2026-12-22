@@ -528,14 +528,16 @@ needed), so the generated migration can be applied as-is.
 
 ## Upgrading to 1.2.0 or later?
 
-After 1.3.0, migrations are designed to work with the previous release's code, so
-you can deploy and migrate in either order. Any exception is marked
-**BREAKING CHANGE** in [CHANGES.md](https://github.com/higamigu/flask-postgresql-audit/blob/main/CHANGES.md)
-with the order to follow.
+After 1.3.0, migrations are designed to work with the code of the release right before
+them, so when you upgrade from the previous release you can deploy and migrate in either
+order. Any exception is marked **BREAKING CHANGE** in
+[CHANGES.md](https://github.com/higamigu/flask-postgresql-audit/blob/main/CHANGES.md)
+with the order to follow. This is not checked for upgrades that skip releases: stop
+writes while you deploy and migrate, or upgrade one release at a time.
 
-Upgrades *to* 1.3.0 are not covered by that rule. They require PostgreSQL 14 or
-newer, and the order of deployment and migration depends on the version you are
-upgrading **from**, so follow only the matching checklist.
+Upgrades from releases before 1.3.0 are different, also when you go directly to a later
+release. They require PostgreSQL 14 or newer, and the order of deployment and migration
+depends on the version you are upgrading **from**, so follow only the matching checklist.
 Both use `reorder_migration_ops` (see [Configure Alembic](#2-configure-alembic)).
 
 ### From 1.2.x to 1.3.0
