@@ -25,6 +25,7 @@ from ..types import XID8
 from ..utils import postgres_array_literal
 from . import entities
 from .constraint import legacy_constraint_op
+from .docstatus import add_docstatus_enum_op, render_docstatus_enum
 from .entities import AUDIT_ENTITY_MARKER, AUDIT_FUNCTION_SIGNATURES
 from .privileges import RevokeCreateActivityExecuteOp, public_execute_revoke_op
 from .schema import SchemaCreate, SchemaDrop
@@ -57,10 +58,10 @@ def _hide_registry_entity(entity: "ReplaceableEntity") -> None:
         _blind_entities.append(hidden)
 
 
-def _install_xid8_render_item(autogen_context: AutogenContext) -> None:
-    """Ensure migrations import the package even without reorder_migration_ops."""
+def _install_render_item(autogen_context: AutogenContext) -> None:
+    """Render this package's column types, even without reorder_migration_ops."""
     existing = autogen_context.opts.get("render_item")
-    if getattr(existing, "_pg_audit_xid8_wrapper", False):
+    if getattr(existing, "_pg_audit_wrapper", False):
         return
 
     def render_item(type_: str, obj: object, ctx: AutogenContext):
@@ -73,9 +74,11 @@ def _install_xid8_render_item(autogen_context: AutogenContext) -> None:
                 return rendered
         if is_xid8:
             return "flask_postgresql_audit.types.XID8()"
+        if type_ == "type":
+            return render_docstatus_enum(obj, ctx)
         return False
 
-    render_item._pg_audit_xid8_wrapper = True  # ty: ignore[missing-attribute]
+    render_item._pg_audit_wrapper = True  # ty: ignore[missing-attribute]
     autogen_context.opts["render_item"] = render_item
 
 
@@ -102,7 +105,7 @@ def compare_audit_schema(
     schemas: set[None] | set[str | None],
 ) -> None:
     restore_blind_entities()
-    _install_xid8_render_item(autogen_context)
+    _install_render_item(autogen_context)
 
     metadata = autogen_context.metadata
     audit = None
@@ -192,6 +195,7 @@ def finalize_audit_operations(
 ) -> None:
     """Correct operations proposed by Alembic and alembic_utils."""
     discard_unquoted_trigger_drops(upgrade_ops)
+    add_docstatus_enum_op(upgrade_ops)
 
 
 def _is_audit_entity(target: object) -> bool:

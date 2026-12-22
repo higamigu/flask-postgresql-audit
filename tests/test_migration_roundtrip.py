@@ -8,8 +8,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from flask_postgresql_audit import Audit
 from flask_postgresql_audit.extensions.alembic_utils import PGAggregate
+from flask_postgresql_audit.extensions.document_staging import DocumentStaging
 from tests.app import audit as app_audit
-from tests.migration_project import migration_project
+from tests.migration_project import MigrationProject, migration_project
 
 pytestmark = pytest.mark.usefixtures("test_client")
 
@@ -107,6 +108,80 @@ class TestQuotedTableTriggers:
             )
             source = project.revision("2")
             assert "custom" not in source
+
+
+class TestDocstatusEnum:
+    def staged_model(self, project: MigrationProject, name: str):
+        return type(
+            name.title(),
+            (project.db.Model, DocumentStaging),
+            {
+                "__tablename__": name,
+                "id": mapped_column(sa.Integer, primary_key=True),
+            },
+        )
+
+    def enum_exists(self, project: MigrationProject) -> bool:
+        return bool(
+            project.scalars("SELECT 1 FROM pg_type WHERE typname = 'docstatus_enum'")
+        )
+
+    def test_second_staged_model_in_a_later_migration(self, tmp_path):
+        with migration_project(tmp_path / "migrations") as project:
+            project.init_audit()
+            invoice = self.staged_model(project, "invoice")
+            project.revision("1")
+            project.upgrade()
+            receipt = self.staged_model(project, "receipt")
+            project.revision("2")
+            project.upgrade()
+            project.check()
+
+            session = project.db.session
+            session.add_all([invoice(id=1), receipt(id=1)])
+            session.commit()
+            session.remove()
+
+            project.downgrade("1")
+            assert self.enum_exists(project), "invoice still uses the type"
+            project.upgrade()
+            project.downgrade("base")
+            assert not self.enum_exists(project)
+            project.upgrade()
+
+    def test_two_staged_models_in_one_migration(self, tmp_path):
+        with migration_project(tmp_path / "migrations") as project:
+            project.init_audit()
+            self.staged_model(project, "invoice")
+            self.staged_model(project, "receipt")
+            source = project.revision("1")
+            assert source.count("CREATE TYPE") == 1
+            project.upgrade()
+            project.check()
+
+    def test_staging_columns_added_to_an_existing_table(self, tmp_path):
+        with migration_project(tmp_path / "migrations") as project:
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            project.execute("CREATE TABLE invoice (id serial PRIMARY KEY)")
+            self.staged_model(project, "invoice")
+            project.revision("2")
+            project.upgrade()
+            project.check()
+
+    def test_dropping_a_staged_table_can_be_reversed(self, tmp_path):
+        with migration_project(tmp_path / "migrations") as project:
+            project.init_audit()
+            self.staged_model(project, "invoice")
+            self.staged_model(project, "receipt")
+            project.revision("1")
+            project.upgrade()
+            project.db.metadata.remove(project.db.metadata.tables["receipt"])
+            project.revision("2")
+            project.upgrade()
+            project.downgrade("1")
+            assert project.scalars("SELECT to_regclass('receipt')::text") == ["receipt"]
 
 
 class TestAggregates:

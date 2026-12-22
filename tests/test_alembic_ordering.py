@@ -299,11 +299,11 @@ class TestXid8RenderItem:
     def test_wrapper_adds_import_without_reorder_hook(self):
         from alembic.autogenerate import render
 
-        from flask_postgresql_audit.alembic.setup import _install_xid8_render_item
+        from flask_postgresql_audit.alembic.setup import _install_render_item
         from flask_postgresql_audit.types import XID8
 
         context = self._context()
-        _install_xid8_render_item(context)
+        _install_render_item(context)
 
         rendered = render._repr_type(XID8(), context)
 
@@ -313,7 +313,7 @@ class TestXid8RenderItem:
     def test_wrapper_preserves_existing_render_item(self):
         from alembic.autogenerate import render
 
-        from flask_postgresql_audit.alembic.setup import _install_xid8_render_item
+        from flask_postgresql_audit.alembic.setup import _install_render_item
         from flask_postgresql_audit.types import XID8
 
         calls = []
@@ -323,7 +323,7 @@ class TestXid8RenderItem:
             return False
 
         context = self._context({"render_item": user_render_item})
-        _install_xid8_render_item(context)
+        _install_render_item(context)
 
         rendered = render._repr_type(XID8(), context)
 
@@ -336,11 +336,11 @@ class TestXid8RenderItem:
     def test_wrapper_overrides_custom_user_module_prefix(self):
         from alembic.autogenerate import render
 
-        from flask_postgresql_audit.alembic.setup import _install_xid8_render_item
+        from flask_postgresql_audit.alembic.setup import _install_render_item
         from flask_postgresql_audit.types import XID8
 
         context = self._context({"user_module_prefix": "custom."})
-        _install_xid8_render_item(context)
+        _install_render_item(context)
 
         rendered = render._repr_type(XID8(), context)
 
