@@ -22,6 +22,10 @@ release.
 -   Record the actor and client address for DML inside a CTE of a `Session` statement.
 -   Keep the audit transaction row in the audit schema when a `schema_translate_map` is used. Before, every `Session` write failed, also for models that are not audited.
 -   Do not fail `Session` writes with a unique violation when a restored database reuses transaction IDs before the 1.3.0 migration is applied.
+-   **Can stop an application from starting:** raise `ImproperlyConfigured` when a subclass excludes a column that the triggers still record, because they use the `__audit_args__` of the class that owns the table. Before, such an `exclude` was silently ignored and the column's values were written to `pga_activity`. Move the `exclude` to the class named in the error and generate a migration.
+-   Treat the tables of concrete-table inheritance as separate when validating `exclude` and in `fetch_activity()`.
+-   Do not turn auditing back on when `init_app()` is called for another application after `pg_audit_enabled = False`.
+-   Load the `__audit__` column group through `with_polymorphic()` without an `AttributeError`.
 
 ## 1.3.0 (2026-12-22)
 

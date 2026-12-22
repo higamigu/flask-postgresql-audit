@@ -224,7 +224,7 @@ stmt = audit.fetch_activity([article1, article2])
 activities = db.session.execute(stmt).all()
 ```
 
-The returned statement is a SQLAlchemy `select` object that joins `Activity` and `Transaction` tables, ordered by activity ID descending. It selects `id`, `verb`, `table_name`, the activity and transaction timestamps, transaction address and actor, `old_data`, and `changed_data`, with `schema_name`, `row_key`, and `transaction_id` appended as additional columns at the end. Row keys are computed from primary key values, so newly flushed, detached, expired, and deleted instances can be queried without reloading. Composite primary-key values are ordered by database column name in both stored `row_key` values and `fetch_activity(instance)` lookups, independent of physical or model column order. For joined-table inheritance, querying a subclass model or instance includes activity for its own table and every inherited table in its mapper chain. Passing a string, bytes, a non-`Audit` model or instance, or a sequence containing non-`Audit` values raises `TypeError`. You can further customize or execute this statement.
+The returned statement is a SQLAlchemy `select` object that joins `Activity` and `Transaction` tables, ordered by activity ID descending. It selects `id`, `verb`, `table_name`, the activity and transaction timestamps, transaction address and actor, `old_data`, and `changed_data`, with `schema_name`, `row_key`, and `transaction_id` appended as additional columns at the end. Row keys are computed from primary key values, so newly flushed, detached, expired, and deleted instances can be queried without reloading. Composite primary-key values are ordered by database column name in both stored `row_key` values and `fetch_activity(instance)` lookups, independent of physical or model column order. For joined-table inheritance, querying a subclass model or instance includes activity for its own table and every inherited table in its mapper chain. For concrete-table inheritance, it includes only the class's own table. Passing a string, bytes, a non-`Audit` model or instance, or a sequence containing non-`Audit` values raises `TypeError`. You can further customize or execute this statement.
 
 ## Different Schema
 You can isolate `pg_audit` objects entirely to a different schema by doing
@@ -417,8 +417,20 @@ mapper configuration, as well as before autogenerate and audited object
 modification checks. Validation fails closed: unsupported keys, string or
 non-iterable `exclude` values, non-string entries, and unknown database column
 names raise `ImproperlyConfigured` instead of silently auditing excluded
-columns. For joined-table inheritance, exclude a parent-table column on the
-parent class because each table's trigger uses the class that owns that table.
+columns.
+
+With inheritance, a table's triggers use the `__audit_args__` of the class that owns
+the table:
+
+-   Joined-table inheritance: exclude a parent-table column on the parent class.
+-   Single-table inheritance: exclude columns on the topmost class of the table.
+-   Concrete-table inheritance: every class owns its table. It inherits the parent's
+    `__audit_args__` unless it sets its own.
+
+A subclass that excludes a column which the owning class still audits raises
+`ImproperlyConfigured` since 1.3.1. Before, the `exclude` had no effect and the column
+was recorded. Move it to the class named in the error, then generate and apply a
+migration to update the triggers. Values recorded earlier stay in `pga_activity`.
 
 ### `changed_data` format
 
