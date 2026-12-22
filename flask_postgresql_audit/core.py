@@ -6,6 +6,7 @@ import re
 import typing as t
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
+from functools import partial
 from weakref import WeakKeyDictionary, WeakSet
 
 import sqlalchemy as sa
@@ -475,6 +476,13 @@ def is_object_modified(obj: object):
         modified = {col.name for col in get_modified_columns(obj)}  # type: ignore
         return bool(modified - excluded)
     return False
+
+
+def _is_same_bind(
+    first: sa.Connection | sa.Engine, second: sa.Connection | sa.Engine
+) -> bool:
+    """Compare binds, treating a connection like the engine it belongs to."""
+    return first.engine is second.engine
 
 
 def _resolve_session(
@@ -1021,7 +1029,11 @@ class PostgreSQLAudit:
         except UnboundExecutionError:
             return None
 
-    def _check_transaction_column_type(self, session: orm.Session) -> bool:
+    def _check_transaction_column_type(
+        self,
+        session: orm.Session,
+        statement_bind: sa.Connection | sa.Engine | None = None,
+    ) -> bool:
         bind = self._transaction_bind(session)
         if bind is None:
             return False
@@ -1035,7 +1047,9 @@ class PostgreSQLAudit:
         if dialect is not None and getattr(dialect, "name", None) != "postgresql":
             self._non_postgres_binds.add(bind)
             return False
-        connection = session.connection(bind_arguments={"mapper": self.Transaction})
+        connection = session.connection(
+            bind_arguments={"bind": statement_bind, "mapper": self.Transaction}
+        )
         raw_version = connection.execute(sa.text("SHOW server_version_num")).scalar()
         self._validate_server_version(raw_version)
         table = self.Transaction.__table__
@@ -1229,9 +1243,11 @@ class PostgreSQLAudit:
             statement_bind = session.get_bind(**bind_arguments)
         except UnboundExecutionError:
             return
-        if statement_bind is not transaction_bind:
+        if not _is_same_bind(statement_bind, transaction_bind):
             return
-        self.insert_transaction(session)
+        # The session can use only one connection per engine, so a connection given
+        # for the statement must be used for the transaction row too.
+        self._insert_transaction(session, statement_bind)
 
     def receive_before_flush(self, session: orm.Session, flush_context, instances):
         modified = is_session_modified(session)
@@ -1245,7 +1261,7 @@ class PostgreSQLAudit:
                 object_bind = session.get_bind(mapper=sa.inspect(obj).mapper)
             except UnboundExecutionError:
                 continue
-            if object_bind is transaction_bind:
+            if _is_same_bind(object_bind, transaction_bind):
                 self.insert_transaction(session)
                 return
 
@@ -1262,10 +1278,16 @@ class PostgreSQLAudit:
             self._disable_open_connections(session)
 
     def insert_transaction(self, session: orm.Session):
-        session = _resolve_session(session)
+        self._insert_transaction(_resolve_session(session))
+
+    def _insert_transaction(
+        self,
+        session: orm.Session,
+        statement_bind: sa.Connection | sa.Engine | None = None,
+    ) -> None:
         if self._is_enabled_for_session(
             session
-        ) and self._check_transaction_column_type(session):
+        ) and self._check_transaction_column_type(session, statement_bind):
             values = {
                 "client_addr": _normalize_client_addr(self.get_client_addr()),
                 "actor_id": self.get_actor_id(),
@@ -1279,7 +1301,14 @@ class PostgreSQLAudit:
                     table.c.native_transaction_id == sa.func.pg_current_xact_id(),
                     table.c.issued_at >= current_time,
                 )
-                session.execute(
+                execute = partial(
+                    session.execute,
+                    bind_arguments={
+                        "bind": statement_bind,
+                        "mapper": self.Transaction,
+                    },
+                )
+                execute(
                     sa.update(table)
                     .where(
                         current_transaction,
@@ -1291,7 +1320,7 @@ class PostgreSQLAudit:
                         client_addr=values["client_addr"],
                     )
                 )
-                session.execute(
+                execute(
                     sa.insert(table).from_select(
                         [
                             "native_transaction_id",

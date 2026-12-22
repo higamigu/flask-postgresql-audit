@@ -115,6 +115,59 @@ class TestDisable:
         assert actors(row_id) == []
 
 
+class TestExplicitBind:
+    def test_connection_bind_argument_keeps_attribution(self, row_id):
+        with db.engine.connect() as connection, Session(db.engine) as session:
+            bind_arguments = {"bind": connection}
+            session.execute(
+                sa.insert(Article).values(id=row_id, name="a"),
+                bind_arguments=bind_arguments,
+            )
+            session.execute(
+                sa.text("UPDATE article SET name = 'b' WHERE id = :id"),
+                {"id": row_id},
+                bind_arguments=bind_arguments,
+            )
+            session.commit()
+        assert actors(row_id) == ["test_actor"] * 2
+
+    def test_connection_bind_argument_before_a_flush(self, row_id):
+        with db.engine.connect() as connection, Session(db.engine) as session:
+            session.execute(
+                sa.insert(Article).values(id=row_id, name="a"),
+                bind_arguments={"bind": connection},
+            )
+            session.get_one(Article, row_id).name = "b"
+            session.commit()
+        assert actors(row_id) == ["test_actor"] * 2
+
+    def test_connection_bound_session_accepts_its_engine(self, row_id):
+        with db.engine.connect() as connection, Session(connection) as session:
+            session.execute(
+                sa.insert(Article).values(id=row_id, name="a"),
+                bind_arguments={"bind": db.engine},
+            )
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_another_bind_does_not_create_a_transaction_row(self, sqlite_engine):
+        with Session(db.engine) as session, sqlite_engine.connect() as connection:
+            session.execute(
+                sa.insert(SqliteNote).values(id=1),
+                bind_arguments={"bind": connection},
+            )
+            assert not session.scalar(
+                sa.select(sa.exists().where(_is_current_transaction()))
+            )
+
+
+def _is_current_transaction():
+    return (
+        audit.Transaction.__table__.c.native_transaction_id
+        == sa.func.pg_current_xact_id()
+    )
+
+
 class TestNestedDml:
     @staticmethod
     def insert(row_id: int):
