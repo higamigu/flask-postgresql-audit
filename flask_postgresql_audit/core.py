@@ -6,6 +6,7 @@ import re
 import typing as t
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
+from functools import lru_cache
 from weakref import WeakKeyDictionary, WeakSet
 
 import sqlalchemy as sa
@@ -17,6 +18,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import (
     DBAPIError,
     InternalError,
+    InvalidRequestError,
     PendingRollbackError,
     SQLAlchemyError,
     UnboundExecutionError,
@@ -884,6 +886,24 @@ def _has_no_actor(table: t.Any) -> sa.ColumnElement[bool]:
     return sa.and_(table.c.actor_id.is_(None), table.c.client_addr.is_(None))
 
 
+def _can_invoke_statement(session: orm.Session) -> bool:
+    """Return whether ``ORMExecuteState.invoke_statement()`` works for the session.
+
+    It passes an argument to ``get_bind()`` that not every override accepts.
+    """
+    get_bind = session.get_bind
+    return _accepts_skip_events(getattr(get_bind, "__func__", get_bind))
+
+
+@lru_cache
+def _accepts_skip_events(function: t.Callable[..., t.Any]) -> bool:
+    parameters = inspect.signature(function).parameters
+    return "_sa_skip_events" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
 def _sqlstate(error: DBAPIError) -> str | None:
     # psycopg and psycopg2 use different names.
     return getattr(error.orig, "sqlstate", None) or getattr(error.orig, "pgcode", None)
@@ -1121,7 +1141,9 @@ class PostgreSQLAudit:
         self._late_values: WeakKeyDictionary[sa.Transaction, dict[str, t.Any]] = (
             WeakKeyDictionary()
         )
-        # The connections of these writes, which report their commit.
+        # Transactions in which such a write may have been rolled back to a savepoint.
+        self._late_rollbacks: WeakSet[sa.Transaction] = WeakSet()
+        # The connections of these writes, which report the end of their transactions.
         self._late_connections: WeakSet[sa.Connection] = WeakSet()
         # Sessions with such a write in the current flush.
         self._late_flushes: WeakKeyDictionary[orm.Session, sa.Connection] = (
@@ -1538,7 +1560,7 @@ class PostgreSQLAudit:
         connection = self._attribute_late(
             session, statement_bind, transaction_bind, audited=audited is None
         )
-        if connection is None:
+        if connection is None or not _can_invoke_statement(session):
             return
         result = orm_execute_state.invoke_statement()
         self._fill_placeholder_late(connection)
@@ -1547,40 +1569,45 @@ class PostgreSQLAudit:
     def _audited_tables(self) -> set[sa.FromClause]:
         return {sa.inspect(cls).local_table for cls in self.pg_audit_classes}
 
-    def _flushes_audited_table(self, session: orm.Session) -> bool:
-        """Return whether a class without ``Audit`` changes an audited table."""
+    def _targets_audited_table(self, targets: t.Iterable[t.Any]) -> bool | None:
+        """Return whether one of the tables is audited.
+
+        ``None`` means that it cannot be told, for example because a target is not
+        known, or is another object with the name of an audited table.
+        """
         tables = self._audited_tables()
-        return any(
-            not tables.isdisjoint(sa.inspect(obj).mapper.tables)
+        names = {getattr(table, "name", None) for table in tables}
+        result: bool | None = False
+        for target in targets:
+            if target in tables:
+                return True
+            if not isinstance(target, sa.Table) or target.name in names:
+                result = None
+        return result
+
+    def _writes_audited_table(self, statement: t.Any) -> bool | None:
+        """Return whether DML writes to an audited table by itself, if known."""
+        if not isinstance(statement, ClauseElement) or isinstance(
+            statement, TextClause
+        ):
+            return None
+        return self._targets_audited_table(
+            getattr(element, "table", None)
+            for element in _iterate_elements(statement)
+            if getattr(element, "is_dml", False) or _is_textual_dml(element)
+        )
+
+    def _flushes_audited_table(self, session: orm.Session) -> bool | None:
+        """Return whether a class without ``Audit`` changes an audited table."""
+        return self._targets_audited_table(
+            table
             for obj in (
                 *session.new,
                 *session.deleted,
                 *(obj for obj in session.dirty if session.is_modified(obj)),
             )
+            for table in sa.inspect(obj).mapper.tables
         )
-
-    def _writes_audited_table(self, statement: t.Any) -> bool | None:
-        """Return whether DML writes to an audited table by itself.
-
-        ``None`` means that it cannot be told, for example because it is textual SQL.
-        """
-        if not isinstance(statement, ClauseElement) or isinstance(
-            statement, TextClause
-        ):
-            return None
-        tables = self._audited_tables()
-        names = {getattr(table, "name", None) for table in tables}
-        result: bool | None = False
-        for element in _iterate_elements(statement):
-            if getattr(element, "is_dml", False):
-                table = getattr(element, "table", None)
-                if table in tables:
-                    return True
-                if not isinstance(table, sa.Table) or table.name in names:
-                    result = None
-            elif _is_textual_dml(element):
-                result = None
-        return result
 
     def receive_before_flush(self, session: orm.Session, flush_context, instances):
         self._late_flushes.pop(session, None)
@@ -1607,11 +1634,12 @@ class PostgreSQLAudit:
             # The session uses one connection for all of these. It must be a given
             # one if there is any, because it cannot be added after the engine.
             write_bind = min(write_binds, key=lambda b: isinstance(b, sa.Engine))
-            if modified or self._flushes_audited_table(session):
+            audited = modified or self._flushes_audited_table(session)
+            if audited:
                 self._insert_transaction(session, write_bind, transaction_bind)
                 return
             connection = self._attribute_late(
-                session, write_bind, transaction_bind, audited=False
+                session, write_bind, transaction_bind, audited=audited is None
             )
             if connection is not None:
                 self._late_flushes[session] = connection
@@ -1648,7 +1676,9 @@ class PostgreSQLAudit:
                     execution_options=_UNTRANSLATED,
                 ):
                     self._fill_placeholder(connection, values)
-        except PendingRollbackError:
+        except InvalidRequestError:
+            # The connection accepts no statements now, for example inside the block of
+            # a savepoint that was rolled back.
             return
         except DBAPIError as error:
             if error.connection_invalidated:
@@ -1661,6 +1691,11 @@ class PostgreSQLAudit:
                     "have an actor: %s",
                     error.orig,
                 )
+
+    def receive_rollback_savepoint(self, connection: sa.Connection, *_: t.Any) -> None:
+        transaction = connection.get_transaction()
+        if transaction is not None and transaction in self._late_values:
+            self._late_rollbacks.add(transaction)
 
     def receive_after_begin(self, session: orm.Session, transaction, connection):
         if self._is_enabled_for_session(session):
@@ -1691,7 +1726,7 @@ class PostgreSQLAudit:
         )
         if connection is None:
             return
-        values = self._actor_values()
+        values = self._next_values(connection)
         self._fill_placeholder(connection, values)
         table = self.Transaction.__table__
         connection.execute(
@@ -1748,13 +1783,40 @@ class PostgreSQLAudit:
         ):
             return None
         connection = session.connection(bind_arguments={"bind": write_bind})
-        return None if self._is_autocommit(connection) else connection
+        if self._is_autocommit(connection):
+            return None
+        if not connection.in_transaction():
+            # The caller has committed a connection that the session still uses.
+            connection.begin()
+        return connection
 
     def _actor_values(self) -> dict[str, t.Any]:
         return {
             "client_addr": _normalize_client_addr(self.get_client_addr()),
             "actor_id": self.get_actor_id(),
         }
+
+    def _next_values(self, connection: sa.Connection) -> dict[str, t.Any]:
+        """Return the actor for the next write of the session on a connection.
+
+        Direct writes since an earlier write keep the actor of that write.
+        """
+        values = self._actor_values()
+        transaction = connection.get_transaction()
+        known = self._late_values.get(transaction) if transaction is not None else None
+        if transaction is None or known is None:
+            return values
+        rolled_back = transaction in self._late_rollbacks
+        self._late_rollbacks.discard(transaction)
+        if known == values:
+            return values
+        if values["actor_id"] is None and not rolled_back:
+            # For example after a logout.
+            return known
+        if known["actor_id"] is not None:
+            self._fill_placeholder(connection, known)
+        del self._late_values[transaction]
+        return values
 
     def _attribute_late(
         self,
@@ -1773,23 +1835,20 @@ class PostgreSQLAudit:
         connection = self._attributable_connection(
             session, write_bind, transaction_bind, audited=audited
         )
-        if connection is None:
+        transaction = None if connection is None else connection.get_transaction()
+        if connection is None or transaction is None:
             return None
-        transaction = connection.get_transaction()
-        if transaction is None:
+        values = self._next_values(connection)
+        if all(value is None for value in values.values()):
             return None
-        values = self._actor_values()
-        known = self._late_values.get(transaction)
-        if values["actor_id"] is None and (
-            known is not None or values["client_addr"] is None
-        ):
-            # Keep what is known, for example the actor from before a logout.
-            return None if known is None else connection
         self._late_values[transaction] = values
         if connection not in self._late_connections:
             self._late_connections.add(connection)
-            for event_name in ("commit", "prepare_twophase"):
+            for event_name in ("commit", "prepare_twophase", "commit_twophase"):
                 event.listen(connection, event_name, self.receive_connection_commit)
+            event.listen(
+                connection, "rollback_savepoint", self.receive_rollback_savepoint
+            )
         return connection
 
     def _fill_placeholder_late(self, connection: sa.Connection) -> None:
