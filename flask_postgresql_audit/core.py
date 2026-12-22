@@ -1240,8 +1240,6 @@ class PostgreSQLAudit:
             session
         ) and self._check_transaction_column_type(session):
             values = {
-                "native_transaction_id": sa.func.pg_current_xact_id(),
-                "issued_at": sa.text("NOW() AT TIME ZONE 'UTC'"),
                 "client_addr": _normalize_client_addr(self.get_client_addr()),
                 "actor_id": self.get_actor_id(),
             }

@@ -26,7 +26,7 @@ release.
 -   Preserve transaction attribution for database-level `ON DELETE CASCADE` and `SET NULL` changes on audited child tables of non-audited parents, using Session transaction rows for ORM deletes and placeholder rows for Core/database-client deletes; Core/database-client cascades require the regenerated `create_activity()` migration.
 -   Replace the unique constraint on `pga_transaction.native_transaction_id` with a non-unique index and insert/upgrade only the current transaction's row using `WHERE NOT EXISTS`, so reused transaction IDs from restored dumps no longer collide or drop actors. Regenerate and apply migrations to swap the constraint for the index.
 -   Match the current transaction in `create_activity()` using `NOW() AT TIME ZONE 'UTC'` (the transaction start) instead of a one-day window, fixing session `TimeZone` dependence and preserving attribution in long transactions. Regenerate and apply migrations to update the trigger function.
--   Make update `changed_data` shallow: store the full new value of every changed top-level column, including JSONB values with removed nested keys, while keeping `jsonb_subtract()` and `jsonb_diff()` as recursive query helpers. Regenerate and apply migrations to update `create_activity()`.
+-   Make update `changed_data` shallow: store the full new value of every changed top-level column, including JSONB values with removed nested keys, while keeping `jsonb_subtract()` and `jsonb_diff()` as recursive query helpers. `jsonb_subtract_verbose` no longer affects stored `changed_data`; compare with `old_data` or use `jsonb_diff()` to find removed nested keys. Regenerate and apply migrations to update `create_activity()`.
 
 ## 1.2.3 (2026-12-21)
 
