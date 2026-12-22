@@ -1,8 +1,10 @@
 """Session writes that change no audited table, or only through a cascade."""
 
+import functools
 import gc
 import itertools
 import logging
+import sys
 import uuid
 import weakref
 from typing import Any, cast
@@ -205,6 +207,63 @@ class TestTransactionRow:
             session.execute(sa.delete(CascadeParent).where(CascadeParent.id == 0))
             session.commit()
         assert actors(row_id) == [None]
+
+    @pytest.mark.parametrize("strict", ["wrapper", "wrapped"])
+    def test_with_a_decorated_get_bind(self, row_id, strict):
+        """Both functions must accept the arguments, whichever is inspected."""
+
+        def get_bind_strictly(self, mapper=None, clause=None):
+            return db.engine
+
+        def get_bind(self, *args, **kwargs):
+            return db.engine
+
+        if strict == "wrapper":
+            wrapper = functools.wraps(get_bind)(get_bind_strictly)
+        else:
+
+            @functools.wraps(get_bind_strictly)
+            def wrapper(*args, **kwargs):
+                return get_bind_strictly(*args, **kwargs)
+
+        with type("RoutingSession", (Session,), {"get_bind": wrapper})() as session:
+            insert_parent(session, row_id, "orm")
+            insert_article_directly(session, row_id)
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 14), reason="annotations are evaluated earlier"
+    )
+    def test_with_a_get_bind_whose_annotations_cannot_be_evaluated(self, row_id):
+        """For example with names that are only imported for type checking."""
+
+        class RoutingSession(Session):
+            def get_bind(self, mapper: Missing = None, **kw):  # noqa: F821  # ty: ignore
+                return db.engine
+
+        with RoutingSession() as session:
+            assert core._can_invoke_statement(session)
+            insert_parent(session, row_id, "orm")
+            insert_article_directly(session, row_id)
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_with_a_get_bind_without_a_signature(self, row_id):
+        """As for some callables that are written in C."""
+
+        class Router:
+            __signature__ = "unknown"
+
+            def __call__(self, mapper=None, clause=None):
+                return db.engine
+
+        with Session() as session:
+            cast(Any, session).get_bind = Router()
+            insert_parent(session, row_id, "orm")
+            insert_article_directly(session, row_id)
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
 
     def test_with_a_get_bind_that_is_not_hashable(self, row_id):
         class Router:
