@@ -430,8 +430,11 @@ Starting with 1.3.0, `create_activity()` uses
 `SET search_path = pg_catalog, pg_temp` and `get_pk_values()` schema-qualifies
 `pg_catalog.pg_index` and `pg_catalog.pg_attribute`. Upgrading the Python package
 alone does not update already-deployed database functions: regenerate and apply
-migrations after upgrading, or update an existing function directly with
-`ALTER FUNCTION <audit_schema>.create_activity() SET search_path = pg_catalog, pg_temp;`.
+migrations after upgrading. `ALTER FUNCTION <audit_schema>.create_activity() SET
+search_path = pg_catalog, pg_temp;` updates only `create_activity()`'s search
+path immediately; it is sufficient to mitigate the `SECURITY DEFINER` search-path
+issue, while migrations are still needed to update `get_pk_values()` and other
+1.3.0 function changes.
 
 Starting with 1.3.0, placeholder `pga_transaction` rows for Core/database-client
 writes and database-level cascades are created by an updated `create_activity()`
