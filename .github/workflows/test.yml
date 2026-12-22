@@ -189,8 +189,9 @@ jobs:
         run: python3 scripts/check_dist.py dist
 
       - name: Import the installed wheel
+        # -P keeps the checkout off sys.path, where it would hide the wheel.
         run: |
-          uv run --isolated --no-project --with dist/*.whl python -c "
+          uv run --isolated --no-project --with dist/*.whl python -P -c "
           import flask_postgresql_audit.alembic
           import flask_postgresql_audit.extensions.alembic_utils
           import flask_postgresql_audit.extensions.document_staging

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import subprocess
 import sys
 import tarfile
 import zipfile
@@ -20,14 +21,23 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "flask_postgresql_audit"
 REQUIRED_CLASSIFIERS = ("Typing :: Typed",)
 REQUIRED_SDIST_FILES = ("CHANGES.md", "LICENSE", "PKG-INFO", "README.md")
+# Files the build backend always adds.
+OPTIONAL_SDIST_FILES = (".gitignore", "pyproject.toml")
+
+
+def tracked_files(directory: str, root: Path = ROOT) -> set[str]:
+    """List files known to git, so that stray local files count as unexpected."""
+    result = subprocess.run(
+        ["git", "-C", root, "ls-files", "-z", "--", directory],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return set(result.stdout.split("\0")) - {""}
 
 
 def package_files(root: Path = ROOT) -> set[str]:
-    return {
-        path.relative_to(root).as_posix()
-        for path in (root / PACKAGE).rglob("*")
-        if path.is_file() and "__pycache__" not in path.parts
-    }
+    return tracked_files(PACKAGE, root)
 
 
 def package_version(root: Path = ROOT) -> str:
@@ -67,7 +77,9 @@ def check_wheel(path: Path, expected: set[str], version: str) -> list[str]:
     return problems + [f"wheel {p}" for p in check_metadata(metadata, version)]
 
 
-def check_sdist(path: Path, expected: set[str], version: str) -> list[str]:
+def check_sdist(
+    path: Path, expected: set[str], tests: set[str], version: str
+) -> list[str]:
     with tarfile.open(path) as sdist:
         files = {
             member.name.partition("/")[2]: member
@@ -78,7 +90,11 @@ def check_sdist(path: Path, expected: set[str], version: str) -> list[str]:
         extracted = sdist.extractfile(metadata_member) if metadata_member else None
         metadata = extracted.read().decode() if extracted else ""
     wanted = expected | set(REQUIRED_SDIST_FILES)
+    allowed = wanted | tests | set(OPTIONAL_SDIST_FILES)
     problems = [f"sdist is missing {name}" for name in sorted(wanted - set(files))]
+    problems += [
+        f"sdist has unexpected {name}" for name in sorted(set(files) - allowed)
+    ]
     if metadata:
         problems += [f"sdist {p}" for p in check_metadata(metadata, version)]
     return problems
@@ -94,7 +110,7 @@ def check_dist(directory: Path, root: Path = ROOT) -> list[str]:
     version = package_version(root)
     return [
         *check_wheel(wheels[0], expected, version),
-        *check_sdist(sdists[0], expected, version),
+        *check_sdist(sdists[0], expected, tracked_files("tests", root), version),
     ]
 
 
