@@ -1,0 +1,207 @@
+"""Reordering composite row_key values written before 1.3.0."""
+
+import contextlib
+from collections.abc import Generator
+
+import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Mapped, mapped_column
+
+from flask_postgresql_audit import Audit, PostgreSQLAudit
+from flask_postgresql_audit.alembic import entities
+from flask_postgresql_audit.alembic.row_key import ReorderRowKeysOp
+from tests.migration_project import MigrationProject, migration_project
+
+pytestmark = pytest.mark.usefixtures("test_client")
+
+
+def replace_key_function(project: MigrationProject, order: str) -> None:
+    """Install get_pk_values() as released before 1.3.0, or the current one."""
+    entity = entities.get_pk_values(**project.audit.context)
+    if order == "position":
+        assert "ORDER BY a.attname" in entity.definition
+        entity.definition = entity.definition.replace(
+            "ORDER BY a.attname", "ORDER BY a.attnum"
+        )
+    with project.db.engine.begin() as connection:
+        for statement in entity.to_sql_statement_create_or_replace():
+            connection.execute(statement)
+
+
+@contextlib.contextmanager
+def membership_project(
+    directory,
+    *,
+    table: str = "membership",
+    schema: str | None = None,
+    audit_schema: str | None = None,
+    exclude: tuple[str, ...] = (),
+) -> Generator[MigrationProject]:
+    """A project whose table has its key columns out of name order."""
+    audit = PostgreSQLAudit(schema_name=audit_schema)
+    with migration_project(directory, audit) as project:
+        if schema:
+            project.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+
+        class Membership(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+            __tablename__ = table
+            __table_args__ = {"schema": schema}  # noqa: RUF012
+            __audit_args__ = {"exclude": exclude}  # noqa: RUF012
+            zone: Mapped[str] = mapped_column(primary_key=True)
+            account: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+            name: Mapped[str | None]
+
+        project.model = Membership
+        project.init_audit()
+        project.revision("1")
+        project.upgrade()
+        yield project
+
+
+def write(project: MigrationProject, zone: str, account: int) -> None:
+    """Record an insert, an update and a delete."""
+    session = project.db.session
+    row = project.model(zone=zone, account=account, name="a")
+    session.add(row)
+    session.commit()
+    row.name = "b"
+    session.commit()
+    session.delete(row)
+    session.commit()
+    session.remove()
+
+
+def activity_table(project: MigrationProject) -> str:
+    return f"{project.audit.context['schema_prefix']}pga_activity"
+
+
+def row_keys(project: MigrationProject) -> list[list[str]]:
+    return project.scalars(f"SELECT row_key FROM {activity_table(project)} ORDER BY id")
+
+
+def reorder(project: MigrationProject, **options) -> None:
+    table = project.model.__table__
+    options.setdefault("schema", table.schema)
+    options.setdefault("audit_schema", project.audit.context["schema_name"])
+    with project.db.engine.begin() as connection:
+        operations = Operations(MigrationContext.configure(connection))
+        operations.reorder_pga_row_keys(  # ty: ignore[missing-attribute]
+            table.name, **options
+        )
+
+
+class TestReorderOperation:
+    @pytest.mark.parametrize(
+        "names",
+        [
+            {},
+            {"audit_schema": "audit"},
+            {"table": "it's %s", "schema": "Tenant-1", "audit_schema": "Audit Log"},
+        ],
+    )
+    def test_reorders_old_rows_and_leaves_new_rows(self, tmp_path, names):
+        with membership_project(tmp_path / "m", **names) as project:
+            replace_key_function(project, "position")
+            write(project, "eu", 1)
+            replace_key_function(project, "name")
+            write(project, "us", 2)
+            old, new = [["eu", "1"]] * 3, [["2", "us"]] * 3
+            assert row_keys(project) == old + new
+
+            reorder(project)
+            assert row_keys(project) == [["1", "eu"]] * 3 + new
+            reorder(project)
+            assert row_keys(project) == [["1", "eu"]] * 3 + new
+
+            reorder(project, order="position")
+            reorder(project, order="position")
+            assert row_keys(project) == old + [["us", "2"]] * 3
+
+    def test_only_touches_the_given_table_and_ids(self, tmp_path):
+        with membership_project(tmp_path / "m") as project:
+            replace_key_function(project, "position")
+            for account in (1, 2, 3):
+                write(project, "eu", account)
+            table = activity_table(project)
+            project.execute(
+                f"UPDATE {table} SET table_name = 'other' WHERE id = 5;"
+                f"UPDATE {table} SET row_key = '[\"eu\"]' WHERE id = 6;"
+                f"UPDATE {table} SET row_key = '{{}}' WHERE id = 7"
+            )
+            reorder(project, min_id=2, max_id=8)
+
+            assert row_keys(project) == [
+                ["eu", "1"],
+                ["1", "eu"],
+                ["1", "eu"],
+                ["2", "eu"],
+                ["eu", "2"],
+                ["eu"],
+                {},
+                ["3", "eu"],
+                ["eu", "3"],
+            ]
+
+    def test_changed_key_columns_follow_the_new_key(self, tmp_path):
+        # Before 1.3.0 a changed key was one update with the new row_key.
+        with membership_project(tmp_path / "m") as project:
+            table = activity_table(project)
+            project.execute(
+                f"INSERT INTO {table} (schema_name, table_name, relid, issued_at, "
+                "native_transaction_id, verb, row_key, old_data, changed_data) "
+                "VALUES ('public', 'membership', 'membership'::regclass::oid::int, "
+                "now(), pg_current_xact_id(), 'update', '[\"eu\", \"2\"]', "
+                "jsonb_build_object('zone', 'eu', 'account', 1), "
+                "jsonb_build_object('account', 2))"
+            )
+            reorder(project)
+            assert row_keys(project) == [["2", "eu"]]
+
+    def test_one_excluded_key_column_is_still_recognized(self, tmp_path):
+        with membership_project(tmp_path / "m", exclude=("zone",)) as project:
+            replace_key_function(project, "position")
+            write(project, "eu", 1)
+            replace_key_function(project, "name")
+            write(project, "us", 2)
+            reorder(project)
+            reorder(project)
+            assert row_keys(project) == [["1", "eu"]] * 3 + [["2", "us"]] * 3
+
+    def test_unrecognizable_rows_need_a_bound(self, tmp_path):
+        with membership_project(tmp_path / "m", exclude=("zone", "account")) as project:
+            replace_key_function(project, "position")
+            write(project, "eu", 1)
+            replace_key_function(project, "name")
+            write(project, "us", 2)
+            before = row_keys(project)
+
+            with pytest.raises(DBAPIError, match="(?s)order of 6 .*max_id"):
+                reorder(project)
+            assert row_keys(project) == before
+
+            reorder(project, max_id=3)
+            assert row_keys(project) == [["1", "eu"]] * 3 + [["2", "us"]] * 3
+            reorder(project, max_id=3, order="position")
+            assert row_keys(project) == before
+
+    def test_missing_table_is_an_error(self, tmp_path):
+        with membership_project(tmp_path / "m") as project:
+            project.execute("DROP TABLE membership")
+            with pytest.raises(DBAPIError, match="does not exist"):
+                reorder(project)
+
+    def test_names_with_colons_are_not_bind_parameters(self, tmp_path):
+        with membership_project(tmp_path / "m") as project:
+            project.execute('ALTER TABLE membership RENAME TO "a\\:b"')
+            with project.db.engine.begin() as connection:
+                operations = Operations(MigrationContext.configure(connection))
+                operations.invoke(ReorderRowKeysOp("a:b"))
+
+    def test_invalid_order_is_rejected(self):
+        with pytest.raises(ValueError, match="order"):
+            ReorderRowKeysOp(
+                "membership",
+                order="attnum",  # ty: ignore[invalid-argument-type]
+            )
