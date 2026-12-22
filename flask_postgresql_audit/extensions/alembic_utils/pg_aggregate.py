@@ -10,6 +10,25 @@ from sqlalchemy.orm import Session
 T = t.TypeVar("T", bound="ReplaceableEntity")
 
 
+_IDENTIFIER = r'"(?:[^"]|"")+"|[^\s".(]+'
+_CREATE_AGGREGATE = re.compile(
+    rf"\s*CREATE\s+(?:OR\s+REPLACE\s+)?AGGREGATE\s+"
+    rf"(?P<schema>{_IDENTIFIER})\.(?P<name>{_IDENTIFIER})\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _closing_parenthesis(sql: str, start: int) -> int:
+    """Return the position after the parenthesis closing the one at ``start``."""
+    depth = 0
+    # Parentheses inside quoted identifiers are skipped.
+    for match in re.compile(r'"[^"]*"|[()]').finditer(sql, start):
+        depth += {"(": 1, ")": -1}.get(match[0], 0)
+        if depth == 0:
+            return match.end()
+    return len(sql)
+
+
 def _preserve_argument_quotes(signature: str) -> str:
     """Keep type quotes in arguments while unquoting the aggregate name."""
     name, separator, arguments = signature.partition("(")
@@ -37,20 +56,17 @@ class PGAggregate(ReplaceableEntity):
 
     @classmethod
     def from_sql(cls, sql: str) -> "PGAggregate":
-        pattern = r"^CREATE\s+AGGREGATE\s+(?:(?P<schema>\w+)\.)?(?P<signature>.+)\s+(?P<definition>\(.*\))$"
-        result = re.search(pattern, sql, re.IGNORECASE)
-        if result is not None and isinstance(result, re.Match):
-            raw_signature: str = result["signature"]
-            signature = (
-                "".join(raw_signature.split('"', 2))
-                if raw_signature.startswith('"')
-                else raw_signature
-            )
-            return cls(
-                schema=result["schema"],
-                signature=signature,
-                definition=result["definition"],
-            )
+        match = _CREATE_AGGREGATE.match(sql)
+        if match is not None:
+            arguments_end = _closing_parenthesis(sql, match.end() - 1)
+            definition = strip_terminating_semicolon(sql[arguments_end:])
+            if definition.startswith("(") and definition.endswith(")"):
+                arguments = sql[match.end() - 1 : arguments_end]
+                return cls(
+                    schema=match["schema"],
+                    signature=match["name"] + arguments,
+                    definition=definition,
+                )
         raise SQLParseFailure(f'Failed to parse SQL into PGAggregate """{sql}"""')
 
     def to_sql_statement_create(self, *, replace: bool = False):
@@ -99,7 +115,7 @@ class PGAggregate(ReplaceableEntity):
                 ,   concat(
                         'CREATE AGGREGATE '
                         , format(
-                            '%s.%s(%s)'
+                            '%I.%I(%s)'
                             , n.nspname
                             , p.proname
                             , pg_get_function_arguments(p.oid)
