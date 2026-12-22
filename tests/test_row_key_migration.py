@@ -233,6 +233,57 @@ class TestReorderOperation:
             reorder(project, max_id=3, order="position")
             assert row_keys(project) == before
 
+    def test_unrecognizable_rows_left_in_the_new_order_by_a_rollback(self, tmp_path):
+        """Follow the two calls described in the README."""
+        with membership_project(tmp_path / "m", exclude=("zone", "account")) as project:
+            for account, order in enumerate(("position", "name", "position"), 1):
+                replace_key_function(project, order)
+                write(project, "eu", account)
+            replace_key_function(project, "name")
+            write(project, "eu", 4)
+            before = row_keys(project)
+
+            reorder(project, max_id=3)
+            reorder(project, min_id=7, max_id=9)
+            assert row_keys(project) == [
+                [str(account), "eu"] for account in (1, 2, 3, 4) for _ in range(3)
+            ]
+            reorder(project, max_id=3, order="position")
+            reorder(project, min_id=7, max_id=9, order="position")
+            assert row_keys(project) == before
+
+    def test_unrecognizable_rows_from_before_a_key_column_was_added_again(
+        self, tmp_path
+    ):
+        """Only min_id protects them, because their column positions are gone."""
+        with membership_project(tmp_path / "m", exclude=("zone", "account")) as project:
+
+            def add_again(column: str, type_: str) -> None:
+                project.execute(
+                    "ALTER TABLE membership DROP CONSTRAINT membership_pkey;"
+                    f"ALTER TABLE membership DROP {column};"
+                    f"ALTER TABLE membership ADD {column} {type_};"
+                    "ALTER TABLE membership ADD PRIMARY KEY (zone, account)"
+                )
+
+            replace_key_function(project, "position")
+            add_again("zone", "text")
+            write(project, "eu", 1)
+            add_again("account", "integer")
+            write(project, "us", 2)
+            replace_key_function(project, "name")
+            write(project, "ap", 3)
+            old, new = [["1", "eu"]] * 3, [["3", "ap"]] * 3
+            assert row_keys(project) == [*old, *[["us", "2"]] * 3, *new]
+
+            reorder(project, min_id=4, max_id=6)
+            assert row_keys(project) == [*old, *[["2", "us"]] * 3, *new]
+            reorder(project, min_id=4, max_id=6, order="position")
+            assert row_keys(project) == [*old, *[["us", "2"]] * 3, *new]
+
+            reorder(project, max_id=6)
+            assert row_keys(project)[:3] == [["eu", "1"]] * 3
+
     @pytest.mark.parametrize(
         "options", [{}, {"max_id": 100}, {"with_function_change": True}]
     )
