@@ -1,6 +1,7 @@
 """Session writes that change no audited table, or only through a cascade."""
 
 import itertools
+import logging
 from typing import Any
 
 import pytest
@@ -9,6 +10,8 @@ from sqlalchemy import event
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.orm import Session
 
+from flask_postgresql_audit import core
+from flask_postgresql_audit.core import ImproperlyConfigured
 from tests.app import Article, CascadeChild, CascadeParent, audit, db
 from tests.test_core import audit_getters, cleanup_audited_row  # noqa: F401
 from tests.test_session_attribution import actors, transaction_ids
@@ -41,6 +44,13 @@ def family(row_id):
             sa.insert(CascadeChild.__table__).values(id=row_id, parent_id=row_id)
         )
     return row_id
+
+
+@pytest.fixture
+def messages(monkeypatch, caplog):
+    monkeypatch.setattr(core.logger, "disabled", False)
+    caplog.set_level(logging.WARNING, logger=core.logger.name)
+    return lambda: [record.getMessage() for record in caplog.records]
 
 
 def insert_parent(session: Session, row_id: int, how: str) -> None:
@@ -227,3 +237,81 @@ class TestCommit:
                 with pytest.raises(ProgrammingError, match="pga_transaction"):
                     session.commit()
             transaction.rollback()
+
+
+@pytest.fixture
+def unmigrated():
+    """A connection to a database that still has the column type from before 1.2.0."""
+    prefix = audit.context["schema_prefix"]
+    with db.engine.connect() as connection:
+        transaction = connection.begin()
+        connection.execute(
+            sa.text(
+                f"ALTER TABLE {prefix}pga_transaction ALTER COLUMN "
+                "native_transaction_id TYPE bigint USING "
+                "native_transaction_id::text::bigint"
+            )
+        )
+        verified = set(audit._verified_binds)
+        audit._verified_binds.clear()
+        yield connection
+        transaction.rollback()
+        audit._verified_binds.update(verified)
+
+
+class TestBeforeTheXid8Migration:
+    @pytest.mark.parametrize("how", ["flush", "orm", "bulk", "core"])
+    def test_unaudited_writes_succeed(self, unmigrated, row_id, how):
+        with Session(unmigrated) as session:
+            insert_parent(session, row_id, how)
+            session.flush()
+            assert session.get(CascadeParent, row_id) is not None
+
+    def test_unaudited_write_in_a_cte_succeeds(self, unmigrated, row_id):
+        insert = sa.insert(CascadeParent).values(id=row_id).returning(CascadeParent.id)
+        with Session(unmigrated) as session:
+            assert session.scalar(sa.select(insert.cte())) == row_id
+
+    def test_warns_once_per_bind(self, unmigrated, row_id, messages):
+        with Session(unmigrated) as session:
+            insert_parent(session, row_id, "flush")
+            session.execute(
+                sa.update(CascadeParent)
+                .where(CascadeParent.id == row_id)
+                .values(name="a")
+            )
+        assert len([m for m in messages() if "bigint-to-xid8" in m]) == 1
+
+    @pytest.mark.parametrize("how", ["flush", "orm", "core"])
+    def test_audited_writes_fail(self, unmigrated, row_id, how):
+        with (
+            Session(unmigrated) as session,
+            pytest.raises(ImproperlyConfigured, match="xid8 is required"),
+        ):
+            if how == "flush":
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+            else:
+                target: Any = Article if how == "orm" else Article.__table__
+                session.execute(sa.insert(target).values(id=row_id, name="a"))
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            sa.text("INSERT INTO cascade_parent (id) VALUES (1)"),
+            sa.insert(sa.table("article", sa.column("id"))).values(id=1),
+            sa.insert(CascadeParent)
+            .values(id=1)
+            .add_cte(sa.delete(Article).where(Article.id == 1).cte()),
+            sa.insert(CascadeParent)
+            .values(id=1)
+            .add_cte(sa.text("DELETE FROM article WHERE id = 1").columns().cte()),
+        ],
+        ids=["text", "same-name", "audited-cte", "text-cte"],
+    )
+    def test_writes_that_may_be_audited_fail(self, unmigrated, statement):
+        with (
+            Session(unmigrated) as session,
+            pytest.raises(ImproperlyConfigured, match="xid8 is required"),
+        ):
+            session.execute(statement)

@@ -833,14 +833,17 @@ def _is_dml_statement(statement: t.Any) -> bool:
         return False  # for example a Sequence
     # PostgreSQL also runs DML in the CTEs of a SELECT.
     return any(
-        getattr(element, "is_dml", False)
-        or (
-            # Other text elements are fragments, such as a WHERE condition.
-            isinstance(element, (sa.TextualSelect, orm.FromStatement))
-            and isinstance(element.element, TextClause)
-            and _is_dml_text(element.element)
-        )
+        getattr(element, "is_dml", False) or _is_textual_dml(element)
         for element in _iterate_elements(statement)
+    )
+
+
+def _is_textual_dml(element: t.Any) -> bool:
+    # Other text elements are fragments, such as a WHERE condition.
+    return (
+        isinstance(element, (sa.TextualSelect, orm.FromStatement))
+        and isinstance(element.element, TextClause)
+        and _is_dml_text(element.element)
     )
 
 
@@ -1108,6 +1111,7 @@ class PostgreSQLAudit:
         self._paused_transactions: WeakSet[sa.Transaction] = WeakSet()
         self._warned_autocommit_pools: WeakSet[sa.Pool] = WeakSet()
         self._warned_missing_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
+        self._warned_unmigrated_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
         self._non_postgres_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
         # Actors of writes that may reach an audited table, for example by a cascade.
         self._late_values: WeakKeyDictionary[
@@ -1198,7 +1202,13 @@ class PostgreSQLAudit:
         session: orm.Session,
         write_bind: sa.Connection | sa.Engine | None = None,
         transaction_bind: sa.Connection | sa.Engine | None = None,
+        *,
+        audited: bool = True,
     ) -> bool:
+        """Return whether a write can record its transaction.
+
+        Only a write that may be ``audited`` fails if the column has the old type.
+        """
         bind = transaction_bind
         if bind is None:
             bind = self._transaction_bind(session)
@@ -1256,6 +1266,18 @@ class PostgreSQLAudit:
                     relname,
                 )
                 self._warned_missing_binds.add(bind)
+            return False
+        if type_name != "xid8" and not audited:
+            if bind not in self._warned_unmigrated_binds:
+                logger.warning(
+                    "%s.native_transaction_id has type %r instead of xid8; writes to "
+                    "audited tables fail until the generated bigint-to-xid8 "
+                    "migration has run, and changes that other writes cause in "
+                    "audited tables are recorded without an actor",
+                    relname,
+                    type_name,
+                )
+                self._warned_unmigrated_binds.add(bind)
             return False
         if type_name != "xid8":
             raise ImproperlyConfigured(
@@ -1501,25 +1523,40 @@ class PostgreSQLAudit:
             )
         if not _is_same_database(transaction_bind, statement_bind):
             return
-        if audit_mappers or self._writes_audited_table(statement):
+        audited = bool(audit_mappers) or self._writes_audited_table(statement)
+        if audited:
             self._insert_transaction(session, statement_bind, transaction_bind)
             return
-        if not self._attribute_late(session, statement_bind, transaction_bind):
+        if not self._attribute_late(
+            session, statement_bind, transaction_bind, audited=audited is None
+        ):
             return
         result = orm_execute_state.invoke_statement()
         self._fill_placeholders(session)
         return result
 
-    def _writes_audited_table(self, statement: t.Any) -> bool:
-        """Return whether DML is known to write to an audited table by itself."""
-        if not isinstance(statement, ClauseElement):
-            return False
+    def _writes_audited_table(self, statement: t.Any) -> bool | None:
+        """Return whether DML writes to an audited table by itself.
+
+        ``None`` means that it cannot be told, for example because it is textual SQL.
+        """
+        if not isinstance(statement, ClauseElement) or isinstance(
+            statement, TextClause
+        ):
+            return None
         tables = {sa.inspect(cls).local_table for cls in self.pg_audit_classes}
-        return any(
-            getattr(element, "is_dml", False)
-            and getattr(element, "table", None) in tables
-            for element in _iterate_elements(statement)
-        )
+        names = {getattr(table, "name", None) for table in tables}
+        result: bool | None = False
+        for element in _iterate_elements(statement):
+            if getattr(element, "is_dml", False):
+                table = getattr(element, "table", None)
+                if table in tables:
+                    return True
+                if not isinstance(table, sa.Table) or table.name in names:
+                    result = None
+            elif _is_textual_dml(element):
+                result = None
+        return result
 
     def receive_before_flush(self, session: orm.Session, flush_context, instances):
         self._late_flushes.discard(session)
@@ -1548,7 +1585,9 @@ class PostgreSQLAudit:
             write_bind = min(write_binds, key=lambda b: isinstance(b, sa.Engine))
             if modified:
                 self._insert_transaction(session, write_bind, transaction_bind)
-            elif self._attribute_late(session, write_bind, transaction_bind):
+            elif self._attribute_late(
+                session, write_bind, transaction_bind, audited=False
+            ):
                 self._late_flushes.add(session)
 
     def receive_after_flush(self, session: orm.Session, flush_context):
@@ -1639,6 +1678,8 @@ class PostgreSQLAudit:
         session: orm.Session,
         write_bind: sa.Connection | sa.Engine | None,
         transaction_bind: sa.Connection | sa.Engine | None,
+        *,
+        audited: bool = True,
     ) -> sa.Connection | None:
         """Return the connection of a write if it can record an actor."""
         if write_bind is None:
@@ -1647,7 +1688,7 @@ class PostgreSQLAudit:
             write_bind is None
             or not self._is_enabled_for_session(session)
             or not self._check_transaction_column_type(
-                session, write_bind, transaction_bind
+                session, write_bind, transaction_bind, audited=audited
             )
         ):
             return None
@@ -1665,6 +1706,8 @@ class PostgreSQLAudit:
         session: orm.Session,
         write_bind: sa.Connection | sa.Engine,
         transaction_bind: sa.Connection | sa.Engine | None,
+        *,
+        audited: bool,
     ) -> bool:
         """Prepare a write that is not known to change an audited table.
 
@@ -1673,7 +1716,7 @@ class PostgreSQLAudit:
         Writing the row first would leave it unused in every other case.
         """
         connection = self._attributable_connection(
-            session, write_bind, transaction_bind
+            session, write_bind, transaction_bind, audited=audited
         )
         transaction = session.get_transaction()
         if connection is None or transaction is None:
