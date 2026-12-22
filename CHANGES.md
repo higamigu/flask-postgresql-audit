@@ -10,7 +10,7 @@ release.
 -   List 1.3.x as the supported release line in `SECURITY.md`.
 -   Check README snippets in the test suite for valid syntax, undefined names and imports that do not resolve.
 -   Check the contents and metadata of the wheel and sdist in CI and before publishing.
--   Adopt a compatibility policy: a release's migration must keep working with the previous release's code. CI checks it by writing with both versions before and after the migration and after a downgrade.
+-   Adopt a compatibility policy: a release's migration must keep working with the previous release's code. CI checks it by writing with both versions before and after the migration, and with the previous release after a downgrade.
 
 ## 1.3.0 (2026-12-22)
 
