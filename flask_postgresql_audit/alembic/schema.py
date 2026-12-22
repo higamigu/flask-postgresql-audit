@@ -22,6 +22,9 @@ class SchemaCreate(SchemaOperation):
     def reverse(self) -> MigrateOperation:
         return SchemaDrop(self.schema_name)
 
+    def to_diff_tuple(self) -> tuple[str, str]:
+        return ("create_schema", self.schema_name)
+
 
 @Operations.register_operation("drop_schema", "invoke_for_schema")
 class SchemaDrop(SchemaOperation):
@@ -37,6 +40,9 @@ class SchemaDrop(SchemaOperation):
 
     def reverse(self) -> MigrateOperation:
         return SchemaCreate(self.schema_name)
+
+    def to_diff_tuple(self) -> tuple[str, str]:
+        return ("drop_schema", self.schema_name)
 
 
 # Implementations #
