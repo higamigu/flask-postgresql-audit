@@ -375,8 +375,13 @@ For bulk writes that need an actor, use
     `Session` write reaches one through a trigger or cascade, the audit trigger creates
     the row, and it receives the actor right after the write and again when the
     transaction commits. For `session.execute()` with a custom `Session.get_bind()` that
-    does not accept `**kw`, this happens only when the transaction commits. If the current role cannot read or update `pga_transaction` at
-    that point, the commit succeeds and a warning is logged.
+    does not accept `**kw`, this happens only when the transaction commits. If the
+    current role cannot read or update `pga_transaction` at that point, the commit
+    succeeds and a warning is logged.
+-   All activities of a transaction share one actor. If the actor changes before the
+    commit, for example in a job that acts for several users, it is the actor of the
+    first `Session` write that changes an audited table. Commit before you switch to
+    another actor.
 -   A deferred constraint trigger runs during the commit, which is too late for this. If
     only such a trigger changes an audited table, the activity has no actor.
 -   In `AUTOCOMMIT` mode every statement is its own transaction, so a row written
@@ -933,7 +938,7 @@ too: `attach_listener(actor_id_getter=my_actor_id)`.
 - **`Docstatus` states**: `DRAFT` (`"draft"`), `SUBMITTED` (`"submitted"`), `CANCELLED` (`"cancelled"`), `REVISED` (`"revised"`). The `docstatus_enum` PostgreSQL type stores member names (`DRAFT`, `SUBMITTED`, ...), so audit `changed_data` shows `'docstatus': 'DRAFT'`.
 - **`doc.bump()`**: Advances document status (`DRAFT` -> `SUBMITTED` -> `CANCELLED`).
 - **`doc.revise(new_doc)`**: Creates a new revision `new_doc` from a `CANCELLED` document and sets state to `REVISED`.
-- **`doc.delete(session)`**: Deletes a `DRAFT` document. If it was a revision, reverts parent document status back to `CANCELLED`. In between, it flushes the whole session, also under `no_autoflush`, so that a constraint which allows one active document is not violated. Other pending objects must be complete at that point, and rows that refer to the revision must be deleted before. During a flush, for example in a `before_flush` listener, it cannot do this, and such a constraint still fails.
+- **`doc.delete(session)`**: Deletes a `DRAFT` document. If it was a revision, reverts parent document status back to `CANCELLED`. In between, it flushes the whole session, also under `no_autoflush`, so that a constraint which allows one active document is not violated. Other pending objects must be complete at that point, and rows that refer to the revision, and are not removed or unlinked by a cascade, must be deleted before. During a flush, for example in a `before_flush` listener, it cannot do this, and such a constraint still fails.
 - **Automatic Fields**: `created_by`, `created_on`, `submitted_by`, `submitted_on`, `cancelled_by`, `cancelled_on` are automatically set during session flush events.
 
 ### Custom PostgreSQL Aggregates (`alembic_utils`)
