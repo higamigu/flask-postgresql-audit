@@ -234,11 +234,21 @@ When `schema_name` is omitted, `init_app()` resolves the default schema from
 `public`). Models without an explicit `__table_args__["schema"]` use the same
 resolved default schema for triggers and `fetch_activity()`.
 
-If `current_schema()` is not `public`, set `schema_name="public"` to keep both audit
-tables and functions in `public`. `default_schema="public"` moves the functions,
-triggers and lookups, but not the audit tables, so on a new installation the first
-migration would fail. Old `public.*` audit functions are not removed automatically
-when the default schema changes.
+On a new installation where `current_schema()` is not `public`, either leave both
+options unset, which puts the audit tables and functions in `current_schema()`, or use
+a dedicated schema that is not on the `search_path`, such as `schema_name="audit"`:
+
+-   Do not set `schema_name="public"` while `public` is also on the `search_path`. The
+    next autogenerate then proposes dropping the audit tables, and applying that
+    migration **deletes all audit history**. If you already use this setup, check every
+    generated migration for `op.drop_table('pga_activity')` and
+    `op.drop_table('pga_transaction')` before applying it.
+-   `default_schema="public"` moves the functions, triggers and lookups, but not the
+    audit tables, so the first migration would fail. It is meant for upgrades from
+    1.2.x, where the tables already exist.
+
+Old `public.*` audit functions are not removed automatically when the default schema
+changes.
 
 Alembic must also be told to track schemas other than the default one. Set
 `include_schemas=True` in `env.py`, next to the `reorder_migration_ops` setup
@@ -716,7 +726,7 @@ After running it, treat your next upgrade like the first one: record the highest
 
 If you skip it, record the highest `pga_activity.id` after the downgrade and before
 resuming writes. When you upgrade again later, record the highest ID as before and
-add `AND activity.id > <that ID>` to the first statement. Without that lower bound it
+add `AND activity.id > <ID recorded after the downgrade>` to the first statement. Without that lower bound it
 would scramble the rows that are still in column-name order. If you never ran the
 first statement, also run it once for the rows from before the original upgrade
 migration, using that migration's recorded ID as the upper bound.
