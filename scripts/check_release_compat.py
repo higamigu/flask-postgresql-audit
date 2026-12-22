@@ -4,7 +4,7 @@
 A release's migration must keep working with the previous release's code, so
 that applications can deploy and migrate in either order. This installs both
 versions in separate environments, then writes audited rows with each of them
-before the migration, after it, and after downgrading it.
+before and after the migration, and with the previous release after a downgrade.
 
 It needs `uv` and a running PostgreSQL server (POSTGRES_* variables), where it
 creates and drops its own databases.
@@ -26,6 +26,7 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import quote
 
 from check_dist import package_version
 
@@ -83,8 +84,8 @@ def installed_version(python: Path) -> str:
 
 def database_url(name: str) -> str:
     env = os.environ.get
-    user = env("POSTGRES_USER", "postgres")
-    password = env("POSTGRES_PASSWORD", "postgres")
+    user = quote(env("POSTGRES_USER", "postgres"), safe="")
+    password = quote(env("POSTGRES_PASSWORD", "postgres"), safe="")
     port = env("POSTGRES_PORT", "5432")
     return f"postgresql+psycopg://{user}:{password}@localhost:{port}/{name}"
 

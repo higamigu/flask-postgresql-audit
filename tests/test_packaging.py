@@ -24,6 +24,8 @@ def _load_check_dist():
     path = REPO_ROOT / "scripts" / "check_dist.py"
     if not path.exists():
         pytest.skip("scripts/ is not included in the sdist")
+    if not (REPO_ROOT / ".git").exists():
+        pytest.skip("check_dist.py needs a git checkout")
     spec = importlib.util.spec_from_file_location("check_dist", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

@@ -49,6 +49,10 @@ def fenced_blocks(markdown: str) -> list[tuple[str, str]]:
     for line in markdown.splitlines():
         match = FENCE.match(line)
         if fence is None:
+            # A fence in a quote or on the line of a list marker.
+            assert match or not re.search(r"`{3}|~{3}", line), (
+                f"unsupported code block position: {line!r}"
+            )
             if match is not None:
                 fence, language = match.groups()
                 assert language in LANGUAGES, f"unknown code block style: {line!r}"
@@ -156,6 +160,12 @@ def test_fenced_blocks_finds_every_fence_style(markdown):
 def test_fenced_blocks_rejects_unknown_languages(info):
     with pytest.raises(AssertionError, match="unknown code block style"):
         fenced_blocks(f"```{info}\nx = 1\n```")
+
+
+@pytest.mark.parametrize("line", ["> ```python", "- ```python", "1. ~~~python"])
+def test_fenced_blocks_rejects_unsupported_positions(line):
+    with pytest.raises(AssertionError, match="unsupported code block position"):
+        fenced_blocks(f"{line}\n  x = 1\n  ```")
 
 
 def test_fenced_blocks_rejects_an_unclosed_block():
