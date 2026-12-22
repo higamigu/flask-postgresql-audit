@@ -64,10 +64,16 @@ class CreateDocstatusEnumOp(DocstatusEnumOperation):
     @property
     def statement(self) -> str:
         values = ", ".join(quote_sql_literal(value) for value in self.enums)
+        name = quote_sql_literal(self.type_name)
         return (
             "DO $$ BEGIN "
             f"CREATE TYPE {self.type_name} AS ENUM ({values}); "
-            "EXCEPTION WHEN duplicate_object THEN NULL; END $$"
+            "EXCEPTION WHEN duplicate_object THEN "
+            # Using an unrelated type would only fail later, when rows are written.
+            f"IF ARRAY[{values}] <> ARRAY(SELECT enumlabel::text FROM pg_enum "
+            f"WHERE enumtypid = to_regtype({name}) ORDER BY enumsortorder) THEN "
+            f"RAISE EXCEPTION 'type % already exists with other labels', {name}; "
+            "END IF; END $$"
         )
 
     def reverse(self) -> DropDocstatusEnumOp:
@@ -117,10 +123,13 @@ def _new_column_types(op: MigrateOperation) -> t.Iterator[object]:
 
 
 def add_docstatus_enum_op(upgrade_ops: ops.UpgradeOps) -> None:
-    """Create the shared type before the first operation that needs it."""
-    for position, op in enumerate(upgrade_ops.ops):
+    """Create the type, once per schema, before the first operation that needs it."""
+    result: list[MigrateOperation] = []
+    schemas: set[str | None] = set()
+    for op in upgrade_ops.ops:
         for type_ in _new_column_types(op):
-            if _is_shared_enum(type_):
-                create_op = CreateDocstatusEnumOp(type_.enums, type_.schema)
-                upgrade_ops.ops.insert(position, create_op)
-                return
+            if _is_shared_enum(type_) and type_.schema not in schemas:
+                schemas.add(type_.schema)
+                result.append(CreateDocstatusEnumOp(type_.enums, type_.schema))
+        result.append(op)
+    upgrade_ops.ops[:] = result
