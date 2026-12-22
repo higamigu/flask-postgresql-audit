@@ -1529,14 +1529,12 @@ class PostgreSQLAudit:
         session = orm_execute_state.session
         self._sync_connections(session)
         bind_arguments = getattr(orm_execute_state, "bind_arguments", None) or {}
-        # Before the shard chooser runs, a mapperless write has no single
-        # bind. Let the chooser fan it out and the triggers on each shard
-        # supply a placeholder rather than attributing it to a guessed bind.
-        if (
-            isinstance(session, ShardedSession)
-            and bind_arguments.get("mapper") is None
-            and bind_arguments.get("shard_id") is None
-        ):
+        sharded_core = (
+            isinstance(session, ShardedSession) and bind_arguments.get("mapper") is None
+        )
+        if sharded_core and bind_arguments.get("shard_id") is None:
+            # The execute chooser may fan out to multiple shards. There is
+            # no single bind to attribute before routing.
             return
         try:
             statement_bind = session.get_bind(**bind_arguments)
@@ -1552,7 +1550,11 @@ class PostgreSQLAudit:
             # for its engine as well, but cannot add it after the engine.
             if not _is_same_database(mapper_bind, statement_bind):
                 statement_bind = mapper_bind
-        transaction_bind = self._transaction_bind(session)
+        # For an explicit shard, asking the mapper chooser again could
+        # select a different database than the one receiving the write.
+        transaction_bind = (
+            statement_bind if sharded_core else self._transaction_bind(session)
+        )
         if not _is_same_database(transaction_bind, statement_bind):
             # get_bind() may choose the bind by the kind of statement, for example to
             # send only writes to a leader.
