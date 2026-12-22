@@ -240,12 +240,14 @@ a dedicated schema that is not on the `search_path`, such as `schema_name="audit
 
 -   Do not set `schema_name="public"` while `public` is also on the `search_path`. The
     next autogenerate then proposes dropping the audit tables, and applying that
-    migration **deletes all audit history**. If you already use this setup, check every
-    generated migration for `op.drop_table('pga_activity')` and
+    migration **deletes all audit history**. If you already use this setup, replace
+    `schema_name="public"` with `default_schema="public"` and add the `include_name`
+    function below. The next migration then only renames an index. Until you have done
+    so, check every generated migration for `op.drop_table('pga_activity')` and
     `op.drop_table('pga_transaction')` before applying it.
 -   `default_schema="public"` moves the functions, triggers and lookups, but not the
-    audit tables, so the first migration would fail. It is meant for upgrades from
-    1.2.x, where the tables already exist.
+    audit tables, so the first migration would fail. It is meant for installations
+    whose tables already exist in `public`.
 
 Old `public.*` audit functions are not removed automatically when the default schema
 changes.
@@ -260,7 +262,9 @@ on the `search_path` but not in `current_schema()`, for example in `public` with
 them twice, once with and once without a schema, and proposes dropping the one that no
 model matches. That is the real table. This also affects the audit tables if
 `schema_name` is not set, and giving the models an explicit schema does not help. Leave
-such models without a schema and limit the schemas Alembic compares:
+such models without a schema, and limit the schemas Alembic compares by adding this
+after the `conf_args` lines in `env.py`. Replace `"audit"` with your `schema_name`, and
+add every other schema that your models name explicitly:
 
 ```python
 def include_name(name, type_, parent_names):
@@ -271,6 +275,11 @@ def include_name(name, type_, parent_names):
 
 conf_args["include_name"] = include_name
 ```
+
+Without Flask-Migrate, pass `include_name=include_name` to `context.configure()`
+instead. If the tables were created in `public` before `current_schema()` changed, also
+pass `default_schema="public"` to `PostgreSQLAudit`. Otherwise the next migration tries
+to create the triggers in the new schema and fails.
 
 ## Custom Actor ID getter
 By default, the actor is `flask_login.current_user.id` when Flask-Login is
