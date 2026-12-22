@@ -164,7 +164,7 @@ def compare_audit_schema(
 
         # Alembic cannot reflect exclusion constraints, so the legacy
         # native transaction ID exclusion constraint used before 1.2.0
-        # must be dropped explicitly before the unique constraint is created.
+        # must be dropped explicitly before the replacement index is created.
         if constraint_op := legacy_constraint_op(
             connection, audit.context["schema_name"]
         ):
@@ -266,6 +266,17 @@ def _add_xid8_import(directive: MigrationScript) -> None:
     imports.add("import flask_postgresql_audit.types")
 
 
+def _sanitize_unique_constraint_options(container: ops.OpContainer) -> None:
+    for op in container.ops:
+        if isinstance(op, ops.OpContainer):
+            _sanitize_unique_constraint_options(op)
+            continue
+        if isinstance(op, ops.CreateUniqueConstraintOp) and (
+            op.kw.get("postgresql_nulls_not_distinct") is False
+        ):
+            op.kw.pop("postgresql_nulls_not_distinct")
+
+
 def reorder_migration_ops(context, revision, directives: list[MigrationScript]):
     """
     Alembic directive listener that reorders operations into dependency order:
@@ -285,10 +296,12 @@ def reorder_migration_ops(context, revision, directives: list[MigrationScript]):
 
     for directive in directives:
         if hasattr(directive, "upgrade_ops") and directive.upgrade_ops is not None:
+            _sanitize_unique_constraint_options(directive.upgrade_ops)
             _sanitize_entity_variable_names(directive.upgrade_ops)
             directive.upgrade_ops.ops = _reorder_ops(list(directive.upgrade_ops.ops))
 
         if hasattr(directive, "downgrade_ops") and directive.downgrade_ops is not None:
+            _sanitize_unique_constraint_options(directive.downgrade_ops)
             _sanitize_entity_variable_names(directive.downgrade_ops)
             directive.downgrade_ops.ops = _reorder_ops(
                 list(directive.downgrade_ops.ops)

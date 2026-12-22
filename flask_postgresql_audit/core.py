@@ -13,7 +13,6 @@ from alembic_utils.replaceable_entity import ReplaceableEntity
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event, orm
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import (
     DBAPIError,
     PendingRollbackError,
@@ -1249,24 +1248,52 @@ class PostgreSQLAudit:
 
             token = _inserting_audit_transaction.set(True)
             try:
-                statement = pg_insert(self.Transaction).values(**values)
-                statement = statement.on_conflict_do_update(
-                    constraint="pga_transaction_unique_native_tx_id",
-                    set_={
-                        "actor_id": statement.excluded.actor_id,
-                        "client_addr": statement.excluded.client_addr,
-                    },
-                    where=(
-                        self.Transaction.actor_id.is_(None)
-                        & self.Transaction.client_addr.is_(None)
-                        & (self.Transaction.issued_at >= statement.excluded.issued_at)
-                        & (
-                            statement.excluded.actor_id.is_not(None)
-                            | statement.excluded.client_addr.is_not(None)
-                        )
-                    ),
+                table = self.Transaction.__table__
+                current_time = sa.func.timezone("UTC", sa.func.now())
+                current_transaction = sa.and_(
+                    table.c.native_transaction_id == sa.func.pg_current_xact_id(),
+                    table.c.issued_at >= current_time,
                 )
-                session.execute(statement)
+                session.execute(
+                    sa.update(table)
+                    .where(
+                        current_transaction,
+                        table.c.actor_id.is_(None),
+                        table.c.client_addr.is_(None),
+                    )
+                    .values(
+                        actor_id=values["actor_id"],
+                        client_addr=values["client_addr"],
+                    )
+                )
+                session.execute(
+                    sa.insert(table).from_select(
+                        [
+                            "native_transaction_id",
+                            "issued_at",
+                            "client_addr",
+                            "actor_id",
+                        ],
+                        sa.select(
+                            sa.func.pg_current_xact_id(),
+                            current_time,
+                            sa.literal(
+                                values["client_addr"],
+                                type_=table.c.client_addr.type,
+                            ),
+                            sa.literal(
+                                values["actor_id"],
+                                type_=table.c.actor_id.type,
+                            ),
+                        ).where(
+                            ~sa.exists(
+                                sa.select(1)
+                                .select_from(table)
+                                .where(current_transaction)
+                            )
+                        ),
+                    )
+                )
             finally:
                 _inserting_audit_transaction.reset(token)
 

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import ForeignKey, PrimaryKeyConstraint, Table, Uuid
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from flask_postgresql_audit import Audit, PostgreSQLAudit
@@ -59,6 +60,12 @@ class Article(BaseModel, Audit):
     __tablename__ = "article"
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str]
+
+
+class JsonbArticle(BaseModel, Audit):
+    __tablename__ = "jsonb_article"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    meta: Mapped[dict] = mapped_column(JSONB)
 
 
 class UuidArticle(BaseModel, Audit):
