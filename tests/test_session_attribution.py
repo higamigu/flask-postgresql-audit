@@ -255,3 +255,32 @@ class TestSchemaTranslateMap:
                 )
                 assert rows.scalars().all() == ["test_actor"]
                 session.rollback()
+
+
+def test_reused_transaction_id_does_not_fail_with_the_old_constraint():
+    """1.2.x created a unique constraint that 1.3.0 replaces with an index."""
+    transactions = f"{audit.context['schema_prefix']}pga_transaction"
+    with db.engine.connect() as connection:
+        connection.execute(
+            sa.text(
+                f"ALTER TABLE {transactions} ADD CONSTRAINT old_unique "
+                "UNIQUE (native_transaction_id)"
+            )
+        )
+        connection.execute(
+            sa.text(
+                f"INSERT INTO {transactions} (native_transaction_id, issued_at) "
+                "VALUES (pg_current_xact_id(), now() - interval '2 days')"
+            )
+        )
+        with Session(connection) as session:
+            with audit.disable(session):
+                pass
+            audit.insert_transaction(session)
+            count = session.scalar(
+                sa.select(sa.func.count())
+                .select_from(audit.Transaction.__table__)
+                .where(_is_current_transaction())
+            )
+            assert count == 1
+            session.rollback()

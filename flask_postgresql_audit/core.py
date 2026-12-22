@@ -14,6 +14,7 @@ from alembic_utils.replaceable_entity import ReplaceableEntity
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event, orm
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import (
     DBAPIError,
     PendingRollbackError,
@@ -1324,7 +1325,8 @@ class PostgreSQLAudit:
                     )
                 )
                 execute(
-                    sa.insert(table).from_select(
+                    postgresql.insert(table)
+                    .from_select(
                         [
                             "native_transaction_id",
                             "issued_at",
@@ -1350,6 +1352,9 @@ class PostgreSQLAudit:
                             )
                         ),
                     )
+                    # The unique constraint used before 1.3.0 also rejects an old row
+                    # with a reused transaction ID, which must not fail the write.
+                    .on_conflict_do_nothing()
                 )
             finally:
                 _inserting_audit_transaction.reset(token)
