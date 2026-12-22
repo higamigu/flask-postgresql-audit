@@ -342,6 +342,68 @@ class TestEnabledFlag:
             session.commit()
         assert len([s for s in statements if "enable_audit" in s]) == 1
 
+    @pytest.mark.parametrize("write", ["flush", "dml", "text"])
+    def test_writes_are_not_recorded_in_a_transaction_from_before(self, row_id, write):
+        with Session(db.engine) as session:
+            session.execute(sa.text("SELECT 1"))
+            audit.pg_audit_enabled = False
+            if write == "flush":
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+            elif write == "dml":
+                session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            else:
+                session.execute(
+                    sa.text("INSERT INTO article (id, name) VALUES (:id, 'a')"),
+                    {"id": row_id},
+                )
+            session.commit()
+        assert actors(row_id) == []
+
+    def test_disabling_is_sent_once(self, row_id):
+        statements = []
+
+        def record(conn, cursor, statement, *_):
+            statements.append(statement)
+
+        with Session(db.engine) as session:
+            session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            audit.pg_audit_enabled = False
+            event.listen(db.engine, "before_cursor_execute", record)
+            try:
+                for name in ("b", "c", "d"):
+                    rename(session, row_id, name)
+            finally:
+                event.remove(db.engine, "before_cursor_execute", record)
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+        assert len([s for s in statements if "enable_audit" in s]) == 1
+
+    @pytest.mark.parametrize("already_begun", [True, False])
+    def test_flag_stays_off_after_a_disable_block(self, row_id, already_begun):
+        with Session(db.engine) as session:
+            if already_begun:
+                session.execute(sa.text("SELECT 1"))
+            audit.pg_audit_enabled = False
+            with audit.disable(session):
+                session.execute(sa.text("SELECT 1"))
+            session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            audit.pg_audit_enabled = True
+            rename(session, row_id, "b")
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_flag_turned_off_inside_a_savepoint(self, row_id):
+        with Session(db.engine) as session:
+            session.execute(sa.text("SELECT 1"))
+            savepoint = session.begin_nested()
+            audit.pg_audit_enabled = False
+            session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            savepoint.rollback()
+            session.execute(sa.insert(Article).values(id=row_id, name="b"))
+            session.commit()
+        assert actors(row_id) == []
+
 
 class TestAutocommit:
     @pytest.fixture(params=["engine", "session"])
