@@ -3,6 +3,7 @@ import inspect
 import ipaddress
 import logging
 import re
+import sys
 import typing as t
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
@@ -70,6 +71,9 @@ class _DisabledSessions:
 _pg_audit_disabled_sessions: ContextVar[_DisabledSessions | None] = ContextVar(
     "pg_audit_disabled_sessions", default=None
 )
+
+if sys.version_info >= (3, 14):
+    import annotationlib
 
 if t.TYPE_CHECKING:
     from sqlalchemy.sql.functions import _FunctionGenerator
@@ -890,11 +894,25 @@ def _can_invoke_statement(session: orm.Session) -> bool:
 
     It passes an argument to ``get_bind()`` that not every override accepts.
     """
-    parameters = inspect.signature(session.get_bind).parameters
-    return "_sa_skip_events" in parameters or any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
-    )
+    options: dict[str, t.Any] = {}
+    if sys.version_info >= (3, 14):
+        # Annotations may have names that are only imported for type checking.
+        options["annotation_format"] = annotationlib.Format.STRING
+    # A decorator and the function in it must both accept the argument.
+    for follow_wrapped in (True, False):
+        try:
+            parameters = inspect.signature(
+                session.get_bind, follow_wrapped=follow_wrapped, **options
+            ).parameters
+        except (TypeError, ValueError):
+            # Not every callable has a signature.
+            return False
+        if "_sa_skip_events" not in parameters and not any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        ):
+            return False
+    return True
 
 
 def _active_savepoints(connection: sa.Connection) -> frozenset[str]:
