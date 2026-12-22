@@ -497,10 +497,10 @@ open on it, so not between a commit or rollback and the session's next statement
 audited.
 
 You can also set `audit.pg_audit_enabled = False` to disable auditing in the current
-context for transactions that begin afterwards. After you set it back to `True`, a
-transaction that is still open is audited again from the session's next flush or DML
-through `session.execute()`. Prefer `disable(session)`, which also covers a transaction
-that is already open.
+context, and back to `True` to enable it again. A transaction that is already open
+follows from the session's next flush or DML through `session.execute()`. Prefer
+`disable(session)`, which also covers other writes on the connections that the session
+has open.
 
 ## Enable Alembic Logger
 To see `pg_audit` messages while generating migrations, edit `alembic.ini`

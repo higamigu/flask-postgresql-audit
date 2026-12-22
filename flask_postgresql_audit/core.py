@@ -1300,7 +1300,12 @@ class PostgreSQLAudit:
                     connections.append(connection)
 
     def _disable_open_connections(self, session: orm.Session) -> None:
-        for connection in _open_connections(session):
+        self._disable_connections(_open_connections(session), session)
+
+    def _disable_connections(
+        self, connections: t.Iterable[sa.Connection], session: orm.Session
+    ) -> None:
+        for connection in connections:
             try:
                 self._disable_connection(connection, session)
             except (InternalError, PendingRollbackError):
@@ -1349,9 +1354,18 @@ class PostgreSQLAudit:
             if transaction is not None:
                 self._paused_transactions.discard(transaction)
 
-    def _resume_connections(self, session: orm.Session) -> None:
-        """Enable connections again that began while ``pg_audit_enabled`` was off."""
-        if self._paused_transactions and self._is_enabled_for_session(session):
+    def _sync_connections(self, session: orm.Session) -> None:
+        """Apply a change of ``pg_audit_enabled`` to transactions that are open."""
+        if not self._is_enabled_for_session(session):
+            self._disable_connections(
+                [
+                    connection
+                    for connection in _open_connections(session)
+                    if connection.get_transaction() not in self._paused_transactions
+                ],
+                session,
+            )
+        elif self._paused_transactions:
             self._restore_connections(
                 [
                     connection
@@ -1396,7 +1410,9 @@ class PostgreSQLAudit:
             else:
                 disabled.counts.pop(actual_session, None)
                 connections = disabled.connections.pop(actual_session, [])
-                self._enable_connections(connections)
+                # Otherwise _sync_connections() does this once the flag is set again.
+                if self._is_enabled_for_session(actual_session):
+                    self._enable_connections(connections)
             if not disabled.counts and token is not None:
                 _pg_audit_disabled_sessions.reset(token)
 
@@ -1427,7 +1443,7 @@ class PostgreSQLAudit:
         for mapper in audit_mappers:
             _validate_audit_args(mapper.class_, mapper)
         session = orm_execute_state.session
-        self._resume_connections(session)
+        self._sync_connections(session)
         bind_arguments = getattr(orm_execute_state, "bind_arguments", None) or {}
         try:
             statement_bind = session.get_bind(**bind_arguments)
@@ -1462,7 +1478,7 @@ class PostgreSQLAudit:
         modified = is_session_modified(session)
         if not (modified or session.new or session.deleted or session.dirty):
             return
-        self._resume_connections(session)
+        self._sync_connections(session)
         transaction_bind = self._transaction_bind(session)
         if transaction_bind is None:
             return

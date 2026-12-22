@@ -3,6 +3,10 @@
 Here you can see the full list of changes between each Flask-PostgreSQL-Audit
 release.
 
+## Unreleased
+
+-   Stop recording writes when `pg_audit_enabled` is set to `False` while a session's transaction is open, and keep them off when a `disable()` block ends while the flag is `False`. Before, these writes were recorded without an actor (#162).
+
 ## 1.3.2 (2026-12-22)
 
 -   Do not fail migrations that write through a `Session` before `pga_transaction` exists, after it is dropped, or before its `native_transaction_id` column is changed to `xid8`. Since 1.3.0, this broke upgrading an empty database if an older revision contained such a write (#160).
