@@ -983,6 +983,7 @@ class TestUpdateTriggerMatching:
                 first = by_key[(str(first_id),)]
                 assert first.old_data["name"] == "one"
                 assert first.changed_data == {"name": "changed"}
+                assert first.transaction_id is not None
         finally:
             cleanup_audited_row(Article, first_id)
             cleanup_audited_row(Article, second_id)
@@ -1016,6 +1017,9 @@ class TestUpdateTriggerMatching:
                     "insert",
                     "delete",
                 ]
+                assert all(
+                    activity.transaction_id is not None for activity in old_activities
+                )
                 assert old_activities[-1].old_data["id"] == old_id
                 assert old_activities[-1].old_data["name"] == "before"
                 assert old_activities[-1].changed_data == {}
@@ -1030,9 +1034,100 @@ class TestUpdateTriggerMatching:
                 assert new_activity.old_data == {}
                 assert new_activity.changed_data["id"] == new_id
                 assert new_activity.changed_data["name"] == "after"
+                assert new_activity.transaction_id is not None
         finally:
             cleanup_audited_row(Article, old_id)
             cleanup_audited_row(Article, new_id)
+
+    def test_core_primary_key_update_uses_placeholder_transaction(self):
+        old_id = 990004
+        new_id = 990014
+        try:
+            with db.engine.begin() as connection:
+                connection.execute(
+                    sa.text("INSERT INTO article (id, name) VALUES (:id, :name)"),
+                    {"id": old_id, "name": "before-core"},
+                )
+            with db.engine.begin() as connection:
+                transaction = audit.Transaction.__table__
+                before = connection.scalar(
+                    sa.select(sa.func.count()).select_from(transaction)
+                )
+                connection.execute(
+                    sa.text(
+                        "UPDATE article SET id = :new_id, name = 'after-core' "
+                        "WHERE id = :old_id"
+                    ),
+                    {"old_id": old_id, "new_id": new_id},
+                )
+                after = connection.scalar(
+                    sa.select(sa.func.count()).select_from(transaction)
+                )
+                assert before is not None
+                assert after == before + 1
+
+                activity = audit.Activity.__table__
+                rows = connection.execute(
+                    sa.select(activity.c.verb, activity.c.transaction_id)
+                    .where(
+                        activity.c.table_name == "article",
+                        activity.c.row_key.in_([[str(old_id)], [str(new_id)]]),
+                    )
+                    .order_by(activity.c.id)
+                ).all()
+                assert [row.verb for row in rows] == ["insert", "delete", "insert"]
+                assert rows[1].transaction_id is not None
+                assert rows[2].transaction_id == rows[1].transaction_id
+                assert rows[1].transaction_id != rows[0].transaction_id
+        finally:
+            cleanup_audited_row(Article, old_id)
+            cleanup_audited_row(Article, new_id)
+
+    def test_update_without_primary_key_records_delete_and_insert_pairs(self):
+        table_name = "no_pk_update_probe"
+        prefix = audit.context["schema_prefix"]
+        db.session.execute(sa.text(f"DROP TABLE IF EXISTS {table_name} CASCADE"))
+        db.session.execute(sa.text(f"CREATE TABLE {table_name} (a integer, b text)"))
+        db.session.execute(
+            sa.text(
+                f"CREATE TRIGGER no_pk_update_insert AFTER INSERT ON {table_name} "
+                "REFERENCING NEW TABLE AS new_table FOR EACH STATEMENT "
+                f"EXECUTE PROCEDURE {prefix}create_activity()"
+            )
+        )
+        db.session.execute(
+            sa.text(
+                f"CREATE TRIGGER no_pk_update_update AFTER UPDATE ON {table_name} "
+                "REFERENCING OLD TABLE AS old_table NEW TABLE AS new_table "
+                f"FOR EACH STATEMENT EXECUTE PROCEDURE {prefix}create_activity()"
+            )
+        )
+        db.session.execute(
+            sa.text(
+                f"CREATE TRIGGER no_pk_update_delete AFTER DELETE ON {table_name} "
+                "REFERENCING OLD TABLE AS old_table FOR EACH STATEMENT "
+                f"EXECUTE PROCEDURE {prefix}create_activity()"
+            )
+        )
+        db.session.execute(
+            sa.text(
+                f"INSERT INTO {table_name} (a, b) VALUES "
+                "(1, 'one'), (2, 'two'), (3, 'three')"
+            )
+        )
+        db.session.execute(sa.text(f"UPDATE {table_name} SET b = 'changed'"))
+
+        activities = db.session.scalars(
+            sa.select(audit.Activity)
+            .where(audit.Activity.table_name == table_name)
+            .order_by(audit.Activity.id)
+        ).all()
+        assert len(activities) == 9
+        assert [activity.verb for activity in activities].count("insert") == 6
+        assert [activity.verb for activity in activities].count("delete") == 3
+        assert [activity.verb for activity in activities].count("update") == 0
+        assert all(activity.row_key == [] for activity in activities)
+        assert all(activity.transaction_id is not None for activity in activities)
 
 
 class TestNewRowsWithoutTrackedChanges:
