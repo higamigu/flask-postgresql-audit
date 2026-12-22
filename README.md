@@ -231,11 +231,14 @@ raise `ValueError`.
 
 When `schema_name` is omitted, `init_app()` resolves the default schema from
 `current_schema()` using the default engine's `search_path` (falling back to
-`public`). Pass `default_schema="public"` (or set `schema_name="public"`) to
-keep audit functions and tables in `public`; old `public.*` audit functions are
-not removed automatically when the default schema changes. Models without an
-explicit `__table_args__["schema"]` use the same resolved default schema for
-triggers and `fetch_activity()`.
+`public`). Models without an explicit `__table_args__["schema"]` use the same
+resolved default schema for triggers and `fetch_activity()`.
+
+If `current_schema()` is not `public`, set `schema_name="public"` to keep both audit
+tables and functions in `public`. `default_schema="public"` moves the functions,
+triggers and lookups, but not the audit tables, so on a new installation the first
+migration would fail. Old `public.*` audit functions are not removed automatically
+when the default schema changes.
 
 Alembic must also be told to track schemas other than the default one. Set
 `include_schemas=True` in `env.py`, next to the `reorder_migration_ops` setup
@@ -539,8 +542,9 @@ all writes **before downgrading** in either of these cases:
     are done.
 -   You audit tables with composite primary keys. Keep writes stopped until both
     steps are done and the SQL in [Restoring the old order](#restoring-the-old-order)
-    has committed. Rows written between the downgrade and that SQL are already in the
-    old order, and the SQL would scramble them.
+    has committed, unless you decide to skip that SQL. Rows written between the
+    downgrade and that SQL are already in the old order, and the SQL would scramble
+    them.
 
 **Duplicate transaction IDs.** The downgrade restores a constraint on
 `pga_transaction.native_transaction_id` and can fail if duplicates exist, which
@@ -707,12 +711,15 @@ order:
 Make the same schema, table and audit-prefix replacements as above. Like the first
 statement, this one is **not idempotent**. Run it exactly once per table.
 
-If you skip it, record the highest `pga_activity.id` at the time of the downgrade.
-When you upgrade again later, add `AND activity.id > <that ID>` to the first
-statement. Without that lower bound it would scramble the rows that are still in
-column-name order. If you never ran the first statement, also run it once for
-the rows from before the original upgrade migration, using that migration's recorded
-ID as the upper bound.
+After running it, treat your next upgrade like the first one: record the highest
+`pga_activity.id` again and run the first statement again.
+
+If you skip it, record the highest `pga_activity.id` after the downgrade and before
+resuming writes. When you upgrade again later, record the highest ID as before and
+add `AND activity.id > <that ID>` to the first statement. Without that lower bound it
+would scramble the rows that are still in column-name order. If you never ran the
+first statement, also run it once for the rows from before the original upgrade
+migration, using that migration's recorded ID as the upper bound.
 
 ```sql
 BEGIN;
