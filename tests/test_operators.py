@@ -1,6 +1,7 @@
 import json
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy import text
 
 from .app import audit, db
@@ -97,10 +98,12 @@ def test_audit_functions_harden_search_path_and_catalog_lookups(test_client):
         {"schema": schema},
     )
     assert create_activity_config is not None
-    assert any(
-        "pg_catalog" in setting and "pg_temp" in setting
+    search_paths = [
+        [part.strip().strip('"') for part in setting.split("=", 1)[1].split(",")]
         for setting in create_activity_config
-    )
+        if setting.startswith("search_path=")
+    ]
+    assert search_paths == [["pg_catalog", "pg_temp"]]
 
     get_pk_values_definition = db.session.scalar(
         text(
@@ -117,6 +120,55 @@ def test_audit_functions_harden_search_path_and_catalog_lookups(test_client):
     assert get_pk_values_definition is not None
     assert "pg_catalog.pg_index" in get_pk_values_definition
     assert "pg_catalog.pg_attribute" in get_pk_values_definition
+
+
+def test_temp_shadow_tables_do_not_break_row_keys(test_client):
+    with db.engine.connect() as connection:
+        transaction = connection.begin()
+        try:
+            connection.execute(
+                text(
+                    "CREATE TEMP TABLE pg_index ("
+                    "indrelid oid, indkey int2vector, indisprimary boolean)"
+                )
+            )
+            connection.execute(
+                text(
+                    "CREATE TEMP TABLE pg_attribute ("
+                    "attrelid oid, attnum smallint, attname text, "
+                    "atttypid oid, attisdropped boolean)"
+                )
+            )
+            article_id = connection.scalar(
+                text(
+                    "INSERT INTO article (name) VALUES ('temp-shadow-probe') "
+                    "RETURNING id"
+                )
+            )
+            activity_table = audit.Activity.__table__
+            row_key = connection.scalar(
+                sa.select(activity_table.c.row_key)
+                .where(
+                    activity_table.c.table_name == "article",
+                    activity_table.c.row_key == [str(article_id)],
+                )
+                .order_by(activity_table.c.id.desc())
+            )
+            assert row_key == [str(article_id)]
+
+            direct_key = connection.scalar(
+                text(
+                    "SELECT "
+                    + audit.context["schema_prefix"]
+                    + "get_pk_values('article'::regclass, CAST(:data AS jsonb))"
+                ),
+                {"data": json.dumps({"id": 123})},
+            )
+            if isinstance(direct_key, str):
+                direct_key = json.loads(direct_key)
+            assert direct_key == ["123"]
+        finally:
+            transaction.rollback()
 
 
 JSONB_DIFF = "SELECT {schema}jsonb_diff((:new)::jsonb, (:old)::jsonb)"
