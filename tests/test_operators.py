@@ -82,6 +82,43 @@ def test_get_table_relid_is_stable(test_client):
     assert volatility == "s"
 
 
+def test_audit_functions_harden_search_path_and_catalog_lookups(test_client):
+    schema = audit.context["schema_name"]
+    create_activity_config = db.session.scalar(
+        text(
+            """
+            SELECT p.proconfig
+            FROM pg_proc AS p
+            JOIN pg_namespace AS n ON n.oid = p.pronamespace
+            WHERE p.proname = 'create_activity'
+              AND n.nspname = :schema
+            """
+        ),
+        {"schema": schema},
+    )
+    assert create_activity_config is not None
+    assert any(
+        "pg_catalog" in setting and "pg_temp" in setting
+        for setting in create_activity_config
+    )
+
+    get_pk_values_definition = db.session.scalar(
+        text(
+            """
+            SELECT pg_get_functiondef(p.oid)
+            FROM pg_proc AS p
+            JOIN pg_namespace AS n ON n.oid = p.pronamespace
+            WHERE p.proname = 'get_pk_values'
+              AND n.nspname = :schema
+            """
+        ),
+        {"schema": schema},
+    )
+    assert get_pk_values_definition is not None
+    assert "pg_catalog.pg_index" in get_pk_values_definition
+    assert "pg_catalog.pg_attribute" in get_pk_values_definition
+
+
 JSONB_DIFF = "SELECT {schema}jsonb_diff((:new)::jsonb, (:old)::jsonb)"
 
 

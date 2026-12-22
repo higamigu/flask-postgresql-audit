@@ -426,6 +426,13 @@ joined-table inheritance, configure an inherited-table column on the class that
 owns that table. Regenerate and apply migrations after correcting `exclude` so
 the database triggers are updated.
 
+Starting with 1.3.0, `create_activity()` uses
+`SET search_path = pg_catalog, pg_temp` and `get_pk_values()` schema-qualifies
+`pg_catalog.pg_index` and `pg_catalog.pg_attribute`. Upgrading the Python package
+alone does not update already-deployed database functions: regenerate and apply
+migrations after upgrading, or update an existing function directly with
+`ALTER FUNCTION <audit_schema>.create_activity() SET search_path = pg_catalog, pg_temp;`.
+
 Starting with 1.3.0, placeholder `pga_transaction` rows for Core/database-client
 writes and database-level cascades are created by an updated `create_activity()`
 trigger. Regenerate and apply migrations to deploy the new function; until then
