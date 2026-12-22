@@ -32,6 +32,7 @@ context.configure(
     connection=context.config.attributes["connection"],
     target_metadata=context.config.attributes["target_metadata"],
     include_schemas=context.config.attributes["include_schemas"],
+    include_name=context.config.attributes["include_name"],
     process_revision_directives=chain_revision_directives(reorder_migration_ops),
 )
 with context.begin_transaction():
@@ -44,6 +45,8 @@ class MigrationProject:
         self.directory = directory
         self.audit = audit
         self.include_schemas = True
+        # Schemas to compare, like the include_name example in README.md.
+        self.compared_schemas: set[str | None] | None = None
         self.db = SQLAlchemy()
         self.app = Flask(database)
         self.app.config["SQLALCHEMY_DATABASE_URI"] = (
@@ -63,7 +66,13 @@ class MigrationProject:
             config.attributes["connection"] = connection
             config.attributes["target_metadata"] = self.db.metadata
             config.attributes["include_schemas"] = self.include_schemas
+            config.attributes["include_name"] = self._include_name
             action(config, *args, **kwargs)
+
+    def _include_name(self, name, type_, parent_names) -> bool:
+        if type_ == "schema" and self.compared_schemas is not None:
+            return name in self.compared_schemas
+        return True
 
     def revision(self, rev_id: str) -> str:
         """Autogenerate a revision and return its source."""

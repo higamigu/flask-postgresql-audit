@@ -1,4 +1,5 @@
 import logging
+import re
 import typing as t
 import weakref
 from typing import TYPE_CHECKING
@@ -146,6 +147,15 @@ def _find_audit(autogen_context: AutogenContext) -> "PostgreSQLAudit | None":
     return audit
 
 
+def _validate_table_name(table: sa.FromClause) -> None:
+    """Reject names whose triggers alembic_utils could create, but not drop again."""
+    if isinstance(table, sa.Table) and re.search(r'["\\]', table.fullname):
+        raise ValueError(
+            f"Cannot generate audit triggers for table {table.fullname!r}: table and "
+            "schema names cannot contain double quotes or backslashes"
+        )
+
+
 @comparators.dispatch_for("schema", priority=DispatchPriority.FIRST)
 def compare_audit_schema(
     autogen_context: AutogenContext,
@@ -163,6 +173,7 @@ def compare_audit_schema(
 
     for class_ in getattr(audit, "pg_audit_classes", ()):
         _validate_audit_args(class_)
+        _validate_table_name(sa.inspect(class_).local_table)
 
     if connection := autogen_context.connection:
         check_schema = """
