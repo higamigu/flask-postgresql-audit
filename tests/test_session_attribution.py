@@ -9,7 +9,7 @@ from sqlalchemy import event
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from flask_postgresql_audit.core import _is_dml_statement
-from tests.app import Article, audit, db
+from tests.app import Article, User, audit, db
 from tests.test_core import audit_getters, cleanup_audited_row  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("test_client", "audit_getters")
@@ -42,8 +42,8 @@ def sqlite_engine():
     engine.dispose()
 
 
-def actors(row_id: int) -> list[str | None]:
-    """Return the actor of every activity of an article, oldest first."""
+def actors(row_id: int, table_name: str = "article") -> list[str | None]:
+    """Return the actor of every activity of a row, oldest first."""
     activity = audit.Activity.__table__
     transaction = audit.Transaction.__table__
     with db.engine.connect() as connection:
@@ -52,7 +52,7 @@ def actors(row_id: int) -> list[str | None]:
                 sa.select(transaction.c.actor_id)
                 .select_from(activity.outerjoin(transaction))
                 .where(
-                    activity.c.table_name == "article",
+                    activity.c.table_name == table_name,
                     activity.c.row_key == [str(row_id)],
                 )
                 .order_by(activity.c.id)
@@ -141,6 +141,64 @@ class TestDisable:
             session.commit()
         assert actors(row_id) == ["test_actor", "test_actor"]
 
+    @pytest.mark.parametrize("end", ["commit", "rollback"])
+    @pytest.mark.parametrize("write", [True, False])
+    def test_savepoints_after_the_block(self, row_id, end, write):
+        with Session(db.engine) as session:
+            with audit.disable(session):
+                savepoint = session.begin_nested()
+                session.get(Article, row_id)
+            later_savepoint = session.begin_nested()
+            session.get(Article, row_id)
+            if write:
+                session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            getattr(later_savepoint, end)()
+            savepoint.rollback()
+            session.execute(sa.insert(Article).values(id=row_id, name="b"))
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    @pytest.mark.parametrize("end", ["rollback", "close"])
+    def test_external_transaction_after_the_block(self, row_id, end):
+        with db.engine.connect() as connection, connection.begin():
+            session = Session(connection, join_transaction_mode="create_savepoint")
+            with audit.disable(session):
+                session.get(Article, row_id)
+                session.commit()
+                session.get(Article, row_id)
+            getattr(session, end)()
+            session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            session.commit()
+            session.close()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_sessions_that_share_a_connection(self, row_id):
+        with db.engine.connect() as connection, connection.begin():
+            first = Session(connection, join_transaction_mode="create_savepoint")
+            second = Session(connection, join_transaction_mode="create_savepoint")
+            with audit.disable(first):
+                second.get(Article, row_id)
+                second.commit()
+                first.execute(sa.insert(Article).values(id=row_id, name="a"))
+            first.commit()
+        assert actors(row_id) == []
+
+    def test_direct_writes_on_a_connection_from_get_bind(self, row_id):
+        with db.engine.connect() as connection:
+
+            class RoutingSession(Session):
+                def get_bind(self, *args, **kwargs):
+                    return connection
+
+            with RoutingSession() as session:
+                with audit.disable(session):
+                    connection.execute(
+                        sa.insert(Article.__table__).values(id=row_id, name="a")
+                    )
+                session.commit()
+            connection.commit()
+        assert actors(row_id) == []
+
     def test_savepoint_rollback_sends_nothing_unless_disabled(self, row_id):
         statements = []
 
@@ -176,6 +234,56 @@ class TestExplicitBind:
                 session.commit()
             connection.commit()
         assert actors(row_id) == ["test_actor"] * 2
+
+    @pytest.mark.parametrize("extra_arguments", [True, False])
+    @pytest.mark.parametrize("verified", [True, False])
+    def test_get_bind_routes_only_the_model_to_a_connection(
+        self, row_id, extra_arguments, verified
+    ):
+        with db.engine.connect() as connection:
+
+            def route(mapper):
+                is_article = mapper is not None and mapper.class_ is Article
+                return connection if is_article else db.engine
+
+            class RoutingSession(Session):
+                def get_bind(self, mapper=None, clause=None):  # ty: ignore[incompatible-method-override]
+                    return route(mapper)
+
+            class RoutingSessionWithExtraArguments(Session):
+                def get_bind(self, mapper=None, clause=None, **kwargs):
+                    return route(mapper)
+
+            if not verified:
+                audit._verified_binds.clear()
+            session_class = (
+                RoutingSessionWithExtraArguments if extra_arguments else RoutingSession
+            )
+            with session_class() as session:
+                session.add(Article(id=row_id, name="a"))
+                session.commit()
+                rename(session, row_id, "b")
+                session.commit()
+            connection.commit()
+        assert actors(row_id) == ["test_actor"] * 2
+
+    @pytest.mark.parametrize("article_first", [True, False])
+    @pytest.mark.parametrize("bind", ["connection", "options-connection", "options"])
+    def test_flush_with_several_binds(self, row_id, bind, article_first):
+        engine = db.engine
+        if bind != "connection":
+            engine = engine.execution_options(isolation_level="SERIALIZABLE")
+        with engine.connect() as connection:
+            article_bind = engine if bind == "options" else connection
+            with Session(db.engine, binds={Article: article_bind}) as session:
+                rows = [Article(id=row_id, name="a"), User(id=row_id, name="u")]
+                for row in rows if article_first else reversed(rows):
+                    session.add(row)
+                session.commit()
+            connection.commit()
+        recorded = actors(row_id), actors(row_id, "user")
+        cleanup_audited_row(User, row_id)
+        assert recorded == (["test_actor"], ["test_actor"])
 
     def test_mapper_bound_to_a_connection_of_the_default_bind(self, row_id):
         with (
