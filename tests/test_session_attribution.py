@@ -222,3 +222,36 @@ class TestNestedDml:
             session.execute(sa.text("SET TRANSACTION READ ONLY"))
             session.execute(sa.select(names).where(sa.text("true"))).all()
             session.scalars(sa.select(Article).order_by(sa.text("name"))).all()
+
+
+class TestSchemaTranslateMap:
+    @pytest.mark.parametrize(
+        "translate_map",
+        [
+            {None: "pga_tenant"},
+            {None: "pga_tenant", "audit": "pga_tenant"},
+            # SQLAlchemy requires the same use of None for every map.
+            {None: None, "unrelated": "pga_tenant"},
+        ],
+        ids=["default", "audit", "unrelated"],
+    )
+    def test_audit_statements_are_not_translated(self, translate_map):
+        transactions = f"{audit.context['schema_prefix']}pga_transaction"
+        with db.engine.connect() as connection:
+            connection.execute(sa.text("CREATE SCHEMA pga_tenant"))
+            connection.execute(
+                sa.text("CREATE TABLE pga_tenant.article (LIKE public.article)")
+            )
+            connection.execution_options(schema_translate_map=translate_map)
+            with Session(connection) as session:
+                session.add(Article(id=1, name="a"))
+                session.flush()
+                session.execute(sa.update(Article).values(name="b"))
+                rows = session.execute(
+                    sa.text(
+                        f"SELECT actor_id FROM {transactions} "
+                        "WHERE native_transaction_id = pg_current_xact_id()"
+                    )
+                )
+                assert rows.scalars().all() == ["test_actor"]
+                session.rollback()

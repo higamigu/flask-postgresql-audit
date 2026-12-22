@@ -1307,6 +1307,9 @@ class PostgreSQLAudit:
                         "bind": statement_bind,
                         "mapper": self.Transaction,
                     },
+                    # The trigger functions name the audit schema explicitly, so the
+                    # audit tables must not follow a schema_translate_map.
+                    execution_options={"schema_translate_map": {None: None}},
                 )
                 execute(
                     sa.update(table)
