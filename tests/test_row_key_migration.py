@@ -2,6 +2,8 @@
 
 import contextlib
 import json
+import logging
+import re
 import threading
 import time
 from collections.abc import Generator
@@ -10,13 +12,18 @@ import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.migration import MigrationContext
-from alembic.operations import Operations
+from alembic.operations import Operations, ops
+from alembic_utils.reversible_op import ReplaceOp
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Mapped, mapped_column
 
 from flask_postgresql_audit import Audit, PostgreSQLAudit
-from flask_postgresql_audit.alembic import entities
-from flask_postgresql_audit.alembic.row_key import ReorderRowKeysOp
+from flask_postgresql_audit.alembic import entities, row_key
+from flask_postgresql_audit.alembic.row_key import (
+    ReorderRowKeysOp,
+    RowKeyFunctionOp,
+    add_row_key_reordering,
+)
 from tests.migration_project import MigrationProject, migration_project
 
 pytestmark = pytest.mark.usefixtures("test_client")
@@ -95,6 +102,13 @@ def reorder(project: MigrationProject, **options) -> None:
         operations.reorder_pga_row_keys(  # ty: ignore[missing-attribute]
             table.name, **options
         )
+
+
+@pytest.fixture
+def warnings(caplog, monkeypatch) -> pytest.LogCaptureFixture:
+    monkeypatch.setattr(row_key.logger, "disabled", False)
+    caplog.set_level(logging.WARNING, logger=row_key.logger.name)
+    return caplog
 
 
 class TestReorderOperation:
@@ -191,14 +205,57 @@ class TestReorderOperation:
             reorder(project, max_id=3, order="position")
             assert row_keys(project) == before
 
+    @pytest.mark.parametrize(
+        "options", [{}, {"max_id": 100}, {"with_function_change": True}]
+    )
+    def test_rows_that_match_neither_order_are_left_alone(
+        self, tmp_path, warnings, options
+    ):
+        """Such as rows from before the primary key was changed to other columns."""
+        with membership_project(tmp_path / "m") as project:
+            replace_key_function(project, "position")
+            write(project, "eu", 1)
+            table = activity_table(project)
+            project.execute(
+                f'UPDATE {table} SET row_key = \'["eu", "100"]\' WHERE id = 1'
+            )
+            for _ in range(2):
+                warnings.clear()
+                reorder(project, **options)
+                assert row_keys(project) == [["eu", "100"], ["1", "eu"], ["1", "eu"]]
+                (warning,) = warnings.records
+                assert "of 1 rows of membership unchanged" in warning.getMessage()
+
+            warnings.clear()
+            project.execute(f"DELETE FROM {table} WHERE id = 1")
+            reorder(project, **options)
+            assert not warnings.records
+
+    def test_warns_if_the_column_positions_have_changed(self, tmp_path, warnings):
+        with membership_project(tmp_path / "m") as project:
+            replace_key_function(project, "position")
+            write(project, "eu", 1)
+            project.execute(
+                "ALTER TABLE membership DROP CONSTRAINT membership_pkey;"
+                "ALTER TABLE membership RENAME zone TO old_zone;"
+                "ALTER TABLE membership ADD zone text;"
+                "ALTER TABLE membership DROP old_zone;"
+                "ALTER TABLE membership ADD PRIMARY KEY (zone, account)"
+            )
+            reorder(project)
+            assert row_keys(project) == [["eu", "1"]] * 3
+            (warning,) = warnings.records
+            assert "of 3 rows" in warning.getMessage()
+
     def test_missing_table_is_an_error(self, tmp_path):
         with membership_project(tmp_path / "m") as project:
             project.execute("DROP TABLE membership")
             with pytest.raises(DBAPIError, match="does not exist"):
                 reorder(project)
 
-    def test_offline_sql_of_a_manual_call(self, tmp_path):
-        with membership_project(tmp_path / "m") as project:
+    @pytest.mark.parametrize("table", ["membership", "100% it's"])
+    def test_offline_sql_of_a_manual_call(self, tmp_path, table):
+        with membership_project(tmp_path / "m", table=table) as project:
             replace_key_function(project, "position")
             write(project, "eu", 1)
             path = project.directory / "versions" / "2_manual.py"
@@ -207,7 +264,7 @@ class TestReorderOperation:
                 "import flask_postgresql_audit.alembic\n"
                 "revision, down_revision = '2', '1'\n"
                 "def upgrade():\n"
-                "    op.reorder_pga_row_keys('membership', schema='public')\n"
+                f"    op.reorder_pga_row_keys({table!r}, schema='public')\n"
             )
             project.apply_offline(command.upgrade, "1:2")
             assert row_keys(project) == [["1", "eu"]] * 3
@@ -257,6 +314,77 @@ class TestGeneratedMigration:
 
             project.upgrade()
             assert row_keys(project) == new_order
+
+    def test_comes_last_without_reorder_migration_ops(self, tmp_path):
+        """Locking pga_activity before pga_transaction can deadlock with writes."""
+        with membership_project(tmp_path / "m") as project:
+            replace_key_function(project, "position")
+            function = ReplaceOp(entities.get_pk_values(**project.audit.context))
+            other = ops.ExecuteSQLOp("SELECT 1")
+            upgrade_ops = ops.UpgradeOps([function, other])
+            table = project.model.__table__
+            with project.db.engine.connect() as connection:
+                add_row_key_reordering(
+                    connection, upgrade_ops, "public", [("public", table)]
+                )
+            assert upgrade_ops.ops[0] is other
+            assert isinstance(upgrade_ops.ops[1], RowKeyFunctionOp)
+
+    @pytest.mark.parametrize("recorded", [True, False])
+    def test_converting_later_survives_a_rollback(self, tmp_path, recorded):
+        """Follow "Converting rows later" in the README, including a rollback."""
+        exclude = () if recorded else ("zone", "account")
+        with membership_project(tmp_path / "m", exclude=exclude) as project:
+            replace_key_function(project, "position")
+            write(project, "eu", 1)
+            versions = project.directory / "versions"
+            call = "op.reorder_pga_row_keys('membership', schema='public', {})"
+            source = project.revision("2")
+            path = next(versions.glob("2_*.py"))
+            calls = re.compile(
+                r"    op\.reorder_pga_row_keys\(\n.*?\n    \)\n", re.DOTALL
+            )
+            source, removed = calls.subn("", source)
+            assert removed == 2
+            path.write_text(source)
+            project.upgrade()
+            write(project, "us", 2)
+            assert row_keys(project) == [["eu", "1"]] * 3 + [["2", "us"]] * 3
+
+            before_function = "    op.replace_entity("
+            upgrade, separator, downgrade = source.partition("def downgrade")
+            for order in ("name", "position"):
+                options = f"order={order!r}, with_function_change=True"
+                if not recorded:
+                    options += ", min_id=4"
+                part = f"    {call.format(options)}\n{before_function}"
+                if order == "name":
+                    upgrade = upgrade.replace(before_function, part, 1)
+                else:
+                    downgrade = downgrade.replace(before_function, part, 1)
+            path.write_text(upgrade + separator + downgrade)
+            undo = "max_id=3, order='position'"
+            (versions / "3_convert.py").write_text(
+                "from alembic import op\n"
+                "import flask_postgresql_audit.alembic\n"
+                "revision, down_revision = '3', '2'\n"
+                "def upgrade():\n"
+                f"    {call.format('' if recorded else 'max_id=3')}\n"
+                "def downgrade():\n"
+                f"    {'pass' if recorded else call.format(undo)}\n"
+            )
+            project.upgrade()
+            assert row_keys(project) == [["1", "eu"]] * 3 + [["2", "us"]] * 3
+
+            project.downgrade("1")
+            assert row_keys(project) == [["eu", "1"]] * 3 + [["us", "2"]] * 3
+            write(project, "ap", 3)
+            project.upgrade()
+            assert row_keys(project) == [
+                *[["1", "eu"]] * 3,
+                *[["2", "us"]] * 3,
+                *[["3", "ap"]] * 3,
+            ]
 
     def test_offline_sql_can_be_applied(self, tmp_path):
         with membership_project(tmp_path / "m") as project:
