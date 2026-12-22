@@ -861,6 +861,18 @@ def _iterate_elements(statement: ClauseElement) -> t.Iterator[t.Any]:
             pending.extend(element.get_children())
 
 
+def _is_bulk_dml(orm_execute_state: orm.ORMExecuteState) -> bool:
+    """Return whether this is an ORM INSERT or UPDATE with a list of parameters.
+
+    SQLAlchemy asks for the bind of the mapper for these, without the statement.
+    """
+    options = orm_execute_state.execution_options
+    return any(
+        getattr(options.get(name), "_dml_strategy", None) == "bulk"
+        for name in ("_sa_orm_insert_options", "_sa_orm_update_options")
+    )
+
+
 def _is_dml_text(statement: TextClause) -> bool:
     cleaned = _strip_sql_literals_and_comments(statement.text)
     tokens = [token.lower() for token in _SQL_TOKEN.findall(cleaned)]
@@ -1416,16 +1428,23 @@ class PostgreSQLAudit:
         if not _is_same_database(transaction_bind, statement_bind):
             # get_bind() may choose the bind by the kind of statement, for example to
             # send only writes to a leader.
-            write = (
-                sa.update
-                if orm_execute_state.is_update
-                else sa.delete
-                if orm_execute_state.is_delete
-                else sa.insert
-            )
-            transaction_bind = self._transaction_bind(
-                session, write(self.Transaction.__table__)
-            )
+            mapper = orm_execute_state.bind_mapper
+            if mapper is not None and _is_bulk_dml(orm_execute_state):
+                try:
+                    statement_bind = session.get_bind(mapper=mapper.base_mapper)
+                except UnboundExecutionError:
+                    return
+            else:
+                write = (
+                    sa.update
+                    if orm_execute_state.is_update
+                    else sa.delete
+                    if orm_execute_state.is_delete
+                    else sa.insert
+                )
+                transaction_bind = self._transaction_bind(
+                    session, write(self.Transaction.__table__)
+                )
             if not _is_same_database(transaction_bind, statement_bind):
                 return
         self._insert_transaction(session, statement_bind, transaction_bind)
@@ -1560,9 +1579,10 @@ class PostgreSQLAudit:
         if not getattr(connection.connection, "autocommit", False):
             return False
         # An explicit BEGIN opens a transaction on such a connection as well. The
-        # status is 0 without one, in both psycopg and psycopg2.
+        # status is 0 without one, in both psycopg and psycopg2. Other drivers may not
+        # have it, and an unused row is better than a lost actor.
         info = getattr(connection.connection.dbapi_connection, "info", None)
-        if getattr(info, "transaction_status", 0):
+        if getattr(info, "transaction_status", None) != 0:
             return False
         # Engines made by execution_options() share the pool of their parent.
         pool = connection.engine.pool
