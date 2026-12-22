@@ -291,16 +291,19 @@ you need a recursive nested diff at query time.
 
 ### Recording removed JSONB keys
 
-By default `jsonb_subtract()` only includes keys present in the new JSONB
-value when computing `changed_data`. Pass `jsonb_subtract_verbose=True` to
-`PostgreSQLAudit` to use a FULL OUTER JOIN, so keys removed from a JSONB
-column are included in `changed_data` with `null` values:
+The `jsonb_subtract()` and `jsonb_diff()` query helpers default to a LEFT OUTER
+JOIN, which only keeps keys present in the new value. Pass
+`jsonb_subtract_verbose=True` to use a FULL OUTER JOIN in those helpers so
+removed keys are returned with `null` values:
 
 ``` python
 audit = PostgreSQLAudit(jsonb_subtract_verbose=True)
 ```
 
-This also affects `jsonb_diff()`. Because the option changes database
+This option affects only the query helper functions; stored update
+`changed_data` always uses the shallow top-level format described in the
+`changed_data` format section. Compare `changed_data` with `old_data` or call
+`jsonb_diff()` to find removed nested keys. Because the option changes database
 function definitions, run `flask db migrate` and `flask db upgrade` after
 changing it. Passing `False` keeps the default mode; if you previously passed
 `False` and relied on verbose mode, pass `True` and regenerate migrations.
@@ -401,11 +404,12 @@ logged). `init_app()` opens a database connection even when `default_schema=` is
 given, so startup can wait for libpq's connect timeout if the database host is
 unreachable.
 
-Starting with 1.3.0, `jsonb_subtract_verbose` is evaluated by truthiness;
-passing `False` leaves the default mode. If you previously passed `False` and
-relied on verbose mode, pass `True` and regenerate and apply migrations so the
-deployed `jsonb_subtract()` and `jsonb_diff()` functions keep the FULL OUTER
-JOIN.
+Starting with 1.3.0, `jsonb_subtract_verbose` is evaluated by truthiness and
+only affects the `jsonb_subtract()` and `jsonb_diff()` query helpers; stored
+update `changed_data` is always shallow. Passing `False` leaves the default
+mode. If you previously passed `False` and relied on verbose mode, pass `True`
+and regenerate and apply migrations so the deployed `jsonb_subtract()` and
+`jsonb_diff()` functions keep the FULL OUTER JOIN.
 
 Starting with 1.3.0, `__audit_args__` is validated when triggers are registered
 and before modification checks, autogenerate, and audited ORM writes. Replace
@@ -432,6 +436,20 @@ and apply migrations to swap the constraint for the index; reused transaction
 IDs after a `pg_dump`/`pg_restore` into a fresh cluster now get new transaction
 rows alongside historical rows instead of colliding or losing attribution.
 `pg_upgrade` keeps the transaction counter and is not affected.
+
+Deploy 1.3.0 to every application instance before applying the migration that
+drops `pga_transaction_unique_native_tx_id`: 1.2.x code uses
+`ON CONFLICT ON CONSTRAINT` and fails once that constraint is gone. Downgrade
+the migration before rolling back to 1.2.x. The downgrade recreates the unique
+constraint and fails if duplicate `native_transaction_id` rows exist (1.3.0
+allows them); find them before downgrading with:
+
+```sql
+SELECT native_transaction_id, array_agg(id)
+FROM pga_transaction
+GROUP BY native_transaction_id
+HAVING count(*) > 1;
+```
 
 ## Extensions
 

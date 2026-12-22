@@ -1677,6 +1677,14 @@ class TestBulkOrmStatements:
 
 
 class TestJsonbSubtractVerboseOption:
+    def test_changed_data_trigger_ignores_verbose_option(self):
+        from flask_postgresql_audit.alembic import entities
+
+        context = PostgreSQLAudit(jsonb_subtract_verbose=True).context
+        assert context["jsonb_subtract_join_type"] == "FULL"
+        definition = entities.create_activity_factory(**context).definition
+        assert "jsonb_subtract(" not in definition
+
     def test_false_does_not_enable_full_outer_join(self):
         assert "jsonb_subtract_join_type" not in PostgreSQLAudit().context
         assert (
