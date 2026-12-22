@@ -4,7 +4,7 @@ import ipaddress
 import logging
 import re
 import typing as t
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
 from functools import partial
 from weakref import WeakKeyDictionary, WeakSet
@@ -1305,7 +1305,9 @@ class PostgreSQLAudit:
             bind = self._transaction_bind(actual_session)
             if isinstance(bind, sa.Connection):
                 # Cover statements that are executed on this connection directly.
-                actual_session.connection(bind_arguments={"bind": bind})
+                # After a failed flush, after_begin does this once it is rolled back.
+                with suppress(PendingRollbackError):
+                    actual_session.connection(bind_arguments={"bind": bind})
             # after_begin covers connections the session starts using later.
             self._disable_open_connections(actual_session)
             yield

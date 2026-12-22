@@ -198,6 +198,21 @@ class TestDisable:
             session.commit()
         assert actors(row_id) == ["test_actor"]
 
+    def test_failed_flush_on_a_bound_connection(self, row_id):
+        with db.engine.connect() as connection, Session(connection) as session:
+            session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            session.commit()
+            session.add(Article(id=row_id, name="duplicate"))
+            with pytest.raises(DBAPIError):
+                session.flush()
+            with audit.disable(session):
+                session.rollback()
+                rename(session, row_id, "b")
+            rename(session, row_id, "c")
+            session.commit()
+            connection.commit()
+        assert actors(row_id) == ["test_actor"] * 2
+
     def test_direct_writes_on_a_connection_from_get_bind(self, row_id):
         with db.engine.connect() as connection:
 

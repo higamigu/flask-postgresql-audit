@@ -16,7 +16,7 @@ release.
 -   Create the `docstatus_enum` type shared by `DocumentStaging` models only if it is missing, and drop it on downgrade only if nothing uses it. Before, the migration of every staged model after the first failed with `type "docstatus_enum" already exists`.
 -   Support `alembic check` and `flask db check` when the audit schema does not exist yet (contributed by @jay23606), and document the command as the way to find out whether a database needs a migration.
 -   Never let autogenerate propose dropping the audit tables in use. This happened when they were on the `search_path` but not in `current_schema()`, and applying the migration deleted all audit history.
--   Make `disable()` work for sessions with several binds, without a default bind, or with non-PostgreSQL binds. Before, it raised `UnboundExecutionError` or sent PostgreSQL statements to other databases.
+-   Make `disable()` work for sessions with several binds, without a default bind, or with non-PostgreSQL binds. Before, it raised `UnboundExecutionError` or sent PostgreSQL statements to other databases. It also no longer raises when the session's transaction has failed and still has to be rolled back.
 -   Keep auditing on after a `disable()` block when a savepoint that was created inside the block is rolled back later. Before, the rest of the transaction was not recorded.
 -   Record the actor and client address for writes on a connection that is passed in `bind_arguments` or returned by a custom `Session.get_bind()`.
 -   Record the actor and client address for DML inside a CTE of a `Session` statement.
