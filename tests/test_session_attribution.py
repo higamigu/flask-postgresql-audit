@@ -393,6 +393,17 @@ class TestEnabledFlag:
             session.commit()
         assert actors(row_id) == ["test_actor"]
 
+    def test_direct_write_after_a_disable_block_while_the_flag_is_off(self, row_id):
+        with Session(db.engine) as session:
+            audit.pg_audit_enabled = False
+            with audit.disable(session):
+                session.execute(sa.text("SELECT 1"))
+            session.connection().execute(
+                sa.insert(Article.__table__).values(id=row_id, name="a")
+            )
+            session.commit()
+        assert actors(row_id) == []
+
     def test_flag_turned_off_inside_a_savepoint(self, row_id):
         with Session(db.engine) as session:
             session.execute(sa.text("SELECT 1"))

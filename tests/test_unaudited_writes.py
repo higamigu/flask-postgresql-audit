@@ -2,13 +2,14 @@
 
 import itertools
 import logging
+import uuid
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import event
-from sqlalchemy.exc import DBAPIError, ProgrammingError
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import DeclarativeBase, Session
 
 from flask_postgresql_audit import core
 from flask_postgresql_audit.core import ImproperlyConfigured
@@ -108,13 +109,6 @@ class TestTransactionRow:
         assert actors(family, "cascade_child") == ["test_actor"]
         assert len(transaction_ids() - before) == 1
 
-    def test_has_the_actor_before_the_commit(self, family):
-        """The caller may commit a given connection instead of the session."""
-        with db.engine.connect() as connection, Session(connection) as session:
-            delete_parent(session, family, "flush")
-            connection.commit()
-        assert actors(family, "cascade_child") == ["test_actor"]
-
     def test_has_the_actor_of_a_cascade_in_a_savepoint(self, family):
         with Session(db.engine) as session:
             with session.begin_nested():
@@ -136,6 +130,72 @@ class TestTransactionRow:
             delete_parent(session, family, "orm")
             session.commit()
         assert actors(family, "cascade_child") == ["other_actor"]
+
+    @pytest.mark.parametrize("how", ["flush", "orm", "core", "text"])
+    def test_has_the_actor_of_a_cascade_when_the_connection_commits(self, family, how):
+        with db.engine.connect() as connection, Session(connection) as session:
+            delete_parent(session, family, how)
+            # Not only at the commit: the row is complete right after the write.
+            table = audit.Transaction.__table__
+            assert session.scalars(
+                sa.select(table.c.actor_id).where(
+                    table.c.native_transaction_id == sa.func.pg_current_xact_id()
+                )
+            ).all() == ["test_actor"]
+            connection.commit()
+        assert actors(family, "cascade_child") == ["test_actor"]
+
+    def test_keeps_the_actor_after_a_write_without_one(self, row_id, monkeypatch):
+        """For example an unaudited write after a logout."""
+        with Session(db.engine) as session:
+            insert_parent(session, row_id, "orm")
+            monkeypatch.setattr(audit, "get_actor_id", lambda: None)
+            session.execute(
+                sa.update(CascadeParent)
+                .where(CascadeParent.id == row_id)
+                .values(name="a")
+            )
+            insert_article_directly(session, row_id)
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_needs_no_statements_without_an_actor_and_address(
+        self, row_id, monkeypatch
+    ):
+        """Background workers often have neither."""
+        monkeypatch.setattr(audit, "get_actor_id", lambda: None)
+        monkeypatch.setattr(audit, "get_client_addr", lambda: None)
+        statements = []
+
+        def record(conn, cursor, statement, *_):
+            statements.append(statement)
+
+        with db.engine.connect() as connection:
+            event.listen(connection, "before_cursor_execute", record)
+            with Session(connection) as session:
+                insert_parent(session, row_id, "orm")
+                update = sa.update(CascadeParent).values(name="a")
+                session.execute(update.where(CascadeParent.id == row_id))
+                session.commit()
+        assert not [s for s in statements if "pga_transaction" in s]
+
+    def test_has_the_actor_of_a_textual_write_in_a_flush_listener(self, row_id):
+        """An unaudited flush whose listener writes to an audited table."""
+
+        def write(session, flush_context, instances):
+            session.execute(
+                sa.text(
+                    "INSERT INTO article (id, name) VALUES (:id, 'a') "
+                    "ON CONFLICT (id) DO UPDATE SET name = excluded.name"
+                ),
+                {"id": row_id},
+            )
+
+        with Session(db.engine) as session:
+            event.listen(session, "before_flush", write)
+            session.add(CascadeParent(id=row_id))
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
 
     @pytest.mark.parametrize("how", ["flush", "orm", "bulk", "core", "text"])
     def test_has_the_actor_of_a_later_direct_write(self, row_id, how):
@@ -214,7 +274,103 @@ class TestStatementResult:
 
 
 class TestCommit:
-    def test_after_a_failed_direct_statement(self, row_id):
+    @pytest.mark.parametrize(
+        "event_name", ["after_flush", "after_flush_postexec", "before_commit"]
+    )
+    def test_direct_writes_in_a_listener_keep_the_actor(self, row_id, event_name):
+        """These run after the listeners of the audit."""
+        written = []
+
+        def write(session, *_):
+            if not written:
+                written.append(True)
+                insert_article_directly(session, row_id)
+
+        with Session(db.engine) as session:
+            session.execute(
+                sa.update(CascadeParent).where(CascadeParent.id == 0).values(name="a")
+            )
+            event.listen(session, event_name, write)
+            session.add(CascadeParent(id=row_id))
+            session.commit()
+        assert written
+        assert actors(row_id) == ["test_actor"]
+
+    @pytest.mark.parametrize("commit_session", [True, False])
+    def test_of_a_given_connection(self, row_id, commit_session):
+        """Direct writes may follow the last use of the session."""
+        with (
+            db.engine.connect() as connection,
+            connection.begin() as transaction,
+            Session(connection) as session,
+        ):
+            insert_parent(session, row_id, "orm")
+            if commit_session:
+                session.commit()
+            connection.execute(sa.insert(Article.__table__).values(id=row_id, name="a"))
+            transaction.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_of_the_session_after_the_connection(self, row_id):
+        """Nothing may begin a transaction on a connection that was committed."""
+        with db.engine.connect() as connection:
+            outer = connection.begin()
+            with Session(connection) as session:
+                insert_parent(session, row_id, "orm")
+                outer.commit()
+                session.commit()
+                assert not connection.in_transaction()
+                with connection.begin():
+                    pass
+
+    def test_forgets_the_actor_of_an_earlier_transaction(self, row_id):
+        with db.engine.connect() as connection:
+            with Session(connection) as session:
+                insert_parent(session, row_id, "orm")
+                session.rollback()
+            with connection.begin():
+                connection.execute(
+                    sa.insert(Article.__table__).values(id=row_id, name="a")
+                )
+        assert actors(row_id) == [None]
+
+    def test_in_a_transaction_that_became_read_only(self, row_id, messages):
+        with Session(db.engine) as session:
+            insert_parent(session, row_id, "orm")
+            session.execute(sa.text("SET TRANSACTION READ ONLY"))
+            session.commit()
+        with Session(db.engine) as session:
+            assert session.get(CascadeParent, row_id) is not None
+        assert messages() == []
+
+    def test_with_two_phases(self, row_id, monkeypatch):
+        """The server may not allow prepared transactions, so only see what is sent."""
+        prepared = []
+
+        def prepare(dialect, connection, xid):
+            table = audit.Transaction.__table__
+            prepared.extend(
+                connection.scalars(
+                    sa.select(table.c.actor_id).where(
+                        table.c.native_transaction_id == sa.func.pg_current_xact_id()
+                    )
+                )
+            )
+
+        monkeypatch.setattr(type(db.engine.dialect), "do_prepare_twophase", prepare)
+        monkeypatch.setattr(
+            type(db.engine.dialect), "do_begin_twophase", lambda *args: None
+        )
+        monkeypatch.setattr(
+            type(db.engine.dialect), "do_commit_twophase", lambda *args: None
+        )
+        with Session(db.engine, twophase=True) as session:
+            insert_parent(session, row_id, "orm")
+            insert_article_directly(session, row_id)
+            session.commit()
+        assert prepared == ["test_actor"]
+
+    def test_after_a_failed_direct_statement(self, row_id, messages):
         """PostgreSQL turns this commit into a rollback, without an error."""
         with Session(db.engine) as session:
             insert_parent(session, row_id, "flush")
@@ -223,20 +379,43 @@ class TestCommit:
             session.commit()
         with Session(db.engine) as session:
             assert session.get(CascadeParent, row_id) is None
+        assert messages() == []
 
-    def test_does_not_hide_other_errors(self, row_id):
-        """Hiding one would let the commit silently discard the write."""
-        prefix = audit.context["schema_prefix"]
-        with db.engine.connect() as connection:
-            transaction = connection.begin()
-            with Session(connection) as session:
-                insert_parent(session, row_id, "flush")
-                connection.execute(
-                    sa.text(f"ALTER TABLE {prefix}pga_transaction RENAME TO renamed")
-                )
-                with pytest.raises(ProgrammingError, match="pga_transaction"):
-                    session.commit()
-            transaction.rollback()
+    @pytest.fixture
+    def role(self):
+        """A role without privileges on the audit tables."""
+        role = f"pga_no_access_{uuid.uuid4().hex[:12]}"
+        with db.engine.begin() as connection:
+            connection.execute(sa.text(f"CREATE ROLE {role}"))
+        yield role
+        with db.engine.begin() as connection:
+            connection.execute(sa.text(f"DROP ROLE {role}"))
+
+    def test_by_a_role_without_access_keeps_the_write(self, row_id, role, messages):
+        with Session(db.engine) as session:
+            insert_parent(session, row_id, "orm")
+            session.execute(sa.text(f"SET LOCAL ROLE {role}"))
+            session.commit()
+        with Session(db.engine) as session:
+            assert session.get(CascadeParent, row_id) is not None
+        (message,) = messages()
+        assert "permission denied" in message
+
+    def test_after_the_audit_tables_were_renamed(self, row_id, messages):
+        """A migration can also drop them, see test_session_in_migrations.py."""
+        table = f"{audit.context['schema_prefix']}pga_transaction"
+        renamed = table.replace("pga_transaction", "renamed")
+        with Session(db.engine) as session:
+            insert_parent(session, row_id, "orm")
+            session.execute(sa.text(f"ALTER TABLE {table} RENAME TO renamed"))
+            session.commit()
+        with db.engine.begin() as connection:
+            connection.execute(
+                sa.text(f"ALTER TABLE {renamed} RENAME TO pga_transaction")
+            )
+        with Session(db.engine) as session:
+            assert session.get(CascadeParent, row_id) is not None
+        assert messages() == []
 
 
 @pytest.fixture
@@ -315,3 +494,19 @@ class TestBeforeTheXid8Migration:
             pytest.raises(ImproperlyConfigured, match="xid8 is required"),
         ):
             session.execute(statement)
+
+    def test_flush_of_another_class_for_an_audited_table_fails(
+        self, unmigrated, row_id
+    ):
+        class Base(DeclarativeBase):
+            pass
+
+        class PlainArticle(Base):
+            __table__ = Article.__table__
+
+        with (
+            Session(unmigrated) as session,
+            pytest.raises(ImproperlyConfigured, match="xid8 is required"),
+        ):
+            session.add(PlainArticle(id=row_id, name="a"))
+            session.flush()
