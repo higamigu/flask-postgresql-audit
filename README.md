@@ -290,7 +290,8 @@ removed nested keys are included in the new column value. Use `jsonb_diff()` if
 you need a recursive nested diff at query time. Rows are correlated between the
 old and new transition tables by primary-key value; unmatched old and new keys
 from a primary-key change are recorded as `delete`/`insert` activities. Tables
-without a primary key record each updated row as a `delete` and an `insert`.
+without a primary key record each updated row as a `delete` and an `insert`, even
+when nothing changed or only excluded columns changed.
 
 ### Recording removed JSONB keys
 
