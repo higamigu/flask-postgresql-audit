@@ -568,6 +568,13 @@ def _open_connections(session: orm.Session) -> t.Collection[sa.Connection]:
     return {entry[0] for entry in transaction._connections.values()}
 
 
+def _is_same_database(
+    bind: sa.Connection | sa.Engine | None, other: sa.Connection | sa.Engine
+) -> t.TypeGuard[sa.Connection | sa.Engine]:
+    # A session uses one connection for an engine, so this is one transaction.
+    return bind is not None and bind.engine is other.engine
+
+
 def _resolve_session(
     session: orm.Session | orm.scoped_session[t.Any],
 ) -> orm.Session:
@@ -1127,11 +1134,14 @@ class PostgreSQLAudit:
         return schema
 
     def _transaction_bind(
-        self, session: orm.Session
+        self, session: orm.Session, clause: ClauseElement | None = None
     ) -> sa.Connection | sa.Engine | None:
+        # get_bind() overrides expect a mapper, not a class.
+        arguments: dict[str, t.Any] = {"mapper": self.Transaction.__mapper__}
+        if clause is not None:
+            arguments["clause"] = clause
         try:
-            # get_bind() overrides expect a mapper, not a class.
-            return session.get_bind(mapper=self.Transaction.__mapper__)
+            return session.get_bind(**arguments)
         except UnboundExecutionError:
             return None
 
@@ -1139,8 +1149,11 @@ class PostgreSQLAudit:
         self,
         session: orm.Session,
         write_bind: sa.Connection | sa.Engine | None = None,
+        transaction_bind: sa.Connection | sa.Engine | None = None,
     ) -> bool:
-        bind = self._transaction_bind(session)
+        bind = transaction_bind
+        if bind is None:
+            bind = self._transaction_bind(session)
         if bind is None:
             return False
         if bind in self._non_postgres_binds:
@@ -1393,18 +1406,28 @@ class PostgreSQLAudit:
             _validate_audit_args(mapper.class_, mapper)
         session = orm_execute_state.session
         self._resume_connections(session)
-        transaction_bind = self._transaction_bind(session)
-        if transaction_bind is None:
-            return
         bind_arguments = getattr(orm_execute_state, "bind_arguments", None) or {}
         try:
             statement_bind = session.get_bind(**bind_arguments)
         except UnboundExecutionError:
             return
-        # A session uses one connection for an engine, so this is one transaction.
-        if statement_bind.engine is not transaction_bind.engine:
-            return
-        self._insert_transaction(session, statement_bind)
+        transaction_bind = self._transaction_bind(session)
+        if not _is_same_database(transaction_bind, statement_bind):
+            # get_bind() may choose the bind by the kind of statement, for example to
+            # send only writes to a leader.
+            write = (
+                sa.update
+                if orm_execute_state.is_update
+                else sa.delete
+                if orm_execute_state.is_delete
+                else sa.insert
+            )
+            transaction_bind = self._transaction_bind(
+                session, write(self.Transaction.__table__)
+            )
+            if not _is_same_database(transaction_bind, statement_bind):
+                return
+        self._insert_transaction(session, statement_bind, transaction_bind)
 
     def receive_before_flush(self, session: orm.Session, flush_context, instances):
         modified = is_session_modified(session)
@@ -1424,13 +1447,13 @@ class PostgreSQLAudit:
                 bind = session.get_bind(mapper=mapper)
             except UnboundExecutionError:
                 continue
-            if bind.engine is transaction_bind.engine:
+            if _is_same_database(transaction_bind, bind):
                 write_binds.add(bind)
         if write_binds:
             # The session uses one connection for all of these. It must be a given
             # one if there is any, because it cannot be added after the engine.
             write_bind = min(write_binds, key=lambda b: isinstance(b, sa.Engine))
-            self._insert_transaction(session, write_bind)
+            self._insert_transaction(session, write_bind, transaction_bind)
 
     def receive_after_begin(self, session: orm.Session, transaction, connection):
         if self._is_enabled_for_session(session):
@@ -1453,6 +1476,7 @@ class PostgreSQLAudit:
         self,
         session: orm.Session,
         write_bind: sa.Connection | sa.Engine | None = None,
+        transaction_bind: sa.Connection | sa.Engine | None = None,
     ) -> None:
         """Record the actor in the transaction that a write on ``write_bind`` uses."""
         if write_bind is None:
@@ -1460,7 +1484,9 @@ class PostgreSQLAudit:
         if (
             write_bind is not None
             and self._is_enabled_for_session(session)
-            and self._check_transaction_column_type(session, write_bind)
+            and self._check_transaction_column_type(
+                session, write_bind, transaction_bind
+            )
         ):
             values = {
                 "client_addr": _normalize_client_addr(self.get_client_addr()),

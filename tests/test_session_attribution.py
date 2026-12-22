@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy import event
+from sqlalchemy import Delete, Insert, Update, event
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
@@ -335,6 +335,65 @@ class TestEnabledFlag:
         assert len([s for s in statements if "enable_audit" in s]) == 1
 
 
+class TestRoutingByClause:
+    @pytest.fixture
+    def follower(self):
+        """An engine that rejects writes, like a replica."""
+        follower = sa.create_engine(
+            db.engine.url, execution_options={"postgresql_readonly": True}
+        )
+        yield follower
+        follower.dispose()
+
+    @pytest.mark.parametrize("routed", [(Insert, Update, Delete), (Update, Delete)])
+    @pytest.mark.parametrize("verified", [True, False])
+    def test_dml_keeps_the_actor(self, row_id, follower, routed, verified):
+        class RoutingSession(Session):
+            def get_bind(self, mapper=None, clause=None, **kwargs):
+                if self._flushing or isinstance(clause, routed):
+                    return db.engine
+                return follower
+
+        if not verified:
+            audit._verified_binds.clear()
+        with RoutingSession() as session:
+            session.add(Article(id=row_id, name="a"))
+            session.commit()
+            rename(session, row_id, "b")
+            session.commit()
+            session.execute(sa.delete(Article).where(Article.id == row_id))
+            session.commit()
+            if Insert in routed:
+                session.execute(sa.insert(Article).values(id=row_id, name="c"))
+                session.commit()
+        writes = 4 if Insert in routed else 3
+        assert actors(row_id) == ["test_actor"] * writes
+        assert follower not in audit._verified_binds
+
+    def test_text_routed_to_the_leader_keeps_the_actor(self, row_id, follower):
+        class RoutingSession(Session):
+            def get_bind(self, mapper=None, clause=None, **kwargs):
+                if isinstance(clause, (sa.TextClause, Insert, Update, Delete)):
+                    return db.engine
+                return follower
+
+        with RoutingSession() as session:
+            session.execute(
+                sa.text("INSERT INTO article (id, name) VALUES (:id, 'a')"),
+                {"id": row_id},
+            )
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_transaction_table_in_another_database(self, row_id, sqlite_engine):
+        binds: dict[Any, Any] = {
+            Article: db.engine,
+            audit.Transaction: sqlite_engine,
+        }
+        with Session(db.engine, binds=binds) as session:
+            session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            session.commit()
+        assert actors(row_id) == [None]
 
 
 class TestExplicitBind:
