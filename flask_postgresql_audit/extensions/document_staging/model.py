@@ -38,8 +38,8 @@ class DocumentStaging:
         event.listen(cls, "expire", _clear_staging_transitions, raw=True)
         super().__init_subclass__(*args, **kwargs)
 
-    @classmethod
-    def _configure_staging_class(cls, class_: type[t.Self]):
+    @staticmethod
+    def _configure_staging_class(class_: type[t.Any]):
         if not getattr(class_, "__staging_configured__", False):
             table = class_.__table__
 
@@ -139,10 +139,9 @@ class DocumentStaging:
         self._record_transition(new_status)
 
     def revise(self, new_doc: t.Self):
-        if self.docstatus is None:
-            self.docstatus = Docstatus.DRAFT
-        if self.docstatus != Docstatus.CANCELLED:
-            msg = f"Invalid docstatus: {self.docstatus.name} cannot be revised"
+        status = self.docstatus if self.docstatus is not None else Docstatus.DRAFT
+        if status != Docstatus.CANCELLED:
+            msg = f"Invalid docstatus: {status.name} cannot be revised"
             raise ValueError(msg)
         self.docstatus = Docstatus.REVISED
         self._record_transition(Docstatus.REVISED)
@@ -150,13 +149,16 @@ class DocumentStaging:
         return new_doc
 
     def delete(self, session: orm.Session | orm.scoped_session[t.Any]):
-        if self.docstatus is None:
-            self.docstatus = Docstatus.DRAFT
-        if self.docstatus != Docstatus.DRAFT:
-            msg = f"Invalid docstatus: {self.docstatus.name} cannot be deleted"
+        status = self.docstatus if self.docstatus is not None else Docstatus.DRAFT
+        if status != Docstatus.DRAFT:
+            msg = f"Invalid docstatus: {status.name} cannot be deleted"
             raise ValueError(msg)
         actual_session = _resolve_session(session)
-        actual_session.delete(self)
+        state = sa.inspect(self)
+        if state.pending:
+            actual_session.expunge(self)
+        elif state.persistent:
+            actual_session.delete(self)
         if parent := self.revision_of:
             parent.docstatus = Docstatus.CANCELLED
             parent._record_transition(Docstatus.CANCELLED)

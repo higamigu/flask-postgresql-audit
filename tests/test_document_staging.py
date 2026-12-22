@@ -163,7 +163,6 @@ class TestDocumentStagingInheritance:
         assert "_document_staging_transitions" not in state.info
 
 
-@pytest.mark.usefixtures("test_client")
 class TestDocumentStagingDeclarativeBase:
     def test_declarative_base_model_with_other_self_reference(self):
         class Base(DeclarativeBase):
@@ -192,8 +191,48 @@ class TestDocumentStagingDeclarativeBase:
             _clear_staging_transitions
         ]
 
+    def test_flask_sqlalchemy_model_class_declarative_base(self):
+        class Base(DeclarativeBase):
+            pass
 
+        local_db = SQLAlchemy(model_class=Base)
+
+        class StagedDoc(local_db.Model, DocumentStaging):  # ty: ignore[unsupported-base]
+            __tablename__ = "fsa_declarative_staging_doc"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            parent_id: Mapped[int | None] = mapped_column(
+                sa.ForeignKey("fsa_declarative_staging_doc.id")
+            )
+            title: Mapped[str]
+
+        configure_mappers()
+        assert "revision_id" in StagedDoc.__table__.c
+        mapper = sa.inspect(StagedDoc)
+        assert mapper.relationships["revision"].back_populates == "revision_of"
+        assert mapper.relationships["revision_of"].back_populates == "revision"
+
+
+@pytest.mark.usefixtures("test_client")
 class TestDocumentStaging:
+    def test_new_submitted_bumped_before_flush_stamps_both_fields(self):
+        doc = Document(title="submitted before bump", docstatus=Docstatus.SUBMITTED)
+        doc.bump()
+        db.session.add(doc)
+        db.session.commit()
+
+        assert doc.submitted_by == "test_actor"
+        assert doc.submitted_on is not None
+        assert doc.submitted_on.tzinfo is None
+        assert doc.cancelled_by == "test_actor"
+        assert doc.cancelled_on is not None
+        assert doc.cancelled_on.tzinfo is None
+
+    def test_failed_revise_does_not_mutate_unflushed_docstatus(self):
+        doc = Document(title="cannot revise yet")
+        with pytest.raises(ValueError, match="cannot be revised"):
+            doc.revise(Document(title="revision"))
+        assert doc.docstatus is None
+
     def test_unflushed_bump_sets_docstatus_and_stamps(self):
         doc = Document(title="unflushed bump")
         doc.bump()
