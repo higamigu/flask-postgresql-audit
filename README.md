@@ -274,7 +274,7 @@ brings the drops back.
 ```python
 def include_name(name, type_, parent_names):
     if type_ == "schema":
-        return name in (None, "audit")  # None: tables found through search_path
+        return name in {None, "audit"}  # None: tables found through search_path
     return True
 
 
