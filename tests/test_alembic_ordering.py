@@ -433,27 +433,41 @@ def test_get_pk_values_upgrade_and_downgrade_reorders_composite_keys(
         assert definition is not None
         return definition
 
-    revision(
-        db.engine,
-        alembic_config_path,
-        autogenerate=True,
-        rev_id="2",
-        message="pk order",
-    )
-    generated_path = next((alembic_config_path / "versions").glob("2_*.py"))
-    generated = generated_path.read_text()
-    assert "get_pk_values" in generated
-    assert "ORDER BY a.attname" in generated
+    try:
+        revision(
+            db.engine,
+            alembic_config_path,
+            autogenerate=True,
+            rev_id="2",
+            message="pk order",
+        )
+        generated_path = next((alembic_config_path / "versions").glob("2_*.py"))
+        generated = generated_path.read_text()
+        assert "get_pk_values" in generated
+        assert "ORDER BY a.attname" in generated
 
-    upgrade(db.engine, alembic_config_path, revision="head")
-    assert "ORDER BY a.attname" in function_definition()
+        upgrade(db.engine, alembic_config_path, revision="head")
+        assert "ORDER BY a.attname" in function_definition()
 
-    downgrade(db.engine, alembic_config_path, revision="1")
-    assert "ORDER BY a.attnum" in function_definition()
+        downgrade(db.engine, alembic_config_path, revision="1")
+        assert "ORDER BY a.attnum" in function_definition()
 
-    # Leave the database consistent with the current model metadata again.
-    upgrade(db.engine, alembic_config_path, revision="head")
-    assert "ORDER BY a.attname" in function_definition()
-    generated_path.unlink()
-    with db.engine.begin() as connection:
-        connection.execute(sa.text("UPDATE alembic_version SET version_num = '1'"))
+        # Leave the database consistent with the current model metadata again.
+        upgrade(db.engine, alembic_config_path, revision="head")
+        assert "ORDER BY a.attname" in function_definition()
+    finally:
+        for revision_file in (alembic_config_path / "versions").glob("2_*.py"):
+            revision_file.unlink()
+        from flask_postgresql_audit.alembic import entities
+
+        try:
+            with db.engine.begin() as connection:
+                for statement in entities.get_pk_values(
+                    **audit.context
+                ).to_sql_statement_create_or_replace():
+                    connection.execute(statement)
+        finally:
+            with db.engine.begin() as connection:
+                connection.execute(
+                    sa.text("UPDATE alembic_version SET version_num = '1'")
+                )

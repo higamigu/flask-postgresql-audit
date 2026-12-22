@@ -430,9 +430,50 @@ Starting with 1.3.0, composite primary-key `row_key` values are sorted by
 database column name instead of physical or model column order. Regenerate and
 apply migrations to update `get_pk_values()`. Activity rows written before the
 migration keep their old `row_key` order and will not match
-`fetch_activity(instance)` lookups for composite keys; reorder or backfill their
-`row_key` values from `old_data`/`changed_data` when those key columns are
-available, or query those historical rows without the key lookup.
+`fetch_activity(instance)` lookups for composite keys.
+
+Before applying the migration, record the highest `pga_activity.id` that exists.
+Historical keys can be reordered from the primary-key catalog because their old
+order is `pg_attribute.attnum` order; this works even when a key column is
+excluded from `old_data`/`changed_data`. Update only rows up to that recorded ID
+so a second run cannot scramble keys already written in column-name order:
+
+```sql
+WITH pk AS (
+    SELECT array_agg(a.attname ORDER BY a.attnum) AS old_order,
+           array_agg(a.attname ORDER BY a.attname) AS new_order
+    FROM pg_catalog.pg_index AS i
+    JOIN pg_catalog.pg_attribute AS a
+      ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+    WHERE i.indrelid = 'public.composite_key_article'::regclass
+      AND i.indisprimary
+),
+reordered AS (
+    SELECT activity.id,
+           (
+               SELECT jsonb_agg(
+                   activity.row_key -> (array_position(pk.old_order, name) - 1)
+                   ORDER BY name
+               )
+               FROM unnest(pk.new_order) AS name
+           ) AS row_key
+    FROM pk, public.pga_activity AS activity
+    WHERE activity.id <= 12345  -- highest pga_activity.id before migrating
+      AND activity.schema_name = 'public'
+      AND activity.table_name = 'composite_key_article'
+      AND jsonb_array_length(activity.row_key) = cardinality(pk.new_order)
+)
+UPDATE public.pga_activity AS activity
+SET row_key = reordered.row_key
+FROM reordered
+WHERE activity.id = reordered.id
+  AND activity.row_key IS DISTINCT FROM reordered.row_key;
+```
+
+Replace `public.pga_activity`, the schema/table names, and `12345` for each
+affected table; prefix `pga_activity` with the audit schema if configured.
+Single-column keys are unchanged by this reordering. Alternatively, query
+historical rows without the key lookup.
 
 Starting with 1.3.0, `create_activity()` uses
 `SET search_path = pg_catalog, pg_temp` and `get_pk_values()` schema-qualifies

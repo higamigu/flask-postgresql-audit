@@ -1282,6 +1282,56 @@ class TestDeferredAuditColumns:
         second_rows = db.session.execute(audit.fetch_activity(second)).all()
         assert [row.changed_data["role"] for row in second_rows] == ["two-one"]
 
+    def test_fetch_activity_sorts_mixed_case_composite_key_by_name(self):
+        from flask_postgresql_audit.alembic import entities
+        from flask_postgresql_audit.utils import postgres_array_literal
+
+        table_name = "mixed_case_composite_key"
+
+        class Base(DeclarativeBase):
+            pass
+
+        class MixedCaseMember(Base, Audit):
+            __tablename__ = table_name
+            __table_args__ = (sa.PrimaryKeyConstraint("B", "a"),)
+            a: Mapped[int]
+            upper_b: Mapped[int] = mapped_column("B")
+            role: Mapped[str | None]
+
+        connection = db.session.connection()
+        connection.execute(
+            sa.text(
+                f'CREATE TABLE {table_name} (a integer, "B" integer, role text, '
+                'PRIMARY KEY ("B", a))'
+            )
+        )
+        context = {
+            **audit.context,
+            "table_name": table_name,
+            "table_schema": audit._resolve_table_schema(
+                cast(sa.Table, MixedCaseMember.__table__)
+            ),
+            "excluded_columns": postgres_array_literal([]),
+        }
+        for factory in (
+            entities.trigger_insert_factory,
+            entities.trigger_update_factory,
+            entities.trigger_delete_factory,
+        ):
+            connection.execute(factory(**context).to_sql_statement_create())
+
+        item = MixedCaseMember(a=1, upper_b=2, role="mixed")
+        db.session.add(item)
+        db.session.commit()
+
+        activity = db.session.scalars(
+            sa.select(audit.Activity).where(audit.Activity.table_name == table_name)
+        ).one()
+        assert activity.row_key == ["2", "1"]
+
+        rows = db.session.execute(audit.fetch_activity(item)).all()
+        assert [row.changed_data["role"] for row in rows] == ["mixed"]
+
     def test_fetch_activity_with_only_transient_objects_matches_nothing(self):
         transient = Article(name="transient")
         assert db.session.execute(audit.fetch_activity([transient])).all() == []
