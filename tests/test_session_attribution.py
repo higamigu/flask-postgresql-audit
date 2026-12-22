@@ -113,3 +113,59 @@ class TestDisable:
                 rename(session, row_id, "c")
             session.commit()
         assert actors(row_id) == []
+
+
+class TestNestedDml:
+    @staticmethod
+    def insert(row_id: int):
+        return sa.insert(Article).values(id=row_id, name="a").returning(Article.id)
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            lambda dml: sa.select(dml.cte()),
+            lambda dml: sa.select(sa.select(dml.cte()).cte("outer")),
+            lambda dml: sa.select(sa.literal(1)).add_cte(dml.cte()),
+            lambda dml: sa.select(sa.select(dml.cte("a")).subquery()),
+            lambda dml: sa.union_all(sa.select(dml.cte("a")), sa.select(sa.literal(1))),
+        ],
+        ids=["cte", "nested-cte", "independent-cte", "subquery", "union"],
+    )
+    def test_dml_in_a_select_keeps_attribution(self, row_id, build):
+        with Session(db.engine) as session:
+            session.execute(build(self.insert(row_id))).all()
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    @pytest.mark.parametrize("as_cte", [True, False])
+    def test_textual_dml_with_columns_keeps_attribution(self, row_id, as_cte):
+        statement = sa.text(
+            f"INSERT INTO article (id, name) VALUES ({row_id}, 'a') RETURNING id"
+        ).columns(sa.column("id", sa.Integer))
+        if as_cte:
+            statement = sa.select(statement.cte())
+        with Session(db.engine) as session:
+            session.execute(statement).all()
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_textual_dml_as_orm_statement_keeps_attribution(self, row_id):
+        statement = sa.text(
+            f"INSERT INTO article (id, name) VALUES ({row_id}, 'a') RETURNING id, name"
+        )
+        with Session(db.engine) as session:
+            session.scalars(sa.select(Article).from_statement(statement)).all()
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_statement_that_is_not_a_clause(self):
+        with Session(db.engine) as session:
+            session.execute(sa.text("CREATE TEMP SEQUENCE pga_test_seq"))
+            assert session.scalar(sa.Sequence("pga_test_seq")) == 1
+
+    def test_reads_work_in_a_read_only_transaction(self):
+        names = sa.select(Article.name).cte("insert")
+        with Session(db.engine) as session:
+            session.execute(sa.text("SET TRANSACTION READ ONLY"))
+            session.execute(sa.select(names).where(sa.text("true"))).all()
+            session.scalars(sa.select(Article).order_by(sa.text("name"))).all()

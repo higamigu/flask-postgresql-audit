@@ -21,8 +21,8 @@ from sqlalchemy.exc import (
 )
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm.interfaces import MANYTOMANY, ONETOMANY
-from sqlalchemy.sql import sqltypes
-from sqlalchemy.sql.elements import TextClause
+from sqlalchemy.sql import sqltypes, visitors
+from sqlalchemy.sql.elements import ClauseElement, TextClause
 from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.util import OrderedSet, WeakSequence
 
@@ -729,10 +729,24 @@ def _tokens_contain_dml(tokens: list[str]) -> bool:
 
 
 def _is_dml_statement(statement: t.Any) -> bool:
-    if getattr(statement, "is_dml", False):
-        return True
-    if not isinstance(statement, TextClause):
-        return False
+    if isinstance(statement, TextClause):
+        return _is_dml_text(statement)
+    if not isinstance(statement, ClauseElement):
+        return False  # for example a Sequence
+    # PostgreSQL also runs DML in the CTEs of a SELECT.
+    return any(
+        getattr(element, "is_dml", False)
+        or (
+            # Other text elements are fragments, such as a WHERE condition.
+            isinstance(element, (sa.TextualSelect, orm.FromStatement))
+            and isinstance(element.element, TextClause)
+            and _is_dml_text(element.element)
+        )
+        for element in visitors.iterate(statement)
+    )
+
+
+def _is_dml_text(statement: TextClause) -> bool:
     cleaned = _strip_sql_literals_and_comments(statement.text)
     tokens = [token.lower() for token in _SQL_TOKEN.findall(cleaned)]
     try:
