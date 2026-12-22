@@ -9,6 +9,7 @@ release.
 -   Warn in the README that autogenerate can propose dropping tables, including the audit tables, with `include_schemas=True` when they are on the `search_path` but not in `current_schema()`, and explain which `schema_name` and `default_schema` settings are safe there.
 -   List 1.3.x as the supported release line in `SECURITY.md`.
 -   Check README snippets in the test suite for valid syntax, undefined names and imports that do not resolve.
+-   Check the contents and metadata of the wheel and sdist in CI and before publishing.
 
 ## 1.3.0 (2026-12-22)
 

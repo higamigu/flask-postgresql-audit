@@ -64,6 +64,9 @@ jobs:
       - name: Check distribution metadata
         run: uvx twine check --strict dist/*
 
+      - name: Check distribution contents
+        run: python3 scripts/check_dist.py dist
+
       - uses: actions/upload-artifact@v7
         with:
           name: python-dist

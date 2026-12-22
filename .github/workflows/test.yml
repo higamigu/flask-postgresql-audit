@@ -171,3 +171,29 @@ jobs:
           POSTGRES_DRIVER: ${{ matrix.driver }}
           SCHEMA_NAME: ${{ matrix.schema }}
         run: pytest tests -q
+
+  package:
+    name: Wheel & sdist contents
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.13"
+
+      - name: Build wheel and sdist
+        run: uv build --out-dir dist
+
+      - name: Check contents and metadata
+        run: python3 scripts/check_dist.py dist
+
+      - name: Import the installed wheel
+        run: |
+          uv run --isolated --no-project --with dist/*.whl python -c "
+          import flask_postgresql_audit.alembic
+          import flask_postgresql_audit.extensions.alembic_utils
+          import flask_postgresql_audit.extensions.document_staging
+          from flask_postgresql_audit.utils import load_template
+          load_template('create_activity.sql')
+          "
