@@ -239,7 +239,8 @@ def get_modified_columns(obj: orm.DeclarativeBase):
             # of its parent that it does not map itself.
             continue
 
-        prop = mapper.attrs[key]
+        # None for an attribute of the parent that is listed in exclude_properties.
+        prop = mapper.attrs.get(key)
         if isinstance(prop, orm.ColumnProperty):
             modified.update(prop.columns)
         if isinstance(prop, orm.RelationshipProperty) and prop.local_remote_pairs:
