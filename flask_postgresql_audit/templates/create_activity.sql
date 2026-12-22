@@ -203,4 +203,4 @@ END;
 $$
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, public;
+SET search_path = pg_catalog, pg_temp;

@@ -4,8 +4,8 @@ CREATE OR REPLACE FUNCTION get_pk_values(relid oid, row_data jsonb) RETURNS json
         pk_values jsonb;
     BEGIN
         SELECT array_agg(a.attname ORDER BY a.attnum) INTO pk_columns
-        FROM pg_index i
-            JOIN pg_attribute a ON a.attrelid = i.indrelid
+        FROM pg_catalog.pg_index AS i
+            JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid
                 AND a.attnum = ANY(i.indkey)
         WHERE i.indrelid = relid
             AND i.indisprimary;
