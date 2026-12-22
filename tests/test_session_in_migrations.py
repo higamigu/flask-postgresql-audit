@@ -21,11 +21,14 @@ revision = {revision!r}
 down_revision = {down_revision!r}
 
 note = sa.table("note", sa.column("text", sa.String))
+article = sa.table("article", sa.column("id", sa.Integer))
 
 
-def write(text):
+def write(text, article_id=None):
     with Session(op.get_bind()) as session:
         session.execute(sa.insert(note).values(text=text))
+        if article_id is not None:
+            session.execute(sa.insert(article).values(id=article_id))
         session.commit()
 
 
@@ -71,6 +74,15 @@ def transaction_table(project) -> str:
     return f"{project.audit.context['schema_prefix']}pga_transaction"
 
 
+def actors(project) -> list[str | None]:
+    """Return the actor of every activity."""
+    prefix = project.audit.context["schema_prefix"]
+    return project.scalars(
+        f"SELECT t.actor_id FROM {prefix}pga_activity AS a "
+        f"LEFT JOIN {prefix}pga_transaction AS t ON t.id = a.transaction_id"
+    )
+
+
 def test_session_writes_before_and_after_the_audit_tables_exist(project):
     write_revision(
         project,
@@ -81,11 +93,10 @@ def test_session_writes_before_and_after_the_audit_tables_exist(project):
     )
     project.upgrade()
     project.revision("2")
-    write_revision(project, "3", "2", 'write("after")', 'write("downgrade after")')
+    write_revision(project, "3", "2", 'write("after", 1)', 'write("downgrade after")')
     project.upgrade()
 
-    actors = f"SELECT actor_id FROM {transaction_table(project)}"
-    assert project.scalars(actors) == ["migration"]
+    assert actors(project) == ["migration"]
 
     # Each of these runs all revisions on one connection, on which the tables
     # disappear or appear between two writes.
@@ -93,7 +104,7 @@ def test_session_writes_before_and_after_the_audit_tables_exist(project):
     project.upgrade()
 
     assert project.scalars("SELECT text FROM note") == ["before", "after"]
-    assert project.scalars(actors) == ["migration"]
+    assert actors(project) == ["migration"]
 
 
 def test_session_writes_before_the_xid8_migration(project):
@@ -110,9 +121,9 @@ def test_session_writes_before_the_xid8_migration(project):
         "3",
         "2",
         f"op.execute({f'{alter} bigint {using}::bigint'!r}); write('bigint'); "
-        f"op.execute({f'{alter} xid8 {using}::xid8'!r}); write('xid8')",
+        f"op.execute({f'{alter} xid8 {using}::xid8'!r}); write('xid8', 1)",
     )
     project.upgrade()
 
     assert project.scalars("SELECT text FROM note") == ["bigint", "xid8"]
-    assert project.scalars(f"SELECT actor_id FROM {table}") == ["migration"]
+    assert actors(project) == ["migration"]

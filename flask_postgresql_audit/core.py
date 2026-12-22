@@ -6,7 +6,6 @@ import re
 import typing as t
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
-from functools import partial
 from weakref import WeakKeyDictionary, WeakSet
 
 import sqlalchemy as sa
@@ -862,6 +861,27 @@ def _iterate_elements(statement: ClauseElement) -> t.Iterator[t.Any]:
             pending.extend(element.get_children())
 
 
+# The trigger functions name the audit schema explicitly, so the audit tables must not
+# follow a schema_translate_map.
+_UNTRANSLATED: t.Any = {"schema_translate_map": {None: None}}
+
+
+def _current_time() -> sa.ColumnElement[t.Any]:
+    return sa.func.timezone("UTC", sa.func.now())
+
+
+def _is_current_transaction(table: t.Any) -> sa.ColumnElement[bool]:
+    return sa.and_(
+        table.c.native_transaction_id == sa.func.pg_current_xact_id(),
+        table.c.issued_at >= _current_time(),
+    )
+
+
+def _sqlstate(error: DBAPIError) -> str | None:
+    # psycopg and psycopg2 use different names.
+    return getattr(error.orig, "sqlstate", None) or getattr(error.orig, "pgcode", None)
+
+
 def _is_bulk_dml(orm_execute_state: orm.ORMExecuteState) -> bool:
     """Return whether this is an ORM INSERT or UPDATE with a list of parameters.
 
@@ -1089,6 +1109,12 @@ class PostgreSQLAudit:
         self._warned_autocommit_pools: WeakSet[sa.Pool] = WeakSet()
         self._warned_missing_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
         self._non_postgres_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
+        # Actors of writes that may reach an audited table, for example by a cascade.
+        self._late_values: WeakKeyDictionary[
+            orm.SessionTransaction, dict[sa.Connection, dict[str, t.Any]]
+        ] = WeakKeyDictionary()
+        # Sessions with such a write in the current flush.
+        self._late_flushes: WeakSet[orm.Session] = WeakSet()
 
     def _validate_server_version(self, raw_version: t.Any) -> None:
         try:
@@ -1475,9 +1501,28 @@ class PostgreSQLAudit:
             )
         if not _is_same_database(transaction_bind, statement_bind):
             return
-        self._insert_transaction(session, statement_bind, transaction_bind)
+        if audit_mappers or self._writes_audited_table(statement):
+            self._insert_transaction(session, statement_bind, transaction_bind)
+            return
+        if not self._attribute_late(session, statement_bind, transaction_bind):
+            return
+        result = orm_execute_state.invoke_statement()
+        self._fill_placeholders(session)
+        return result
+
+    def _writes_audited_table(self, statement: t.Any) -> bool:
+        """Return whether DML is known to write to an audited table by itself."""
+        if not isinstance(statement, ClauseElement):
+            return False
+        tables = {sa.inspect(cls).local_table for cls in self.pg_audit_classes}
+        return any(
+            getattr(element, "is_dml", False)
+            and getattr(element, "table", None) in tables
+            for element in _iterate_elements(statement)
+        )
 
     def receive_before_flush(self, session: orm.Session, flush_context, instances):
+        self._late_flushes.discard(session)
         modified = is_session_modified(session)
         if not (modified or session.new or session.deleted or session.dirty):
             return
@@ -1501,7 +1546,27 @@ class PostgreSQLAudit:
             # The session uses one connection for all of these. It must be a given
             # one if there is any, because it cannot be added after the engine.
             write_bind = min(write_binds, key=lambda b: isinstance(b, sa.Engine))
-            self._insert_transaction(session, write_bind, transaction_bind)
+            if modified:
+                self._insert_transaction(session, write_bind, transaction_bind)
+            elif self._attribute_late(session, write_bind, transaction_bind):
+                self._late_flushes.add(session)
+
+    def receive_after_flush(self, session: orm.Session, flush_context):
+        if session in self._late_flushes:
+            self._late_flushes.discard(session)
+            self._fill_placeholders(session)
+
+    def receive_before_commit(self, session: orm.Session):
+        # Direct writes on the connection may have added a placeholder since.
+        try:
+            self._fill_placeholders(session)
+        except PendingRollbackError:
+            return
+        except InternalError as error:
+            # The commit of a failed transaction rolls it back. Any other error is new,
+            # and hiding it would silently discard the writes.
+            if _sqlstate(error) != "25P02":  # in_failed_sql_transaction
+                raise
 
     def receive_after_begin(self, session: orm.Session, transaction, connection):
         if self._is_enabled_for_session(session):
@@ -1527,77 +1592,123 @@ class PostgreSQLAudit:
         transaction_bind: sa.Connection | sa.Engine | None = None,
     ) -> None:
         """Record the actor in the transaction that a write on ``write_bind`` uses."""
+        connection = self._attributable_connection(
+            session, write_bind, transaction_bind
+        )
+        if connection is None:
+            return
+        values = self._actor_values()
+        self._fill_placeholder(connection, values)
+        table = self.Transaction.__table__
+        connection.execute(
+            postgresql.insert(table)
+            .from_select(
+                [
+                    "native_transaction_id",
+                    "issued_at",
+                    "client_addr",
+                    "actor_id",
+                ],
+                sa.select(
+                    sa.func.pg_current_xact_id(),
+                    _current_time(),
+                    sa.literal(
+                        values["client_addr"],
+                        type_=table.c.client_addr.type,
+                    ),
+                    sa.literal(
+                        values["actor_id"],
+                        type_=table.c.actor_id.type,
+                    ),
+                ).where(
+                    ~sa.exists(
+                        sa.select(1)
+                        .select_from(table)
+                        .where(_is_current_transaction(table))
+                    )
+                ),
+            )
+            # The unique constraint used before 1.3.0 also rejects an old row
+            # with a reused transaction ID, which must not fail the write.
+            .on_conflict_do_nothing(),
+            execution_options=_UNTRANSLATED,
+        )
+
+    def _attributable_connection(
+        self,
+        session: orm.Session,
+        write_bind: sa.Connection | sa.Engine | None,
+        transaction_bind: sa.Connection | sa.Engine | None,
+    ) -> sa.Connection | None:
+        """Return the connection of a write if it can record an actor."""
         if write_bind is None:
             write_bind = self._transaction_bind(session)
         if (
-            write_bind is not None
-            and self._is_enabled_for_session(session)
-            and self._check_transaction_column_type(
+            write_bind is None
+            or not self._is_enabled_for_session(session)
+            or not self._check_transaction_column_type(
                 session, write_bind, transaction_bind
             )
         ):
-            connection = session.connection(bind_arguments={"bind": write_bind})
-            if self._is_autocommit(connection):
-                return
-            values = {
-                "client_addr": _normalize_client_addr(self.get_client_addr()),
-                "actor_id": self.get_actor_id(),
-            }
+            return None
+        connection = session.connection(bind_arguments={"bind": write_bind})
+        return None if self._is_autocommit(connection) else connection
 
-            table = self.Transaction.__table__
-            current_time = sa.func.timezone("UTC", sa.func.now())
-            current_transaction = sa.and_(
-                table.c.native_transaction_id == sa.func.pg_current_xact_id(),
-                table.c.issued_at >= current_time,
+    def _actor_values(self) -> dict[str, t.Any]:
+        return {
+            "client_addr": _normalize_client_addr(self.get_client_addr()),
+            "actor_id": self.get_actor_id(),
+        }
+
+    def _attribute_late(
+        self,
+        session: orm.Session,
+        write_bind: sa.Connection | sa.Engine,
+        transaction_bind: sa.Connection | sa.Engine | None,
+    ) -> bool:
+        """Prepare a write that is not known to change an audited table.
+
+        A trigger or a cascade may still change one. Then the audit trigger writes a
+        placeholder row, which ``_fill_placeholders()`` gives the actor afterwards.
+        Writing the row first would leave it unused in every other case.
+        """
+        connection = self._attributable_connection(
+            session, write_bind, transaction_bind
+        )
+        transaction = session.get_transaction()
+        if connection is None or transaction is None:
+            return False
+        values = self._actor_values()
+        late_values = self._late_values.setdefault(transaction, {})
+        if connection not in late_values or any(
+            value is not None for value in values.values()
+        ):
+            late_values[connection] = values
+        return True
+
+    def _fill_placeholders(self, session: orm.Session) -> None:
+        transaction = session.get_transaction()
+        if transaction is None:
+            return
+        for connection, values in self._late_values.get(transaction, {}).items():
+            if not (connection.closed or connection.invalidated):
+                self._fill_placeholder(connection, values)
+
+    def _fill_placeholder(
+        self, connection: sa.Connection, values: dict[str, t.Any]
+    ) -> None:
+        """Add the actor to the row of the current transaction if it has none."""
+        table = self.Transaction.__table__
+        connection.execute(
+            sa.update(table)
+            .where(
+                _is_current_transaction(table),
+                table.c.actor_id.is_(None),
+                table.c.client_addr.is_(None),
             )
-            execute = partial(
-                connection.execute,
-                # The trigger functions name the audit schema explicitly, so the
-                # audit tables must not follow a schema_translate_map.
-                execution_options={"schema_translate_map": {None: None}},
-            )
-            execute(
-                sa.update(table)
-                .where(
-                    current_transaction,
-                    table.c.actor_id.is_(None),
-                    table.c.client_addr.is_(None),
-                )
-                .values(
-                    actor_id=values["actor_id"],
-                    client_addr=values["client_addr"],
-                )
-            )
-            execute(
-                postgresql.insert(table)
-                .from_select(
-                    [
-                        "native_transaction_id",
-                        "issued_at",
-                        "client_addr",
-                        "actor_id",
-                    ],
-                    sa.select(
-                        sa.func.pg_current_xact_id(),
-                        current_time,
-                        sa.literal(
-                            values["client_addr"],
-                            type_=table.c.client_addr.type,
-                        ),
-                        sa.literal(
-                            values["actor_id"],
-                            type_=table.c.actor_id.type,
-                        ),
-                    ).where(
-                        ~sa.exists(
-                            sa.select(1).select_from(table).where(current_transaction)
-                        )
-                    ),
-                )
-                # The unique constraint used before 1.3.0 also rejects an old row
-                # with a reused transaction ID, which must not fail the write.
-                .on_conflict_do_nothing()
-            )
+            .values(**values),
+            execution_options=_UNTRANSLATED,
+        )
 
     def _is_autocommit(self, connection: sa.Connection) -> bool:
         """Return whether every statement is a transaction of its own.
@@ -1647,25 +1758,23 @@ class PostgreSQLAudit:
     def actor_cls(self) -> type | None:
         return self._resolve_actor_cls(getattr(self, "Base", None))
 
-    def attach_listeners(self):
-        listeners = (
+    def _session_listeners(self) -> tuple[tuple[str, t.Callable[..., t.Any]], ...]:
+        return (
             ("before_flush", self.receive_before_flush),
+            ("after_flush", self.receive_after_flush),
             ("do_orm_execute", self.receive_do_orm_execute),
             ("after_begin", self.receive_after_begin),
+            ("before_commit", self.receive_before_commit),
             ("after_soft_rollback", self.receive_after_soft_rollback),
         )
-        for event_name, handler in listeners:
+
+    def attach_listeners(self):
+        for event_name, handler in self._session_listeners():
             if not event.contains(orm.Session, event_name, handler):
                 event.listen(orm.Session, event_name, handler)
 
     def remove_listeners(self):
-        listeners = (
-            ("before_flush", self.receive_before_flush),
-            ("do_orm_execute", self.receive_do_orm_execute),
-            ("after_begin", self.receive_after_begin),
-            ("after_soft_rollback", self.receive_after_soft_rollback),
-        )
-        for event_name, handler in listeners:
+        for event_name, handler in self._session_listeners():
             if event.contains(orm.Session, event_name, handler):
                 event.remove(orm.Session, event_name, handler)
 
