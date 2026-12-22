@@ -65,6 +65,23 @@ def test_jsonb_array_subtract(test_client, arg1, arg2, result):
     )
 
 
+def test_get_table_relid_is_stable(test_client):
+    schema = audit.context["schema_name"]
+    volatility = db.session.scalar(
+        text(
+            """
+            SELECT p.provolatile
+            FROM pg_proc AS p
+            JOIN pg_namespace AS n ON n.oid = p.pronamespace
+            WHERE p.proname = 'get_table_relid'
+              AND n.nspname = :schema
+            """
+        ),
+        {"schema": schema},
+    )
+    assert volatility == "s"
+
+
 JSONB_DIFF = "SELECT {schema}jsonb_diff((:new)::jsonb, (:old)::jsonb)"
 
 

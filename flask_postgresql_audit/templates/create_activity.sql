@@ -20,26 +20,42 @@ BEGIN
 
     IF _transaction_id IS NULL THEN
         IF TG_OP = 'UPDATE' THEN
+            WITH old_rows AS (
+                SELECT src.data AS old_data,
+                       ${schema_prefix}get_pk_values(TG_RELID, src.data) AS row_key
+                FROM (
+                    SELECT row_to_json(old_table.*)::jsonb AS data
+                    FROM old_table
+                ) AS src
+            ),
+            new_rows AS (
+                SELECT src.data AS new_data,
+                       ${schema_prefix}get_pk_values(TG_RELID, src.data) AS row_key
+                FROM (
+                    SELECT row_to_json(new_table.*)::jsonb AS data
+                    FROM new_table
+                ) AS src
+            ),
+            paired AS (
+                SELECT old_rows.row_key AS old_row_key,
+                       old_rows.old_data,
+                       new_rows.row_key AS new_row_key,
+                       new_rows.new_data
+                FROM old_rows
+                FULL OUTER JOIN new_rows
+                    ON old_rows.row_key = new_rows.row_key
+            )
             SELECT EXISTS (
                 SELECT 1
-                FROM (
-                        SELECT *
-                        FROM (
-                                SELECT row_to_json(old_table.*)::jsonb AS old_data, row_number() OVER ()
-                                FROM old_table
-                            ) AS old_table
-                            JOIN (
-                                SELECT row_to_json(new_table.*)::jsonb AS new_data, row_number() OVER ()
-                                FROM new_table
-                            ) AS new_table
-                            USING(row_number)
-                    ) AS sub
-                WHERE EXISTS (
-                    SELECT 1
-                    FROM jsonb_each(sub.new_data) AS n
-                    WHERE n.value IS DISTINCT FROM (sub.old_data -> n.key)
-                        AND NOT (n.key = ANY(excluded_cols))
-                )
+                FROM paired
+                WHERE old_row_key IS NULL
+                    OR new_row_key IS NULL
+                    OR EXISTS (
+                        SELECT 1
+                        FROM jsonb_each(new_data) AS n
+                        WHERE n.value IS DISTINCT FROM (old_data -> n.key)
+                            AND NOT (n.key = ANY(excluded_cols))
+                    )
             ) INTO _has_rows;
         ELSIF TG_OP = 'INSERT' THEN
             SELECT EXISTS (SELECT 1 FROM new_table) INTO _has_rows;
@@ -60,6 +76,68 @@ BEGIN
     END IF;
 
     IF (TG_OP = 'UPDATE') THEN
+        WITH old_rows AS (
+            SELECT src.data AS old_data,
+                   ${schema_prefix}get_pk_values(TG_RELID, src.data) AS row_key
+            FROM (
+                SELECT row_to_json(old_table.*)::jsonb AS data
+                FROM old_table
+            ) AS src
+        ),
+        new_rows AS (
+            SELECT src.data AS new_data,
+                   ${schema_prefix}get_pk_values(TG_RELID, src.data) AS row_key
+            FROM (
+                SELECT row_to_json(new_table.*)::jsonb AS data
+                FROM new_table
+            ) AS src
+        ),
+        paired AS (
+            SELECT old_rows.row_key AS old_row_key,
+                   old_rows.old_data,
+                   new_rows.row_key AS new_row_key,
+                   new_rows.new_data
+            FROM old_rows
+            FULL OUTER JOIN new_rows
+                ON old_rows.row_key = new_rows.row_key
+        ),
+        activities AS (
+            SELECT
+                CASE
+                    WHEN old_row_key IS NULL THEN 'insert'
+                    WHEN new_row_key IS NULL THEN 'delete'
+                    ELSE 'update'
+                END AS verb,
+                CASE
+                    WHEN new_row_key IS NULL THEN old_row_key
+                    ELSE new_row_key
+                END AS row_key,
+                CASE
+                    WHEN old_row_key IS NULL THEN '{}'::jsonb
+                    ELSE old_data - excluded_cols
+                END AS old_data,
+                CASE
+                    WHEN old_row_key IS NULL THEN new_data - excluded_cols
+                    WHEN new_row_key IS NULL THEN '{}'::jsonb
+                    ELSE COALESCE(
+                        (
+                            SELECT jsonb_object_agg(n.key, n.value)
+                            FROM jsonb_each(new_data) AS n
+                            WHERE n.value IS DISTINCT FROM (old_data -> n.key)
+                        ),
+                        '{}'::jsonb
+                    ) - excluded_cols
+                END AS changed_data
+            FROM paired
+            WHERE old_row_key IS NULL
+                OR new_row_key IS NULL
+                OR EXISTS (
+                    SELECT 1
+                    FROM jsonb_each(new_data) AS n
+                    WHERE n.value IS DISTINCT FROM (old_data -> n.key)
+                        AND NOT (n.key = ANY(excluded_cols))
+                )
+        )
         INSERT INTO ${schema_prefix}pga_activity(
             id, schema_name, table_name, relid, issued_at, native_transaction_id,
             verb, row_key, old_data, changed_data, transaction_id)
@@ -70,34 +148,12 @@ BEGIN
             TG_RELID AS relid,
             statement_timestamp() AT TIME ZONE 'UTC' AS issued_at,
             pg_current_xact_id() AS native_transaction_id,
-            LOWER(TG_OP) AS verb,
-            ${schema_prefix}get_pk_values(TG_RELID, rows.new_data) AS row_key,
-            rows.old_data - excluded_cols AS old_data,
-            changes.changed_data,
+            activities.verb,
+            activities.row_key,
+            activities.old_data,
+            activities.changed_data,
             _transaction_id AS transaction_id
-        FROM (
-                SELECT *
-                FROM (
-                        SELECT row_to_json(old_table.*)::jsonb AS old_data, row_number() OVER ()
-                        FROM old_table
-                    ) AS old_table
-                    JOIN (
-                        SELECT row_to_json(new_table.*)::jsonb AS new_data, row_number() OVER ()
-                        FROM new_table
-                    ) AS new_table
-                    USING(row_number)
-            ) AS rows
-        CROSS JOIN LATERAL (
-            SELECT COALESCE(
-                    (
-                        SELECT jsonb_object_agg(n.key, n.value)
-                        FROM jsonb_each(rows.new_data) AS n
-                        WHERE n.value IS DISTINCT FROM (rows.old_data -> n.key)
-                    ),
-                    '{}'::jsonb
-                ) - excluded_cols AS changed_data
-        ) AS changes
-        WHERE changes.changed_data != '{}'::jsonb;
+        FROM activities;
     ELSIF (TG_OP = 'INSERT') THEN
         INSERT INTO ${schema_prefix}pga_activity(
             id, schema_name, table_name, relid, issued_at, native_transaction_id,
