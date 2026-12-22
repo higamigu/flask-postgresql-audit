@@ -373,9 +373,11 @@ For bulk writes that need an actor, use
     tables follow the same rules.
 -   A `pga_transaction` row is created only for writes to audited tables. If another
     `Session` write reaches one through a trigger or cascade, the audit trigger creates
-    the row, and it receives the actor right after the write and again before the
-    commit. This is too early for a deferred constraint trigger, which runs during the
-    commit: if only that changes an audited table, the activity has no actor.
+    the row, and it receives the actor right after the write and again when the
+    transaction commits. If the current role cannot read or update `pga_transaction` at
+    that point, the commit succeeds and a warning is logged.
+-   A deferred constraint trigger runs during the commit, which is too late for this. If
+    only such a trigger changes an audited table, the activity has no actor.
 -   In `AUTOCOMMIT` mode every statement is its own transaction, so a row written
     before the statement would belong to another transaction. The listeners skip it
     and log a warning once per engine.
@@ -680,8 +682,10 @@ the server is older than PostgreSQL 14. The first audited write also raises
 `ImproperlyConfigured` with upgrade guidance when
 `pga_transaction.native_transaction_id` is not `xid8`. In 1.3.0 to 1.3.2, all other
 `Session` writes raise it as well. Since 1.3.3, a write whose target tables are known
-not to be audited logs one warning and succeeds. Textual SQL still raises the error,
-because its tables are not known. While Alembic is running,
+not to be audited logs one warning and succeeds. If it reaches an audited table through
+a trigger or cascade before the migration, that activity has no `transaction_id`, as in
+releases before 1.3.0. Textual SQL still raises the error, because its tables are not
+known. While Alembic is running,
 `Session` writes skip the transaction row instead if the table is missing or not
 migrated yet. The `init_app()` version check also runs under Alembic, and is
 skipped only when the database cannot be reached (a warning is logged).
