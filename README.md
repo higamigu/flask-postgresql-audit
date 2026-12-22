@@ -359,6 +359,7 @@ made:
 | `Session` flushes, and DML through `session.execute()` | Set from the getters |
 | `session.bulk_save_objects()`, `session.bulk_insert_mappings()` and `session.bulk_update_mappings()` | `NULL` (placeholder row) |
 | `session.connection().execute()`, Core connections, other database clients, or statements the listener does not recognize as DML | `NULL` (placeholder row) |
+| Any write on a connection in `AUTOCOMMIT` mode | `NULL` (placeholder row) |
 
 For bulk writes that need an actor, use
 `session.execute(insert(Model), [...])` instead of the legacy `bulk_*` methods.
@@ -372,6 +373,9 @@ For bulk writes that need an actor, use
     tables follow the same rules.
 -   A `pga_transaction` row is created for each `Session` transaction that
     performs a DML statement or flush, even if no audited table changes.
+-   In `AUTOCOMMIT` mode every statement is its own transaction, so a row written
+    before the statement would belong to another transaction. The listeners skip it
+    and log a warning once per engine.
 -   Session listeners skip non-PostgreSQL binds and binds other than the one
     containing `pga_transaction`. Writes on another PostgreSQL database get
     placeholder rows from that database's audit trigger. So do writes through another
