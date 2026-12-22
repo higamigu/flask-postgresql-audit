@@ -29,6 +29,9 @@ release.
 -   Make update `changed_data` shallow: store the full new value of every changed top-level column, including JSONB values with removed nested keys, while keeping `jsonb_subtract()` and `jsonb_diff()` as recursive query helpers. `jsonb_subtract_verbose` no longer affects stored `changed_data`; compare with `old_data` or use `jsonb_diff()` to find removed nested keys. Regenerate and apply migrations to update `create_activity()`.
 -   Correlate UPDATE trigger old and new transition-table rows by primary key instead of unordered `row_number()`, so multi-row updates match `old_data`, `changed_data`, and `row_key` correctly; primary-key updates record a `delete` for the old row and an `insert` for the new row. Tables without a primary key record each updated row as a delete/insert pair, including no-op or excluded-only updates. Regenerate and apply migrations to update `create_activity()`.
 -   Mark `get_table_relid()` as `STABLE` so the planner can cache and inline deferred audit column lookups. Regenerate and apply migrations to update the audit function.
+-   Configure `DocumentStaging` revision columns and foreign keys from a global mapper instrumentation listener so SQLAlchemy 2.0 `DeclarativeBase` and `SQLAlchemy(model_class=Base)` models work.
+-   Fix `DocumentStaging` unflushed transitions, self-referential FK ambiguity and naive UTC timestamp handling: guard missing `docstatus` defaults in `bump()`/`revise()`/`delete()`, disambiguate `foreign_keys` and `back_populates` on revision relationships, keep naive timestamp columns and write naive UTC from Python defaults/listener, and stamp created plus initial submitted/cancelled fields for non-DRAFT inserts; also fix annotations and remove dead code.
+-   Deleting a revision re-stamps the parent document's `cancelled_by` and `cancelled_on` fields with the deletion actor and time.
 
 ## 1.2.3 (2026-12-21)
 

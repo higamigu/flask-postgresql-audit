@@ -462,7 +462,7 @@ example `FROM audit.pga_transaction`.
 
 ### Document Staging
 
-The `document_staging` extension provides document lifecycle management and version revision tracking for models.
+The `document_staging` extension provides document lifecycle management and version revision tracking for models. It works with both Flask-SQLAlchemy's `db.Model` and SQLAlchemy 2.0 `DeclarativeBase` models. Staging timestamp columns are naive and receive naive UTC values; deleting a revision re-stamps the parent document's `cancelled_*` fields.
 
 ```python
 from flask_postgresql_audit.extensions.document_staging import (

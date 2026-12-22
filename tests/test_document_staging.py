@@ -1,7 +1,14 @@
+from datetime import UTC, datetime
+
 import pytest
 import sqlalchemy as sa
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy.orm import Mapped, configure_mappers, mapped_column
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    configure_mappers,
+    mapped_column,
+)
 from sqlalchemy.orm.instrumentation import manager_of_class
 
 from flask_postgresql_audit.extensions.document_staging import (
@@ -157,7 +164,86 @@ class TestDocumentStagingInheritance:
 
 
 @pytest.mark.usefixtures("test_client")
+class TestDocumentStagingDeclarativeBase:
+    def test_declarative_base_model_with_other_self_reference(self):
+        class Base(DeclarativeBase):
+            pass
+
+        class TreeDoc(Base, DocumentStaging):
+            __tablename__ = "declarative_staging_tree"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            parent_id: Mapped[int | None] = mapped_column(
+                sa.ForeignKey("declarative_staging_tree.id")
+            )
+            title: Mapped[str]
+
+        configure_mappers()
+        table = TreeDoc.__table__
+        assert "revision_id" in table.c
+        assert any(
+            isinstance(constraint, sa.ForeignKeyConstraint)
+            and set(constraint.column_keys) == {"revision_id"}
+            for constraint in table.constraints  # ty: ignore[missing-attribute]
+        )
+        mapper = sa.inspect(TreeDoc)
+        assert mapper.relationships["revision"].back_populates == "revision_of"
+        assert mapper.relationships["revision_of"].back_populates == "revision"
+        assert list(manager_of_class(TreeDoc).dispatch.expire) == [  # ty: ignore[missing-union-attribute]
+            _clear_staging_transitions
+        ]
+
+
 class TestDocumentStaging:
+    def test_unflushed_bump_sets_docstatus_and_stamps(self):
+        doc = Document(title="unflushed bump")
+        doc.bump()
+        assert doc.docstatus == Docstatus.SUBMITTED
+        db.session.add(doc)
+        db.session.commit()
+        assert doc.created_by == "test_actor"
+        assert doc.created_on is not None
+        assert doc.submitted_by == "test_actor"
+        assert doc.submitted_on is not None
+
+    def test_new_draft_bumped_before_flush_stamps_created_and_submitted(self):
+        doc = Document(title="draft bumped before flush", docstatus=Docstatus.DRAFT)
+        doc.bump()
+        db.session.add(doc)
+        db.session.commit()
+
+        assert doc.created_by == "test_actor"
+        assert doc.created_on is not None
+        assert doc.created_on.tzinfo is None
+        assert (
+            abs(
+                (
+                    datetime.now(UTC).replace(tzinfo=None) - doc.created_on
+                ).total_seconds()
+            )
+            < 60
+        )
+        assert doc.submitted_by == "test_actor"
+        assert doc.submitted_on is not None
+        assert doc.submitted_on.tzinfo is None
+
+    @pytest.mark.parametrize("status", [Docstatus.SUBMITTED, Docstatus.CANCELLED])
+    def test_initial_non_draft_status_stamps_fields(self, status):
+        doc = Document(title=f"initial {status.name}", docstatus=status)
+        db.session.add(doc)
+        db.session.commit()
+
+        assert doc.created_by == "test_actor"
+        assert doc.created_on is not None
+        assert doc.created_on.tzinfo is None
+        if status == Docstatus.SUBMITTED:
+            assert doc.submitted_by == "test_actor"
+            assert doc.submitted_on is not None
+            assert doc.submitted_on.tzinfo is None
+        else:
+            assert doc.cancelled_by == "test_actor"
+            assert doc.cancelled_on is not None
+            assert doc.cancelled_on.tzinfo is None
+
     def test_document_creation(self):
         doc = Document(title="Doc 1")
         db.session.add(doc)
@@ -437,6 +523,6 @@ class TestDocumentStaging:
         db.session.commit()
 
         assert doc1.docstatus == Docstatus.CANCELLED
-        # Current behaviour; see #25 for whether deleting a revision should restamp.
+        # #25 decision: deleting a revision re-stamps the parent's cancelled_* fields.
         assert doc1.cancelled_by == "test_actor"
         assert doc1.cancelled_on is not None
