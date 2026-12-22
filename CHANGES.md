@@ -3,6 +3,10 @@
 Here you can see the full list of changes between each Flask-PostgreSQL-Audit
 release.
 
+## Unreleased
+
+-   Correct the README: split the upgrade guide into separate checklists for 1.2.x and for versions before 1.2.0, which need opposite deploy and migration orders; make the quick start, Flask-Migrate setup, logging and `PGAggregate` examples work as written; state that activity is recorded on flush and that `jsonb_diff()` reports removed keys only with `jsonb_subtract_verbose=True`; and document `actor_cls`, `client_address_getter`, `audit.func` and the separate `DocumentStaging` actor getter.
+
 ## 1.3.0 (2026-12-22)
 
 -   **Upgrade note:** Composite primary-key `row_key` values are sorted by database column name in `get_pk_values()` and `fetch_activity(instance)` lookups instead of using physical or model column order, so mismatched key column order no longer misses activity or returns another record's history. Existing composite-key activity rows keep their old `row_key` order; regenerate and apply migrations to update `get_pk_values()` and reorder historical rows if needed.

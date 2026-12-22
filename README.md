@@ -28,7 +28,7 @@ uv add flask-postgresql-audit
 ```
 or install directly from this repo
 ```
-uv add git+https://github.com/higamigu/flask-postgresql-audit --tag v1.2.0
+uv add git+https://github.com/higamigu/flask-postgresql-audit --tag v1.3.0
 ```
 
 The package installs [psycopg 3](https://www.psycopg.org/psycopg3/) as its default
@@ -57,13 +57,29 @@ The extension requires Python 3.11 or newer and is tested on Python 3.11 through
 
 ## Usage
 
-``` python
-from flask_sqlalchemy import SQLAlchemy
-from flask_postgresql_audit import PostgreSQLAudit, Audit
+The examples use [Flask-Migrate](https://flask-migrate.readthedocs.io/) for the
+`flask db` commands. It is not installed with this package:
 
-from my_app import app  # your flask app
+```
+pip install flask-migrate
+```
+
+### 1. Define audited models
+
+``` python
+from flask import Flask
+from flask_migrate import Migrate
+from flask_sqlalchemy import SQLAlchemy
+
+from flask_postgresql_audit import Audit, PostgreSQLAudit
+
+app = Flask(__name__)
+app.config["SQLALCHEMY_DATABASE_URI"] = (
+    "postgresql+psycopg://user:password@localhost/database"
+)
 
 db = SQLAlchemy()
+migrate = Migrate()
 audit = PostgreSQLAudit()
 
 
@@ -75,15 +91,19 @@ class Article(db.Model, Audit):
 
 
 db.init_app(app)
+migrate.init_app(app, db)
 audit.init_app(app, db)
-
-article = Article(name="Some article")
-db.session.add(article)
-db.session.commit()
 ```
+
+### 2. Configure Alembic
+
 Before generating migrations, wire `reorder_migration_ops` and
-`chain_revision_directives` into `alembic/env.py` so schema creation, tables,
-audit functions and triggers are emitted in dependency order:
+`chain_revision_directives` into Alembic's `env.py` so schema creation, tables,
+audit functions and triggers are emitted in dependency order.
+
+With Flask-Migrate, run `flask db init` if you have no `migrations` directory
+yet. Then, in `run_migrations_online()` in `migrations/env.py`, replace the
+existing `conf_args` lines with:
 
 ``` python
 from flask_postgresql_audit.alembic import (
@@ -91,22 +111,44 @@ from flask_postgresql_audit.alembic import (
     reorder_migration_ops,
 )
 
-# Inside run_migrations_online():
+# Inside run_migrations_online(), after process_revision_directives is defined:
+conf_args = dict(current_app.extensions["migrate"].configure_args)
+conf_args["process_revision_directives"] = chain_revision_directives(
+    reorder_migration_ops,
+    conf_args.get("process_revision_directives") or process_revision_directives,
+)
+# conf_args["include_schemas"] = True  # needed when using a custom schema_name
+```
+
+Leave the template's `context.configure(..., **conf_args)` call unchanged.
+
+If you use Alembic without Flask-Migrate, pass the arguments directly:
+
+``` python
 context.configure(
     connection=connection,
     target_metadata=target_metadata,
-    include_schemas=True,  # needed when using a custom schema_name
-    process_revision_directives=chain_revision_directives(
-        reorder_migration_ops,
-        process_revision_directives,
-    ),
+    # include_schemas=True,  # needed when using a custom schema_name
+    process_revision_directives=chain_revision_directives(reorder_migration_ops),
 )
 ```
 
-Then generate migration file
+### 3. Generate and apply the migration
+
 ```
 flask db migrate -m "pg audit initial migration"
 flask db upgrade
+```
+
+### 4. Write and inspect audited data
+
+Run the following inside a request or an application context, for example in
+`flask shell`:
+
+``` python
+article = Article(name="Some article")
+db.session.add(article)
+db.session.commit()
 ```
 
 Now we can check the newly created activity.
@@ -179,9 +221,9 @@ audit = PostgreSQLAudit(schema_name="audit")
 
 ...
 ```
-Quote schema names that need it (for example mixed-case or hyphenated names) as
-normal PostgreSQL identifiers; embedded double quotes in `schema_name` are not
-supported.
+Pass the plain schema name, without quotes: the package quotes names that need it,
+such as `schema_name="Audit-Log"`. Names containing double quotes or backslashes
+raise `ValueError`.
 
 When `schema_name` is omitted, `init_app()` resolves the default schema from
 `current_schema()` using the default engine's `search_path` (falling back to
@@ -191,26 +233,9 @@ not removed automatically when the default schema changes. Models without an
 explicit `__table_args__["schema"]` use the same resolved default schema for
 triggers and `fetch_activity()`.
 
-And then you need to tell alembic to track other than `public` schema by adding following line in `alembic/env.py`
-``` python
-...
-
-def run_migrations_online():
-    connectable = get_engine()
-
-    with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=get_metadata(),
-            include_schemas=True, # add this arg
-            ...
-        )
-
-        with context.begin_transaction():
-            context.run_migrations()
-
-...
-```
+Alembic must also be told to track schemas other than the default one. Set
+`include_schemas=True` in `env.py`, next to the `reorder_migration_ops` setup
+shown in [Configure Alembic](#2-configure-alembic).
 
 ## Custom Actor ID getter
 You can customize actor id getter function by doing the following. Here is an example using `current_user` from `flask_jwt_extended` library.
@@ -234,25 +259,55 @@ audit = PostgreSQLAudit(actor_id_getter=actor_id_getter)
 ...
 ```
 
-Auditing creates `pga_transaction` rows for ORM `Session` writes and raw DML
-executed through `session.execute()`, preserving actor and client address
-attribution. Writes through `session.connection().execute()`, Core connections,
-other database clients, or statement shapes the listener does not classify as
-DML create a placeholder `pga_transaction` row with `actor_id` and
-`client_addr` set to `NULL`, so their activities still have a non-null
-`transaction_id`. If an ORM `Session` write later in the same transaction
-upgrades a placeholder row, that row receives the Session's actor and client
-address, and earlier Core activities in the transaction are attributed to it as
-well. Database-level `ON DELETE CASCADE` and `SET NULL` changes on audited child
-tables follow the same rules. A `pga_transaction` row is created for each
-`Session` transaction that performs a DML statement or flush, even if no audited
-table changes. Session listeners skip non-PostgreSQL binds and binds other than
-the one containing `pga_transaction`; writes on another PostgreSQL database get
-placeholder rows from that database's audit trigger. If `pga_transaction` is
-missing on the PostgreSQL bind, Session writes log one warning and skip the
-transaction row instead of failing on the missing table. Regenerate and apply
-migrations so `create_activity()` uses the placeholder behavior for Core and
-database-client writes.
+By default, the actor is `flask_login.current_user.id` when Flask-Login is
+installed, and `NULL` otherwise. The getter is called for every audited `Session`
+write, including writes made outside a request, so it should return `None` when
+there is no user.
+
+To link transactions to a user model, pass the model's class name as `actor_cls`.
+`actor_id` then becomes a foreign key to that model's primary key, and
+transactions get an `actor` relationship:
+
+``` python
+audit = PostgreSQLAudit(actor_cls="User")
+```
+
+## Custom Client Address getter
+
+`client_addr` defaults to Flask's `request.remote_addr`, or `NULL` outside a
+request. Pass `client_address_getter` to change it:
+
+``` python
+audit = PostgreSQLAudit(client_address_getter=lambda: "192.0.2.1")
+```
+
+## How Transactions Are Attributed
+
+Which `pga_transaction` row an activity points to depends on how the write was
+made:
+
+| Write | `actor_id` and `client_addr` |
+| ----- | ---------------------------- |
+| ORM `Session` writes, and raw DML through `session.execute()` | Set from the getters |
+| `session.connection().execute()`, Core connections, other database clients, or statements the listener does not recognize as DML | `NULL` (placeholder row) |
+
+-   Activities always have a non-null `transaction_id`, because the audit trigger
+    creates the placeholder row when no transaction row exists.
+-   If an ORM `Session` write later in the same transaction upgrades a
+    placeholder row, the row receives the Session's actor and client address.
+    Earlier Core activities in that transaction are then attributed to it too.
+-   Database-level `ON DELETE CASCADE` and `SET NULL` changes on audited child
+    tables follow the same rules.
+-   A `pga_transaction` row is created for each `Session` transaction that
+    performs a DML statement or flush, even if no audited table changes.
+-   Session listeners skip non-PostgreSQL binds and binds other than the one
+    containing `pga_transaction`. Writes on another PostgreSQL database get
+    placeholder rows from that database's audit trigger.
+-   If `pga_transaction` is missing on the PostgreSQL bind, Session writes log one
+    warning and skip the transaction row instead of failing on the missing table.
+
+Placeholder rows require the 1.3.0 version of `create_activity()`; see
+[Upgrading](#upgrading-to-120-or-later).
 
 ## Options
 
@@ -287,32 +342,48 @@ parent class because each table's trigger uses the class that owns that table.
 ### `changed_data` format
 
 For `update` activities, `changed_data` contains the full new value of every
-changed top-level column. Nested JSONB objects are not recursively diffed, so
-removed nested keys are included in the new column value. Use `jsonb_diff()` if
-you need a recursive nested diff at query time. Rows are correlated between the
-old and new transition tables by primary-key value; unmatched old and new keys
-from a primary-key change are recorded as `delete`/`insert` activities. Tables
-without a primary key record each updated row as a `delete` and an `insert`, even
-when nothing changed or only excluded columns changed.
+changed top-level column. Nested JSONB objects are not recursively diffed, so a
+changed JSONB column is stored whole and keys removed from it are simply absent.
+Use [`jsonb_diff()`](#comparing-jsonb-values) if you need a recursive nested
+diff at query time. Rows are correlated between the old and new transition
+tables by primary-key value; unmatched old and new keys from a primary-key
+change are recorded as `delete`/`insert` activities. Tables without a primary
+key record each updated row as a `delete` and an `insert`, even when nothing
+changed or only excluded columns changed.
 
-### Recording removed JSONB keys
+### Comparing JSONB values
 
-The `jsonb_subtract()` and `jsonb_diff()` query helpers default to a LEFT OUTER
-JOIN, which only keeps keys present in the new value. Pass
-`jsonb_subtract_verbose=True` to use a FULL OUTER JOIN in those helpers so
-removed keys are returned with `null` values:
+`audit.func` calls the installed database functions in the configured audit
+schema. For example, this computes a recursive diff for each update:
+
+``` python
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import JSONB
+
+Activity = audit.Activity
+new_data = Activity.old_data.concat(Activity.changed_data)
+
+stmt = select(
+    Activity.id,
+    audit.func.jsonb_diff(new_data, Activity.old_data, type_=JSONB),
+).where(Activity.verb == "update")
+```
+
+By default, `jsonb_subtract()` and `jsonb_diff()` use a LEFT OUTER JOIN and return
+only keys present in the new value, so **removed keys are not reported**. Pass
+`jsonb_subtract_verbose=True` to use a FULL OUTER JOIN, which returns removed keys
+with `null` values:
 
 ``` python
 audit = PostgreSQLAudit(jsonb_subtract_verbose=True)
 ```
 
-This option affects only the query helper functions; stored update
-`changed_data` always uses the shallow top-level format described in the
-`changed_data` format section. Compare `changed_data` with `old_data` or call
-`jsonb_diff()` to find removed nested keys. Because the option changes database
+This option affects only these query helpers; stored update `changed_data` always
+uses the shallow format described in
+[`changed_data` format](#changed_data-format). Because the option changes database
 function definitions, run `flask db migrate` and `flask db upgrade` after
-changing it. Passing `False` keeps the default mode; if you previously passed
-`False` and relied on verbose mode, pass `True` and regenerate migrations.
+changing it.
+
 Unknown `PostgreSQLAudit` keyword arguments raise `TypeError`.
 
 ### Disabling auditing
@@ -324,45 +395,55 @@ use `audit.is_enabled_for(session)` to check whether a specific session is
 currently audited.
 
 ## Enable Alembic Logger
-You can enable alembic logger for `pg_audit` by adding the following to your `alembic.ini`
+To see `pg_audit` messages while generating migrations, edit `alembic.ini`
+(`migrations/alembic.ini` with Flask-Migrate). Append `pg_audit` to the existing
+`keys` in `[loggers]`, keeping the names already there, and add a matching
+section:
+
 ``` ini
-# Logging configuration
 [loggers]
-keys = root,sqlalchemy,alembic,alembic_utils,pg_audit # add 'pg_audit' here
+keys = root,sqlalchemy,alembic,flask_migrate,pg_audit
 
-...
-
-[logger_pg_audit]  # and add the logger for pg_audit here
+[logger_pg_audit]
 level = INFO
 handlers =
 qualname = pg_audit
 ```
 
+Every name in `keys` needs its own `[logger_<name>]` section. Do not put a comment
+on the `keys` line: it would be read as part of the last logger name.
+
 ## Troubleshooting
 
 ### Activity not being recorded?
 
-1. **Check triggers are installed**: Run `flask db upgrade` after installing the extension
+1. **Check triggers are installed**: Run `flask db migrate` and `flask db upgrade` after installing the extension or adding an audited model
 2. **Verify audit is initialized**: Ensure you called `audit.init_app(app, db)` before using models
-3. **Commit after changes**: Audit records are only created on `db.session.commit()`
+3. **Flush or commit your changes**: Triggers fire when the SQL statement runs, so activity is visible inside the transaction after a flush. Other connections see it only after `db.session.commit()`, and a rollback discards it
 
 ### Actor tracking not working?
 
-The default actor ID getter tries to import `flask_login.current_user`. If you're not using Flask-Login:
+The default actor ID getter uses `flask_login.current_user.id`. If you're not
+using Flask-Login, provide your own function. For example, if your application
+stores the user's ID in `flask.g`:
 
-1. Provide your own `actor_id_getter` function:
-   ```python
-   def my_actor_id():
-       return current_user.id if current_user.is_authenticated else None
-   ```
+``` python
+from flask import g, has_request_context
 
-2. Pass it to the extension: `audit = PostgreSQLAudit(actor_id_getter=my_actor_id)`
+
+def my_actor_id():
+    if not has_request_context():
+        return None
+    return g.get("user_id")
+
+
+audit = PostgreSQLAudit(actor_id_getter=my_actor_id)
+```
 
 ### Using a custom schema?
 
-1. Set schema when creating audit: `audit = PostgreSQLAudit(schema_name="my_schema")`
-2. Configure Alembic to track multiple schemas (see "Different Schema" section)
-3. Add `"include_schemas=True"` to `alembic/env.py` in `run_migrations_online()`
+See [Different Schema](#different-schema). The usual cause of missing or repeated
+migration operations is `include_schemas=True` not being set in `env.py`.
 
 ### Fetching activity for custom models?
 
@@ -374,7 +455,7 @@ The `fetch_activity()` method works with:
 ### Migration dependency or trigger ordering issues?
 
 Make sure `reorder_migration_ops` and `chain_revision_directives` are wired
-into `alembic/env.py` as shown in [Usage](#usage).
+into `env.py` as shown in [Configure Alembic](#2-configure-alembic).
 
 `reorder_migration_ops` only reorders `flask_postgresql_audit` entities and
 `PGTrigger`s. Other `alembic_utils` entities keep their generated order, so a
@@ -391,17 +472,60 @@ needed), so the generated migration can be applied as-is.
 
 ### Upgrading to 1.2.0 or later?
 
-1.2.0 introduced the `pg_current_xact_id()` and `xid8` requirement
-(PostgreSQL 13 or newer). Starting with 1.2.2, the minimum supported version
-is **PostgreSQL 14 or newer**. Starting with 1.3.0, `init_app()` checks
-`server_version_num` and raises `ImproperlyConfigured` when the server is
-older than PostgreSQL 14.
+PostgreSQL 14 or newer is required. The order of deployment and migration depends
+on the version you are upgrading **from**, so follow only the matching checklist.
+Both use `reorder_migration_ops` (see [Configure Alembic](#2-configure-alembic)).
 
-Generate and apply the migration **before** deploying the new package version.
-1.2.0 writes `xid8` values into `native_transaction_id`, so audited writes fail
-until the column has been migrated from `bigint`. Use `reorder_migration_ops`
-(see above) so the generated migration includes the `USING` clauses and the
-constraint swap. Starting with 1.3.0, the first audited write also raises
+#### From 1.2.x to 1.3.0
+
+Deploy the package first, then migrate. 1.2.x code uses
+`ON CONFLICT ON CONSTRAINT` and fails once the migration drops
+`pga_transaction_unique_native_tx_id`.
+
+1.  Correct any invalid `__audit_args__`, and set `jsonb_subtract_verbose=True` if
+    you relied on passing `False` (see [Changes in 1.3.0](#changes-in-130)).
+2.  Grant the application database role `UPDATE`, `INSERT` and `SELECT` on
+    `pga_transaction`.
+3.  Deploy 1.3.0 to **every** application instance.
+4.  Generate and apply the migration. If you audit tables with composite primary
+    keys, read [Composite primary keys](#composite-primary-keys) first.
+
+#### From a version before 1.2.0
+
+Migrate while writes are stopped. There is no order that works with the
+application running: older code cannot write to the migrated table, and 1.3.0
+cannot write until `native_transaction_id` has been changed from `bigint` to
+`xid8`.
+
+1.  Complete steps 1 and 2 of the checklist above.
+2.  With 1.3.0 installed in development, generate the migration against a database
+    that still has the old schema. `reorder_migration_ops` adds the `USING`
+    clauses and the constraint swap.
+3.  Stop all application writes.
+4.  Apply the migration using 1.3.0. If you audit tables with composite primary
+    keys, read [Composite primary keys](#composite-primary-keys) first.
+5.  Deploy 1.3.0 to every application instance, then resume writes.
+
+#### Rolling back to 1.2.x
+
+Downgrade the migration before rolling back the package. The downgrade recreates
+the unique constraint and fails if duplicate `native_transaction_id` rows exist
+(1.3.0 allows them); find them before downgrading with:
+
+```sql
+SELECT native_transaction_id, array_agg(id)
+FROM pga_transaction
+GROUP BY native_transaction_id
+HAVING count(*) > 1;
+```
+
+If you configured `schema_name`, prefix the table with your audit schema, for
+example `FROM audit.pga_transaction`.
+
+#### Changes in 1.3.0
+
+`init_app()` checks `server_version_num` and raises `ImproperlyConfigured` when
+the server is older than PostgreSQL 14. The first audited write also raises
 `ImproperlyConfigured` with upgrade guidance when
 `pga_transaction.native_transaction_id` is not `xid8`. The first-write check is
 skipped while Alembic is running; the `init_app()` version check is not gated by
@@ -410,14 +534,14 @@ logged). `init_app()` opens a database connection even when `default_schema=` is
 given, so startup can wait for libpq's connect timeout if the database host is
 unreachable.
 
-Starting with 1.3.0, `jsonb_subtract_verbose` is evaluated by truthiness and
+`jsonb_subtract_verbose` is evaluated by truthiness and
 only affects the `jsonb_subtract()` and `jsonb_diff()` query helpers; stored
 update `changed_data` is always shallow. Passing `False` leaves the default
 mode. If you previously passed `False` and relied on verbose mode, pass `True`
 and regenerate and apply migrations so the deployed `jsonb_subtract()` and
 `jsonb_diff()` functions keep the FULL OUTER JOIN.
 
-Starting with 1.3.0, `__audit_args__` is validated when triggers are registered
+`__audit_args__` is validated when triggers are registered
 and before modification checks, autogenerate, and audited ORM writes. Replace
 ORM attribute names with database column names and fix typos in `exclude`,
 because unsupported keys, invalid `exclude` values, and unknown columns now
@@ -425,6 +549,45 @@ raise `ImproperlyConfigured` instead of silently auditing those columns. For
 joined-table inheritance, configure an inherited-table column on the class that
 owns that table. Regenerate and apply migrations after correcting `exclude` so
 the database triggers are updated.
+
+`create_activity()` uses
+`SET search_path = pg_catalog, pg_temp`, `get_pk_values()` schema-qualifies
+`pg_catalog.pg_index` and `pg_catalog.pg_attribute`, and generated migrations
+revoke `EXECUTE` on `create_activity()` from `PUBLIC` so only the function owner
+can attach it as a trigger (existing triggers on audited tables keep working for
+normal DML roles). Upgrading the Python package alone does not update
+already-deployed database functions or privileges: regenerate and apply
+migrations after upgrading. To remediate immediately without waiting for a
+migration, run as the function owner:
+
+```sql
+ALTER FUNCTION <audit_schema>.create_activity() SET search_path = pg_catalog, pg_temp;
+REVOKE EXECUTE ON FUNCTION <audit_schema>.create_activity() FROM PUBLIC;
+```
+
+The `ALTER FUNCTION` statement updates only `create_activity()`'s search path;
+the `REVOKE` limits trigger attachment, while migrations are still needed to
+update `get_pk_values()` and other 1.3.0 function changes. Downgrading the
+migration keeps `EXECUTE` revoked from `PUBLIC`.
+
+Placeholder `pga_transaction` rows for Core/database-client
+writes and database-level cascades are created by an updated `create_activity()`
+trigger. Regenerate and apply migrations to deploy the new function; until then
+those writes keep a `NULL` `transaction_id`. Session transaction writes update
+placeholder rows and use `WHERE NOT EXISTS` to avoid duplicate current-transaction
+rows, so the application database role needs `UPDATE`, `INSERT` and `SELECT` on
+`pga_transaction` and the columns used by the transaction lookup.
+
+The unique constraint on
+`pga_transaction.native_transaction_id` is replaced by a non-unique index, and
+transaction lookup matches the current transaction start time (`NOW() AT TIME
+ZONE 'UTC'`) rather than a one-day session-timezone-dependent window. Regenerate
+and apply migrations to swap the constraint for the index; reused transaction
+IDs after a `pg_dump`/`pg_restore` into a fresh cluster now get new transaction
+rows alongside historical rows instead of colliding or losing attribution.
+`pg_upgrade` keeps the transaction counter and is not affected.
+
+#### Composite primary keys
 
 Starting with 1.3.0, composite primary-key `row_key` values are sorted by
 database column name instead of physical or model column order. Regenerate and
@@ -485,60 +648,6 @@ affected table; prefix `pga_activity` with the audit schema if configured.
 Single-column keys are unchanged by this reordering. Alternatively, query
 historical rows without the key lookup.
 
-Starting with 1.3.0, `create_activity()` uses
-`SET search_path = pg_catalog, pg_temp`, `get_pk_values()` schema-qualifies
-`pg_catalog.pg_index` and `pg_catalog.pg_attribute`, and generated migrations
-revoke `EXECUTE` on `create_activity()` from `PUBLIC` so only the function owner
-can attach it as a trigger (existing triggers on audited tables keep working for
-normal DML roles). Upgrading the Python package alone does not update
-already-deployed database functions or privileges: regenerate and apply
-migrations after upgrading. To remediate immediately without waiting for a
-migration, run as the function owner:
-
-```sql
-ALTER FUNCTION <audit_schema>.create_activity() SET search_path = pg_catalog, pg_temp;
-REVOKE EXECUTE ON FUNCTION <audit_schema>.create_activity() FROM PUBLIC;
-```
-
-The `ALTER FUNCTION` statement updates only `create_activity()`'s search path;
-the `REVOKE` limits trigger attachment, while migrations are still needed to
-update `get_pk_values()` and other 1.3.0 function changes. Downgrading the
-migration keeps `EXECUTE` revoked from `PUBLIC`.
-
-Starting with 1.3.0, placeholder `pga_transaction` rows for Core/database-client
-writes and database-level cascades are created by an updated `create_activity()`
-trigger. Regenerate and apply migrations to deploy the new function; until then
-those writes keep a `NULL` `transaction_id`. Session transaction writes update
-placeholder rows and use `WHERE NOT EXISTS` to avoid duplicate current-transaction
-rows, so the application database role needs `UPDATE`, `INSERT` and `SELECT` on
-`pga_transaction` and the columns used by the transaction lookup.
-
-Starting with 1.3.0, the unique constraint on
-`pga_transaction.native_transaction_id` is replaced by a non-unique index, and
-transaction lookup matches the current transaction start time (`NOW() AT TIME
-ZONE 'UTC'`) rather than a one-day session-timezone-dependent window. Regenerate
-and apply migrations to swap the constraint for the index; reused transaction
-IDs after a `pg_dump`/`pg_restore` into a fresh cluster now get new transaction
-rows alongside historical rows instead of colliding or losing attribution.
-`pg_upgrade` keeps the transaction counter and is not affected.
-
-Deploy 1.3.0 to every application instance before applying the migration that
-drops `pga_transaction_unique_native_tx_id`: 1.2.x code uses
-`ON CONFLICT ON CONSTRAINT` and fails once that constraint is gone. Downgrade
-the migration before rolling back to 1.2.x. The downgrade recreates the unique
-constraint and fails if duplicate `native_transaction_id` rows exist (1.3.0
-allows them); find them before downgrading with:
-
-```sql
-SELECT native_transaction_id, array_agg(id)
-FROM pga_transaction
-GROUP BY native_transaction_id
-HAVING count(*) > 1;
-```
-
-If you configured `schema_name`, prefix the table with your audit schema, for
-example `FROM audit.pga_transaction`.
-
 ## Extensions
 
 ### Document Staging
@@ -546,14 +655,15 @@ example `FROM audit.pga_transaction`.
 The `document_staging` extension provides document lifecycle management and version revision tracking for models. It works with both Flask-SQLAlchemy's `db.Model` and SQLAlchemy 2.0 `DeclarativeBase` models. Staging timestamp columns are naive and receive naive UTC values; deleting a revision re-stamps the parent document's `cancelled_*` fields.
 
 ```python
+from sqlalchemy.orm import Mapped, mapped_column
+
 from flask_postgresql_audit.extensions.document_staging import (
     DocumentStaging,
-    Docstatus,
     attach_listener,
 )
 
 
-class Article(BaseModel, DocumentStaging):
+class Article(db.Model, DocumentStaging):
     __tablename__ = "article"
     id: Mapped[int] = mapped_column(primary_key=True)
     title: Mapped[str]
@@ -562,6 +672,10 @@ class Article(BaseModel, DocumentStaging):
 # Attach session listener for automatic actor and timestamp tracking
 attach_listener()
 ```
+
+The listener does not use the `actor_id_getter` given to `PostgreSQLAudit`. It
+defaults to `flask_login.current_user.id`; for anything else, pass the getter here
+too: `attach_listener(actor_id_getter=my_actor_id)`.
 
 #### Lifecycle & Transitions
 
@@ -576,6 +690,8 @@ attach_listener()
 `PGAggregate` extends `alembic_utils` to manage custom PostgreSQL aggregate functions in Alembic migrations.
 
 ```python
+from alembic_utils.replaceable_entity import register_entities
+
 from flask_postgresql_audit.extensions.alembic_utils import PGAggregate
 
 # Example: Define custom aggregate function entity
@@ -584,9 +700,12 @@ sum_agg = PGAggregate(
     signature="custom_sum(numeric)",
     definition="(SFUNC = numeric_add, STYPE = numeric, INITCOND = '0')",
 )
+
+register_entities([sum_agg])
 ```
 
-Automatically detects and tracks custom `CREATE AGGREGATE` definitions during `alembic revision --autogenerate`.
+Registered aggregates are included when migrations are autogenerated. Run this
+code before autogenerate starts, for example in a module your application imports.
 
 ## Running the tests
 
@@ -595,7 +714,7 @@ Automatically detects and tracks custom `CREATE AGGREGATE` definitions during `a
     pip install tox
     python scripts/run_tox_matrix.py
 
-The script provisions PostgreSQL 14 through 18 containers, distributes the tox
+The script requires Docker unless you pass `--no-postgres`. It provisions PostgreSQL 14 through 18 containers, distributes the tox
 environments across 4 parallel workers by default, and prints a pass/skip/fail
 summary. Each worker gets its own database and Alembic migration directory, so
 parallel runs cannot reset each other's schemas. Worker count is capped at the
@@ -606,7 +725,11 @@ at the first failure (sequential), `--no-postgres` to use an existing database
 debugging. Install missing interpreters with `mise install python@3.13` or
 `uv python install 3.13` to include them.
 
-To run a single environment, provide a matching PostgreSQL server yourself:
+To run a single environment, provide a matching PostgreSQL server on `localhost`
+yourself. Set `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` and
+`POSTGRES_PORT` if they differ from the defaults (`postgres`, `postgres`,
+`pg_audit_test` and `5432`). Use a disposable database, because the tests create
+and drop objects in it:
 
     tox -e py315-pg18-schemaDefault-psycopg
 
