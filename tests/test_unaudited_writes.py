@@ -1,14 +1,16 @@
 """Session writes that change no audited table, or only through a cascade."""
 
+import gc
 import itertools
 import logging
 import uuid
-from typing import Any
+import weakref
+from typing import Any, cast
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import event
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError, PendingRollbackError
 from sqlalchemy.orm import DeclarativeBase, Session
 
 from flask_postgresql_audit import core
@@ -191,6 +193,42 @@ class TestTransactionRow:
                 )
             session.commit()
         assert actors(row_id) == ["test_actor"]
+
+    def test_does_not_give_an_anonymous_direct_write_the_next_actor(
+        self, row_id, monkeypatch
+    ):
+        monkeypatch.setattr(audit, "get_actor_id", lambda: None)
+        with Session(db.engine) as session:
+            insert_parent(session, row_id, "orm")
+            insert_article_directly(session, row_id)
+            monkeypatch.setattr(audit, "get_actor_id", lambda: "other_actor")
+            session.execute(sa.delete(CascadeParent).where(CascadeParent.id == 0))
+            session.commit()
+        assert actors(row_id) == [None]
+
+    def test_with_a_get_bind_that_is_not_hashable(self, row_id):
+        class Router:
+            __hash__: Any = None
+
+            def __call__(self, *args, **kwargs):
+                return db.engine
+
+        with Session() as session:
+            cast(Any, session).get_bind = Router()
+            insert_parent(session, row_id, "orm")
+            insert_article_directly(session, row_id)
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_does_not_keep_the_session_of_a_get_bind_function(self, row_id):
+        session = Session()
+        reference = weakref.ref(session)
+        cast(Any, session).get_bind = lambda *_, session=session, **__: db.engine
+        insert_parent(session, row_id, "orm")
+        session.close()
+        del session
+        gc.collect()
+        assert reference() is None
 
     @pytest.mark.parametrize("how", ["flush", "orm", "bulk", "core", "text"])
     def test_with_a_get_bind_that_takes_no_other_arguments(self, row_id, how):
@@ -429,6 +467,78 @@ class TestCommit:
             session.commit()
         assert actors(row_id) == ["test_actor"]
 
+    @pytest.mark.parametrize("how", ["flush", "orm", "unaudited"])
+    def test_keeps_the_actor_from_before_a_savepoint_after_a_logout(
+        self, row_id, monkeypatch, how
+    ):
+        with Session(db.engine) as session:
+            insert_parent(session, row_id, "flush")
+            savepoint = session.begin_nested()
+            session.execute(sa.select(1))  # sends the SAVEPOINT
+            savepoint.rollback()
+            monkeypatch.setattr(audit, "get_actor_id", lambda: None)
+            if how == "flush":
+                session.add(Article(id=row_id, name="a"))
+            elif how == "orm":
+                session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            else:
+                session.execute(sa.delete(CascadeParent).where(CascadeParent.id == 0))
+                insert_article_directly(session, row_id)
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    @pytest.mark.parametrize("release_inner", [True, False])
+    @pytest.mark.parametrize("audited", [True, False])
+    def test_forgets_only_the_actor_of_the_savepoint_that_was_rolled_back(
+        self, row_id, monkeypatch, audited, release_inner
+    ):
+        with Session(db.engine) as session:
+            insert_parent(session, row_id, "orm")
+            monkeypatch.setattr(audit, "get_actor_id", lambda: "other_actor")
+            savepoint = session.begin_nested()
+            session.execute(sa.select(1))  # sends the SAVEPOINT
+            inner = session.begin_nested()
+            if audited:
+                session.execute(sa.insert(CascadeChild).values(id=row_id))
+            else:
+                session.execute(sa.delete(CascadeParent).where(CascadeParent.id == 0))
+            if release_inner:
+                inner.commit()
+            savepoint.rollback()
+            insert_article_directly(session, row_id)
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_keeps_the_actor_of_a_savepoint_when_an_inner_one_is_rolled_back(
+        self, row_id, monkeypatch
+    ):
+        with Session(db.engine) as session:
+            session.begin_nested()
+            insert_parent(session, row_id, "orm")
+            inner = session.begin_nested()
+            session.execute(sa.select(1))  # sends the SAVEPOINT
+            inner.rollback()
+            monkeypatch.setattr(audit, "get_actor_id", lambda: None)
+            session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_after_a_failed_commit_of_the_connection(self, row_id):
+        """The next write reports the failed transaction as it does without audits."""
+        with db.engine.connect() as connection, Session(connection) as session:
+            insert_parent(session, row_id, "orm")
+            session.execute(
+                sa.text(
+                    "CREATE TEMPORARY TABLE deferred_check "
+                    "(id int UNIQUE DEFERRABLE INITIALLY DEFERRED)"
+                )
+            )
+            connection.execute(sa.text("INSERT INTO deferred_check VALUES (1), (1)"))
+            with pytest.raises(IntegrityError):
+                connection.commit()
+            with pytest.raises(PendingRollbackError):
+                insert_parent(session, row_id, "orm")
+
     def test_forgets_the_actor_of_an_earlier_transaction(self, row_id):
         with db.engine.connect() as connection:
             with Session(connection) as session:
@@ -478,7 +588,10 @@ class TestCommit:
                 transaction.commit()
         assert seen == [["test_actor"]] * (1 + prepare)
 
-    def test_inside_the_block_of_a_savepoint_that_was_rolled_back(self, row_id):
+    def test_inside_the_block_of_a_savepoint_that_was_rolled_back(
+        self, row_id, messages
+    ):
+        """No statement is possible there, so a direct write may stay anonymous."""
         with db.engine.connect() as connection:
             outer = connection.begin()
             with Session(connection) as session:
@@ -488,6 +601,8 @@ class TestCommit:
                     outer.commit()
         with Session(db.engine) as session:
             assert session.get(CascadeParent, row_id) is not None
+        (message,) = messages()
+        assert "Could not check whether audited changes" in message
 
     def test_after_a_failed_direct_statement(self, row_id, messages):
         """PostgreSQL turns this commit into a rollback, without an error."""

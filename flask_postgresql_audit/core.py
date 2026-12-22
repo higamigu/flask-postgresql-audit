@@ -6,7 +6,6 @@ import re
 import typing as t
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
-from functools import lru_cache
 from weakref import WeakKeyDictionary, WeakSet
 
 import sqlalchemy as sa
@@ -891,17 +890,20 @@ def _can_invoke_statement(session: orm.Session) -> bool:
 
     It passes an argument to ``get_bind()`` that not every override accepts.
     """
-    get_bind = session.get_bind
-    return _accepts_skip_events(getattr(get_bind, "__func__", get_bind))
-
-
-@lru_cache
-def _accepts_skip_events(function: t.Callable[..., t.Any]) -> bool:
-    parameters = inspect.signature(function).parameters
+    parameters = inspect.signature(session.get_bind).parameters
     return "_sa_skip_events" in parameters or any(
         parameter.kind is inspect.Parameter.VAR_KEYWORD
         for parameter in parameters.values()
     )
+
+
+def _active_savepoints(connection: sa.Connection) -> frozenset[str]:
+    names = set()
+    savepoint: t.Any = connection.get_nested_transaction()
+    while savepoint is not None:
+        names.add(savepoint._savepoint)
+        savepoint = savepoint._previous_nested
+    return frozenset(names)
 
 
 def _sqlstate(error: DBAPIError) -> str | None:
@@ -1137,12 +1139,12 @@ class PostgreSQLAudit:
         self._warned_missing_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
         self._warned_unmigrated_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
         self._non_postgres_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
-        # Actors of writes that may reach an audited table, for example by a cascade.
-        self._late_values: WeakKeyDictionary[sa.Transaction, dict[str, t.Any]] = (
-            WeakKeyDictionary()
-        )
-        # Transactions in which such a write may have been rolled back to a savepoint.
-        self._late_rollbacks: WeakSet[sa.Transaction] = WeakSet()
+        # The actors of the writes that are not known to change an audited table, and of
+        # the writes that followed them. Each has the savepoints that were active when
+        # it was added, and is removed when one of them is rolled back.
+        self._late_values: WeakKeyDictionary[
+            sa.Transaction, list[tuple[frozenset[str], dict[str, t.Any]]]
+        ] = WeakKeyDictionary()
         # The connections of these writes, which report the end of their transactions.
         self._late_connections: WeakSet[sa.Connection] = WeakSet()
         # Sessions with such a write in the current flush.
@@ -1658,7 +1660,8 @@ class PostgreSQLAudit:
         transaction = connection.get_transaction()
         if transaction is None or connection.invalidated:
             return
-        values = self._late_values.pop(transaction, None)
+        values = self._known_values(transaction)
+        self._late_values.pop(transaction, None)
         if values is None:
             return
         table = self.Transaction.__table__
@@ -1676,26 +1679,35 @@ class PostgreSQLAudit:
                     execution_options=_UNTRANSLATED,
                 ):
                     self._fill_placeholder(connection, values)
-        except InvalidRequestError:
+        except InvalidRequestError as error:
             # The connection accepts no statements now, for example inside the block of
             # a savepoint that was rolled back.
-            return
+            self._warn_unchecked_actor(error)
         except DBAPIError as error:
             if error.connection_invalidated:
                 raise
             # Committing a failed transaction rolls it back. Without the table there is
             # nothing to do.
             if _sqlstate(error) not in ("25P02", "42P01"):
-                logger.warning(
-                    "Could not check whether audited changes in this transaction "
-                    "have an actor: %s",
-                    error.orig,
-                )
+                self._warn_unchecked_actor(error.orig)
 
-    def receive_rollback_savepoint(self, connection: sa.Connection, *_: t.Any) -> None:
+    def _warn_unchecked_actor(self, reason: BaseException | None) -> None:
+        logger.warning(
+            "Could not check whether audited changes in this transaction have an "
+            "actor: %s",
+            reason,
+        )
+
+    def receive_rollback_savepoint(
+        self, connection: sa.Connection, name: str, *_: t.Any
+    ) -> None:
         transaction = connection.get_transaction()
         if transaction is not None and transaction in self._late_values:
-            self._late_rollbacks.add(transaction)
+            self._late_values[transaction] = [
+                (savepoints, values)
+                for savepoints, values in self._late_values[transaction]
+                if name not in savepoints
+            ]
 
     def receive_after_begin(self, session: orm.Session, transaction, connection):
         if self._is_enabled_for_session(session):
@@ -1785,7 +1797,7 @@ class PostgreSQLAudit:
         connection = session.connection(bind_arguments={"bind": write_bind})
         if self._is_autocommit(connection):
             return None
-        if not connection.in_transaction():
+        if connection.get_transaction() is None:
             # The caller has committed a connection that the session still uses.
             connection.begin()
         return connection
@@ -1796,6 +1808,11 @@ class PostgreSQLAudit:
             "actor_id": self.get_actor_id(),
         }
 
+    def _known_values(self, transaction: sa.Transaction | None) -> dict | None:
+        """Return the actor for direct writes in a transaction, if there is one."""
+        history = None if transaction is None else self._late_values.get(transaction)
+        return history[-1][1] if history else None
+
     def _next_values(self, connection: sa.Connection) -> dict[str, t.Any]:
         """Return the actor for the next write of the session on a connection.
 
@@ -1803,19 +1820,14 @@ class PostgreSQLAudit:
         """
         values = self._actor_values()
         transaction = connection.get_transaction()
-        known = self._late_values.get(transaction) if transaction is not None else None
-        if transaction is None or known is None:
+        known = self._known_values(transaction)
+        if transaction is None or known is None or known == values:
             return values
-        rolled_back = transaction in self._late_rollbacks
-        self._late_rollbacks.discard(transaction)
-        if known == values:
-            return values
-        if values["actor_id"] is None and not rolled_back:
+        if values["actor_id"] is None:
             # For example after a logout.
             return known
-        if known["actor_id"] is not None:
-            self._fill_placeholder(connection, known)
-        del self._late_values[transaction]
+        self._fill_placeholder(connection, known)
+        self._late_values[transaction].append((_active_savepoints(connection), values))
         return values
 
     def _attribute_late(
@@ -1841,7 +1853,8 @@ class PostgreSQLAudit:
         values = self._next_values(connection)
         if all(value is None for value in values.values()):
             return None
-        self._late_values[transaction] = values
+        if self._known_values(transaction) is None:
+            self._late_values[transaction] = [(_active_savepoints(connection), values)]
         if connection not in self._late_connections:
             self._late_connections.add(connection)
             for event_name in ("commit", "prepare_twophase", "commit_twophase"):
@@ -1852,8 +1865,7 @@ class PostgreSQLAudit:
         return connection
 
     def _fill_placeholder_late(self, connection: sa.Connection) -> None:
-        transaction = connection.get_transaction()
-        values = self._late_values.get(transaction) if transaction is not None else None
+        values = self._known_values(connection.get_transaction())
         if values is not None:
             self._fill_placeholder(connection, values)
 

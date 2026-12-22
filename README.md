@@ -374,7 +374,8 @@ For bulk writes that need an actor, use
 -   A `pga_transaction` row is created only for writes to audited tables. If another
     `Session` write reaches one through a trigger or cascade, the audit trigger creates
     the row, and it receives the actor right after the write and again when the
-    transaction commits. If the current role cannot read or update `pga_transaction` at
+    transaction commits. For `session.execute()` with a custom `Session.get_bind()` that
+    does not accept `**kw`, this happens only when the transaction commits. If the current role cannot read or update `pga_transaction` at
     that point, the commit succeeds and a warning is logged.
 -   A deferred constraint trigger runs during the commit, which is too late for this. If
     only such a trigger changes an audited table, the activity has no actor.
