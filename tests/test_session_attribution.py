@@ -402,6 +402,25 @@ class TestAutocommit:
             session.commit()
         assert actors(row_id) == [None, "test_actor"]
 
+    @pytest.mark.parametrize("begin", ["event", "statement"])
+    def test_explicit_transaction_keeps_the_actor(self, row_id, messages, begin):
+        engine = sa.create_engine(db.engine.url, isolation_level="AUTOCOMMIT")
+        if begin == "event":
+            event.listen(engine, "begin", lambda c: c.exec_driver_sql("BEGIN"))
+            event.listen(engine, "commit", lambda c: c.exec_driver_sql("COMMIT"))
+        with Session(engine) as session:
+            if begin == "statement":
+                session.execute(sa.text("BEGIN"))
+            session.add(Article(id=row_id, name="a"))
+            session.flush()
+            rename(session, row_id, "b")
+            if begin == "statement":
+                session.execute(sa.text("COMMIT"))
+            session.commit()
+        engine.dispose()
+        assert actors(row_id) == ["test_actor"] * 2
+        assert "AUTOCOMMIT" not in messages.text
+
 
 class TestRoutingByClause:
     @pytest.fixture
