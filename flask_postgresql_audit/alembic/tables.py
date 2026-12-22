@@ -1,4 +1,4 @@
-"""Protect the audit tables from being dropped by autogenerate."""
+"""Correct what autogenerate proposes for the audit tables."""
 
 import logging
 import typing as t
@@ -62,3 +62,66 @@ def discard_audit_table_drops(
             if not isinstance(op, (ops.DropTableOp, ops.ModifyTableOps))
             or (op.table_name, op.schema) not in discarded
         ]
+
+
+def discard_unchanged_foreign_keys(
+    connection: sa.Connection,
+    upgrade_ops: ops.UpgradeOps,
+    audit_tables: t.Iterable[sa.Table],
+) -> None:
+    """Remove proposals to replace a foreign key of an audit table by the same one.
+
+    PostgreSQL reports a referenced table without its schema when it is visible
+    through ``search_path``. Alembic compares names, so it finds a difference if the
+    metadata does name the schema.
+    """
+    tables = {table.name: table for table in audit_tables}
+    for table_ops in list(upgrade_ops.ops):
+        if not isinstance(table_ops, ops.ModifyTableOps):
+            continue
+        table = tables.get(table_ops.table_name)
+        if table is None or _table_oid(
+            connection, table_ops.table_name, table_ops.schema
+        ) != _table_oid(connection, table.name, table.schema):
+            continue
+        added = {
+            _foreign_key_signature(connection, op): op
+            for op in table_ops.ops
+            if isinstance(op, ops.CreateForeignKeyOp)
+        }
+        for op in list(table_ops.ops):
+            if not (
+                isinstance(op, ops.DropConstraintOp)
+                and op.constraint_type == "foreignkey"
+            ):
+                continue
+            existing = op.reverse()
+            if not isinstance(existing, ops.CreateForeignKeyOp):
+                continue
+            unchanged = added.pop(_foreign_key_signature(connection, existing), None)
+            if unchanged is not None:
+                table_ops.ops.remove(op)
+                table_ops.ops.remove(unchanged)
+        if not table_ops.ops:
+            upgrade_ops.ops.remove(table_ops)
+
+
+def _foreign_key_signature(
+    connection: sa.Connection, op: ops.CreateForeignKeyOp
+) -> tuple[t.Any, ...]:
+    """Describe what Alembic compares, but with the identity of the table."""
+    schema = op.kw.get("referent_schema")
+    referent = _table_oid(connection, op.referent_table, schema)
+
+    def action(name: str) -> str:
+        return (op.kw.get(name) or "no action").lower()
+
+    return (
+        referent or (schema, op.referent_table),
+        tuple(op.local_cols),
+        tuple(op.remote_cols),
+        action("onupdate"),
+        action("ondelete"),
+        bool(op.kw.get("deferrable")),
+        (op.kw.get("initially") or "immediate").lower(),
+    )

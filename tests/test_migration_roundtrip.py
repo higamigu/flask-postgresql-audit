@@ -398,6 +398,66 @@ class TestAlembicCheck:
             assert_reported("get_setting")
 
 
+@pytest.mark.filterwarnings(
+    # Alembic warns about the downgrade when a foreign key really is replaced.
+    "ignore:Autogenerate rendered a drop_constraint"
+)
+class TestExplicitDefaultSchema:
+    """Alembic reflects references to visible tables without a schema."""
+
+    @pytest.fixture(params=[None, "User"], ids=["no-actor-model", "actor-model"])
+    def project(self, request, tmp_path):
+        audit = PostgreSQLAudit(schema_name="public", actor_cls=request.param)
+        with migration_project(tmp_path / "migrations", audit) as project:
+
+            class User(project.db.Model):  # ty: ignore[unsupported-base]
+                __tablename__ = "user"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            yield project
+
+    @pytest.mark.parametrize("include_schemas", [True, False])
+    def test_foreign_keys_are_not_recreated(self, project, include_schemas):
+        project.include_schemas = include_schemas
+        project.check()
+        assert "foreign" not in project.revision("2").lower()
+
+    @pytest.mark.parametrize("include_schemas", [True, False])
+    def test_changed_foreign_keys_are_still_detected(self, project, include_schemas):
+        project.include_schemas = include_schemas
+        name = "pga_activity_transaction_id_fkey"
+        project.execute(
+            f"ALTER TABLE pga_activity DROP CONSTRAINT {name}, "
+            f"ADD CONSTRAINT {name} FOREIGN KEY (transaction_id) "
+            "REFERENCES pga_transaction (id) ON DELETE CASCADE"
+        )
+        upgrade = project.revision("2").split("def downgrade")[0]
+        assert upgrade.count("op.drop_constraint(") == 1
+        assert upgrade.count("op.create_foreign_key(") == 1
+
+    def test_missing_foreign_keys_are_still_detected(self, project):
+        project.execute(
+            "ALTER TABLE pga_activity DROP CONSTRAINT pga_activity_transaction_id_fkey"
+        )
+        upgrade = project.revision("2").split("def downgrade")[0]
+        assert upgrade.count("op.create_foreign_key(") == 1
+
+    def test_foreign_key_to_a_table_of_the_same_name_is_replaced(self, project):
+        name = "pga_activity_transaction_id_fkey"
+        project.execute("CREATE SCHEMA other")
+        project.execute("CREATE TABLE other.pga_transaction (id bigint PRIMARY KEY)")
+        project.execute(
+            f"ALTER TABLE pga_activity DROP CONSTRAINT {name}, "
+            f"ADD CONSTRAINT {name} FOREIGN KEY (transaction_id) "
+            "REFERENCES other.pga_transaction (id)"
+        )
+        upgrade = project.revision("2").split("def downgrade")[0]
+        assert upgrade.count("op.create_foreign_key(") == 1
+
+
 def dropped_tables(source: str) -> set[str]:
     return set(re.findall(r"op\.drop_table\('(\w+)'", source))
 
