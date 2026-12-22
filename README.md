@@ -497,8 +497,10 @@ Deploy the package first, then migrate. 1.2.x code uses
     -   correct any invalid `__audit_args__`;
     -   remove unknown `PostgreSQLAudit` options, which now raise `TypeError`;
     -   set `jsonb_subtract_verbose=True` if you relied on passing `False`;
-    -   if you do not set `schema_name` and the connection's `current_schema()` is
-        not `public`, pass `default_schema="public"` to keep audit functions there.
+    -   if the connection's `current_schema()` is not `public`, pass
+        `default_schema="public"`. 1.2.x assumed `public` for models without an
+        explicit schema, so this keeps their triggers and lookups there, along with
+        the audit functions if you do not set `schema_name`.
 2.  Grant the application database role `UPDATE`, `INSERT` and `SELECT` on
     `pga_transaction`.
 3.  Deploy 1.3.0 to **every** application instance.
@@ -530,8 +532,15 @@ cannot write until `native_transaction_id` has been changed from `bigint` to
 
 ### Rolling back from 1.3.0
 
-Downgrade the migration first, using 1.3.0, and then roll back the package. To
-return to a version before 1.2.0, stop all writes until both steps are done.
+Downgrade the migration first, using 1.3.0, and then roll back the package. Stop
+all writes **before downgrading** in either of these cases:
+
+-   You are returning to a version before 1.2.0. Keep writes stopped until both steps
+    are done.
+-   You audit tables with composite primary keys. Keep writes stopped until both
+    steps are done and the SQL in [Restoring the old order](#restoring-the-old-order)
+    has committed. Rows written between the downgrade and that SQL are already in the
+    old order, and the SQL would scramble them.
 
 **Duplicate transaction IDs.** The downgrade restores a constraint on
 `pga_transaction.native_transaction_id` and can fail if duplicates exist, which
@@ -682,18 +691,28 @@ historical rows without the key lookup.
 
 #### Restoring the old order
 
-Do this only when rolling back, with writes stopped, after downgrading the
-migration. It reverses the statement above for rows whose keys are in column-name
+Do this only when rolling back, after downgrading the migration. Writes must have
+been stopped since **before** the downgrade, and must stay stopped until this has
+committed. It reverses the statement above for rows whose keys are in column-name
 order:
 
 -   If you ran the statement above, those are **all** rows. Use `0` as the lower
     bound.
 -   If you did not, they are only the rows written after the upgrade migration. Use
-    the highest `pga_activity.id` from before that migration as the lower bound.
+    the highest `pga_activity.id` from before that migration as the lower bound. If
+    you did not record it, look it up by comparing `pga_activity.issued_at`, which is
+    in UTC, with the time the migration was applied. Do not guess: rows on the wrong
+    side of the bound are scrambled.
 
-Like the first statement, it is **not idempotent**. Run it exactly once per table.
-If you skip it, do not run the first statement again when you upgrade later: it
-would scramble the rows that are still in column-name order.
+Make the same schema, table and audit-prefix replacements as above. Like the first
+statement, this one is **not idempotent**. Run it exactly once per table.
+
+If you skip it, record the highest `pga_activity.id` at the time of the downgrade.
+When you upgrade again later, add `AND activity.id > <that ID>` to the first
+statement. Without that lower bound it would scramble the rows that are still in
+column-name order. If you never ran the first statement, also run it once for
+the rows from before the original upgrade migration, using that migration's recorded
+ID as the upper bound.
 
 ```sql
 BEGIN;
