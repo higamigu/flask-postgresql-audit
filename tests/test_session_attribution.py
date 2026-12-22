@@ -1,6 +1,7 @@
 """Attribution and disabling for sessions with unusual binds or statements."""
 
 import itertools
+import logging
 from typing import Any
 
 import pytest
@@ -9,6 +10,7 @@ from sqlalchemy import Delete, Insert, Update, event
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
+from flask_postgresql_audit import core
 from flask_postgresql_audit.core import _is_dml_statement
 from tests.app import Article, User, audit, db
 from tests.test_core import audit_getters, cleanup_audited_row  # noqa: F401
@@ -333,6 +335,72 @@ class TestEnabledFlag:
                 event.remove(db.engine, "before_cursor_execute", record)
             session.commit()
         assert len([s for s in statements if "enable_audit" in s]) == 1
+
+
+class TestAutocommit:
+    @pytest.fixture(params=["engine", "session"])
+    def new_session(self, request):
+        """Open sessions that use AUTOCOMMIT, set in different ways."""
+        options = {"isolation_level": "AUTOCOMMIT"}
+
+        def new_session():
+            if request.param == "engine":
+                return Session(db.engine.execution_options(**options))
+            session = Session(db.engine)
+            session.connection(execution_options=options)
+            return session
+
+        return new_session
+
+    @pytest.fixture(autouse=True)
+    def messages(self, monkeypatch, caplog):
+        monkeypatch.setattr(core.logger, "disabled", False)
+        monkeypatch.setattr(
+            audit, "_warned_autocommit_pools", core.WeakSet(), raising=False
+        )
+        caplog.set_level(logging.WARNING, logger="flask_postgresql_audit.core")
+        return caplog
+
+    @staticmethod
+    def transaction_ids() -> set[int]:
+        with db.engine.connect() as connection:
+            return set(connection.scalars(sa.select(audit.Transaction.__table__.c.id)))
+
+    def test_only_the_row_of_the_activity_is_written(self, row_id, new_session):
+        before = self.transaction_ids()
+        with new_session() as session:
+            session.add(Article(id=row_id, name="a"))
+            session.commit()
+        with new_session() as session:
+            rename(session, row_id, "b")
+            session.commit()
+        activity = audit.Activity.__table__
+        with db.engine.connect() as connection:
+            used = connection.scalars(
+                sa.select(activity.c.transaction_id).where(
+                    activity.c.table_name == "article",
+                    activity.c.row_key == [str(row_id)],
+                )
+            ).all()
+        assert len(used) == 2
+        assert self.transaction_ids() - before == set(used)
+        assert actors(row_id) == [None, None]
+
+    def test_warns_once_per_database(self, row_id, new_session, messages):
+        for name in ("a", "b"):
+            with new_session() as session:
+                session.merge(Article(id=row_id, name=name))
+                session.commit()
+        assert messages.text.count("AUTOCOMMIT") == 1
+
+    def test_transactions_of_the_same_engine_keep_the_actor(self, row_id, new_session):
+        with new_session() as session:
+            session.add(Article(id=row_id, name="a"))
+            session.commit()
+        with Session(db.engine) as session:
+            rename(session, row_id, "b")
+            session.commit()
+        assert actors(row_id) == [None, "test_actor"]
 
 
 class TestRoutingByClause:

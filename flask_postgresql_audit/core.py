@@ -1065,6 +1065,7 @@ class PostgreSQLAudit:
         self._disabled_transactions: WeakSet[sa.Transaction] = WeakSet()
         # Those of them in which it has not been enabled again since.
         self._paused_transactions: WeakSet[sa.Transaction] = WeakSet()
+        self._warned_autocommit_pools: WeakSet[sa.Pool] = WeakSet()
         self._warned_missing_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
         self._non_postgres_binds: WeakSet[sa.Connection | sa.Engine] = WeakSet()
 
@@ -1488,6 +1489,9 @@ class PostgreSQLAudit:
                 session, write_bind, transaction_bind
             )
         ):
+            connection = session.connection(bind_arguments={"bind": write_bind})
+            if self._is_autocommit(connection):
+                return
             values = {
                 "client_addr": _normalize_client_addr(self.get_client_addr()),
                 "actor_id": self.get_actor_id(),
@@ -1500,7 +1504,7 @@ class PostgreSQLAudit:
                 table.c.issued_at >= current_time,
             )
             execute = partial(
-                session.connection(bind_arguments={"bind": write_bind}).execute,
+                connection.execute,
                 # The trigger functions name the audit schema explicitly, so the
                 # audit tables must not follow a schema_translate_map.
                 execution_options={"schema_translate_map": {None: None}},
@@ -1547,6 +1551,23 @@ class PostgreSQLAudit:
                 # with a reused transaction ID, which must not fail the write.
                 .on_conflict_do_nothing()
             )
+
+    def _is_autocommit(self, connection: sa.Connection) -> bool:
+        """Return whether every statement is a transaction of its own.
+
+        A transaction row would then belong to another transaction than the write.
+        """
+        if not getattr(connection.connection, "autocommit", False):
+            return False
+        # Engines made by execution_options() share the pool of their parent.
+        pool = connection.engine.pool
+        if pool not in self._warned_autocommit_pools:
+            self._warned_autocommit_pools.add(pool)
+            logger.warning(
+                "Session writes in AUTOCOMMIT mode are recorded without an actor and "
+                "client address, because each statement is its own transaction"
+            )
+        return True
 
     def _resolve_actor_cls(
         self, base: type[orm.DeclarativeBase] | type | None
