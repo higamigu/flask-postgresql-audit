@@ -29,6 +29,7 @@ from .constraint import legacy_constraint_op
 from .docstatus import add_docstatus_enum_op, render_docstatus_enum
 from .entities import AUDIT_ENTITY_MARKER, AUDIT_FUNCTION_SIGNATURES
 from .privileges import RevokeCreateActivityExecuteOp, public_execute_revoke_op
+from .row_key import RowKeyFunctionOp, add_row_key_reordering
 from .schema import SchemaCreate, SchemaDrop
 from .tables import discard_audit_table_drops
 from .trigger import discard_unquoted_trigger_drops
@@ -219,8 +220,23 @@ def finalize_audit_operations(
             upgrade_ops,
             (audit.Activity.__table__, audit.Transaction.__table__),
         )
+        add_row_key_reordering(
+            autogen_context.connection,
+            upgrade_ops,
+            audit.context["schema_name"],
+            _audited_tables(audit),
+        )
     discard_unquoted_trigger_drops(upgrade_ops)
     add_docstatus_enum_op(upgrade_ops)
+
+
+def _audited_tables(audit: "PostgreSQLAudit") -> set[tuple[str, sa.Table]]:
+    tables = (sa.inspect(cls).local_table for cls in audit.pg_audit_classes)
+    return {
+        (audit._resolve_table_schema(table), table)
+        for table in tables
+        if isinstance(table, sa.Table)
+    }
 
 
 def _is_audit_entity(target: object) -> bool:
@@ -239,21 +255,24 @@ def _operation_bucket(op: ops.MigrateOperation) -> int:
     Both upgrade and downgrade operation lists are ordered the same way:
     schema creation, trigger drops, table and other schema operations,
     audit function creation/replacement, create_activity() privilege revocation
-    and audit trigger creation/replacement, audit function drops, schema drops.
+    and audit trigger creation/replacement, row_key reordering together with its
+    function, audit function drops, schema drops.
     """
     if isinstance(op, SchemaCreate):
         return 0
     if isinstance(op, SchemaDrop):
-        return 6
+        return 7
     if isinstance(op, RevokeCreateActivityExecuteOp):
         return 4
+    if isinstance(op, RowKeyFunctionOp):
+        return 5  # Late, because it blocks writes until the migration commits.
 
     target = getattr(op, "target", None)
     is_audit_target = _is_audit_entity(target)
     is_trigger = isinstance(target, PGTrigger)
 
     if isinstance(op, DropOp) and is_audit_target:
-        return 1 if is_trigger else 5
+        return 1 if is_trigger else 6
     if isinstance(op, (CreateOp, ReplaceOp, RevertOp)) and is_audit_target:
         return 4 if is_trigger else 3
     return 2
@@ -333,8 +352,9 @@ def reorder_migration_ops(context, revision, directives: list[MigrationScript]):
     3. Table, index, constraint and unrelated entity operations
     4. Audit functions, create_activity() privilege revocation, then audit
        triggers
-    5. Audit function drops
-    6. Schema drops
+    5. ``row_key`` reordering, together with the function it belongs to
+    6. Audit function drops
+    7. Schema drops
 
     Only audit entities and ``PGTrigger``s are reordered. Other
     ``alembic_utils`` entities keep their generated order, so a user entity
