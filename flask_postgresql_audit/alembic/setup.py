@@ -26,6 +26,7 @@ from ..utils import postgres_array_literal
 from . import entities
 from .constraint import legacy_constraint_op
 from .entities import AUDIT_ENTITY_MARKER, AUDIT_FUNCTION_SIGNATURES
+from .privileges import RevokeCreateActivityExecuteOp, public_execute_revoke_op
 from .schema import SchemaCreate, SchemaDrop
 from .xid8 import XID8AlterColumnOp, apply_xid8_type_changes, register_xid8_type
 
@@ -170,6 +171,11 @@ def compare_audit_schema(
         ):
             upgrade_ops.ops.append(constraint_op)
 
+        if privilege_op := public_execute_revoke_op(
+            connection, audit.context["schema_name"]
+        ):
+            upgrade_ops.ops.append(privilege_op)
+
         blind_cache = {}
         for ent in audit.pg_audit_entities:
             if op := get_blind_migration_op(ent, connection, blind_cache):
@@ -199,6 +205,8 @@ def _operation_bucket(op: ops.MigrateOperation) -> int:
         return 0
     if isinstance(op, SchemaDrop):
         return 6
+    if isinstance(op, RevokeCreateActivityExecuteOp):
+        return 4
 
     target = getattr(op, "target", None)
     is_audit_target = _is_audit_entity(target)
