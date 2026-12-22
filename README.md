@@ -769,10 +769,12 @@ Not every row can be converted safely:
 Do this if 1.3.0 generated the migration that replaced `get_pk_values()`, or if you removed
 the calls.
 
-**If you already ran the SQL from the 1.3.0 README for a table**, and have not rolled back
-since, its rows are converted. Do not convert them again: with `max_id`, that scrambles rows
-whose key columns are excluded from auditing or were renamed. If you may still roll back,
-only add the calls for that case, shown at the end of this section, without `min_id`.
+**If you already ran the SQL from the 1.3.0 README for a table**, its rows are converted,
+unless you rolled back since without the calls shown at the end of this section. Do not
+convert them again: with `max_id`, that scrambles rows whose key columns are excluded from
+auditing or were renamed. If you may still roll back, only add those calls, without
+`min_id`. If you put the SQL in a migration, delete it from there, because it would run again
+when you upgrade after a rollback.
 
 Otherwise, once the migration is applied, convert the rows in a separate one, with one call
 per table. This does not block writes:
@@ -852,6 +854,9 @@ that cannot be recognized:
     these calls.
 -   In the separate migration, replace `pass` in `downgrade()` with the calls from its
     `upgrade()`, and add `order="position"` to each.
+
+Rows that you left out because they already had the new order keep it when you roll back, so
+older versions do not find them until you upgrade again.
 
 ## Extensions
 
