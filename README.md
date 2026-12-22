@@ -379,9 +379,11 @@ For bulk writes that need an actor, use
     current role cannot read or update `pga_transaction` at that point, the commit
     succeeds and a warning is logged.
 -   All activities of a transaction share one actor. If the actor changes before the
-    commit, for example in a job that acts for several users, it is the actor of the
-    first `Session` write that changes an audited table. Commit before you switch to
-    another actor.
+    commit, for example in a job that acts for several users, it is usually that of the
+    first `Session` write to an audited model, even if this changes no row, or of the
+    first one that changes an audited table through a cascade or trigger. The same
+    applies to a login: activities written after it can still have no actor. Commit
+    before you switch to another actor.
 -   A deferred constraint trigger runs during the commit, which is too late for this. If
     only such a trigger changes an audited table, the activity has no actor.
 -   In `AUTOCOMMIT` mode every statement is its own transaction, so a row written
