@@ -9,6 +9,7 @@ release.
 -   Resume auditing in an open transaction when `pg_audit_enabled` is set back to `True`. Before, writes were not recorded until the next transaction if the current one began while it was `False` (#149).
 -   Record the actor and client address for `session.execute()` DML when a custom `Session.get_bind()` chooses the engine by the kind of statement, such as one that sends only writes to a leader (#151).
 -   Do not write a `pga_transaction` row that no activity refers to for each `Session` write in `AUTOCOMMIT` mode, unless a transaction was opened with an explicit `BEGIN`. These writes are still recorded without an actor, which is now documented and logged as a warning once per engine (#150).
+-   Do not propose dropping and recreating the foreign keys of the audit tables in every migration when `schema_name` names the default schema, such as `schema_name="public"`. `flask db check` can pass there now (#142).
 
 ## 1.3.1 (2026-12-22)
 

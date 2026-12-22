@@ -31,7 +31,7 @@ from .entities import AUDIT_ENTITY_MARKER, AUDIT_FUNCTION_SIGNATURES
 from .privileges import RevokeCreateActivityExecuteOp, public_execute_revoke_op
 from .row_key import RowKeyFunctionOp, add_row_key_reordering
 from .schema import SchemaCreate, SchemaDrop
-from .tables import discard_audit_table_drops
+from .tables import discard_audit_table_drops, discard_unchanged_foreign_keys
 from .trigger import discard_unquoted_trigger_drops
 from .xid8 import XID8AlterColumnOp, apply_xid8_type_changes, register_xid8_type
 
@@ -215,10 +215,10 @@ def finalize_audit_operations(
     """Correct operations proposed by Alembic and alembic_utils."""
     audit = _find_audit(autogen_context)
     if audit is not None and autogen_context.connection is not None:
-        discard_audit_table_drops(
-            autogen_context.connection,
-            upgrade_ops,
-            (audit.Activity.__table__, audit.Transaction.__table__),
+        audit_tables = (audit.Activity.__table__, audit.Transaction.__table__)
+        discard_audit_table_drops(autogen_context.connection, upgrade_ops, audit_tables)
+        discard_unchanged_foreign_keys(
+            autogen_context.connection, upgrade_ops, audit_tables
         )
         add_row_key_reordering(
             autogen_context.connection,
