@@ -5,7 +5,7 @@ release.
 
 ## Unreleased
 
--   Correct the README: split the upgrade guide into separate checklists for 1.2.x and for versions before 1.2.0, which need opposite deploy and migration orders; make the quick start, Flask-Migrate setup, logging and `PGAggregate` examples work as written; document how to restore composite `row_key` order when rolling back; replace the JWT actor getter example, which failed writes outside a request; list the `Session.bulk_*` methods as unattributed; state that activity is recorded on flush and that `jsonb_diff()` reports removed keys only with `jsonb_subtract_verbose=True`; and document `actor_cls`, `client_address_getter`, `audit.func` and the separate `DocumentStaging` actor getter.
+-   Correct the README: split the upgrade guide into separate checklists for 1.2.x and for versions before 1.2.0, which need opposite deploy and migration orders; make the quick start, Flask-Migrate setup, logging and `PGAggregate` examples work as written; replace the JWT actor getter example, which failed writes outside a request; list the `Session.bulk_*` methods as unattributed; state that activity is recorded on flush and that `jsonb_diff()` reports removed keys only with `jsonb_subtract_verbose=True`; and document `actor_cls`, `client_address_getter`, `audit.func` and the separate `DocumentStaging` actor getter.
 -   Warn in the README that autogenerate can propose dropping tables with `include_schemas=True` when they are on the `search_path` but not in `current_schema()`, and explain which `schema_name` and `default_schema` settings are safe there.
 -   List 1.3.x as the supported release line in `SECURITY.md`.
 -   Check README snippets in the test suite for valid syntax, undefined names and imports that do not resolve.
@@ -27,6 +27,8 @@ release.
 -   Do not fail ORM updates of a concrete-table subclass with `NotImplementedError`. This happened with `ConcreteBase`, and when the parent has columns that the subclass does not have.
 -   Do not turn auditing back on when `init_app()` is called for another application after `pg_audit_enabled = False`.
 -   Load the `__audit__` column group through `with_polymorphic()` without an `AttributeError`. `__audit_rowkey__` is now computed from the model's primary key, so it no longer matches the stored `row_key` if the table's primary key has more columns than the model declares.
+-   Add `op.reorder_pga_row_keys()`, an Alembic operation that converts composite `row_key` values written before 1.3.0, so that `fetch_activity()` finds them, or converts them back. It recognizes rows that are already converted. If you applied the 1.3.0 migration and audit tables with composite primary keys, see [Composite primary keys](https://github.com/higamigu/flask-postgresql-audit/blob/main/README.md#composite-primary-keys).
+-   Convert these `row_key` values automatically in newly generated migrations from versions before 1.3.0, and convert them back on downgrade. Writes to audited tables wait while the migration converts them. Databases that already use 1.3.0 get no new migration.
 
 ## 1.3.0 (2026-12-22)
 
