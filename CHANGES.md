@@ -7,6 +7,7 @@ release.
 
 -   Do not fail migrations that write through a `Session` before `pga_transaction` exists, after it is dropped, or before its `native_transaction_id` column is changed to `xid8`. Since 1.3.0, this broke upgrading an empty database if an older revision contained such a write (#160).
 -   Resume auditing in an open transaction when `pg_audit_enabled` is set back to `True`. Before, writes were not recorded until the next transaction if the current one began while it was `False` (#149).
+-   Record the actor and client address for `session.execute()` DML when a custom `Session.get_bind()` chooses the engine by the kind of statement, such as one that sends only writes to a leader (#151).
 
 ## 1.3.1 (2026-12-22)
 
