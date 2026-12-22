@@ -10,6 +10,7 @@ release.
 -   Stop recording writes when `pg_audit_enabled` is set to `False` while a session's transaction is open, and keep them off when a `disable()` block ends while the flag is `False`. Before, these writes were recorded without an actor (#162).
 -   Do not write an unused `pga_transaction` row for an ORM `INSERT` or `UPDATE` with a list of parameters if SQLAlchemy sends it to another database than the one of the statement's bind (#163).
 -   Allow deleting a `DocumentStaging` revision when a constraint permits only one active document per key. `delete()` now flushes the deletion before it sets the parent back to `CANCELLED`. Since 1.3.0, both were sent in the wrong order, which failed with a unique or exclusion violation (#167).
+-   Add the `USING` clauses for the `bigint` to `xid8` change of `native_transaction_id` to generated migrations even if `env.py` does not use `reorder_migration_ops`. Before, such a migration failed when it was applied (#170).
 
 ## 1.3.2 (2026-12-22)
 
