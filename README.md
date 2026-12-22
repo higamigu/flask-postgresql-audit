@@ -451,6 +451,9 @@ GROUP BY native_transaction_id
 HAVING count(*) > 1;
 ```
 
+If you configured `schema_name`, prefix the table with your audit schema, for
+example `FROM audit.pga_transaction`.
+
 ## Extensions
 
 ### Document Staging

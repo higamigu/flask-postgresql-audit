@@ -1684,6 +1684,7 @@ class TestJsonbSubtractVerboseOption:
         assert context["jsonb_subtract_join_type"] == "FULL"
         definition = entities.create_activity_factory(**context).definition
         assert "jsonb_subtract(" not in definition
+        assert "OUTER JOIN" not in definition
 
     def test_false_does_not_enable_full_outer_join(self):
         assert "jsonb_subtract_join_type" not in PostgreSQLAudit().context
