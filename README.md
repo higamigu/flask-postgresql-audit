@@ -576,10 +576,10 @@ into `env.py` as shown in [Configure Alembic](#2-configure-alembic).
 user entity that calls an audit function (such as `jsonb_diff()`)
 in the same migration must be registered or ordered after the audit entities.
 
-`reorder_migration_ops` also adds the required `USING` clauses when
-`native_transaction_id` is migrated between `bigint` and `xid8`. When the
-database still has the exclusion constraint on
-`pga_transaction.native_transaction_id` used by releases before 1.2.0,
+Generated migrations include the required `USING` clauses when
+`native_transaction_id` is migrated between `bigint` and `xid8`. Before 1.3.3, only
+`reorder_migration_ops` added them. When the database still has the exclusion
+constraint on `pga_transaction.native_transaction_id` used by releases before 1.2.0,
 autogenerate drops it before creating the replacement non-unique index and
 restores it again on downgrade (recreating the `btree_gist` extension if
 needed), so the generated migration can be applied as-is.

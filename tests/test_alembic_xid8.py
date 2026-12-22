@@ -13,6 +13,7 @@ from alembic.autogenerate.api import AutogenContext
 from alembic.migration import MigrationContext
 from alembic.operations import ops
 
+from flask_postgresql_audit import PostgreSQLAudit
 from flask_postgresql_audit.alembic import (
     apply_xid8_type_changes,
     reorder_migration_ops,
@@ -25,6 +26,7 @@ from flask_postgresql_audit.alembic.xid8 import XID8AlterColumnOp
 from flask_postgresql_audit.types import XID8
 
 from .app import audit, db
+from .migration_project import migration_project
 from .utils import downgrade, revision, upgrade
 
 
@@ -390,6 +392,81 @@ class TestXID8LegacyMigrationGeneration:
 
             op = legacy_constraint_op(connection, audit.schema_name or None)
             assert op is not None
+
+
+def test_using_clause_is_reversed():
+    alter = XID8AlterColumnOp(
+        "pga_activity",
+        "native_transaction_id",
+        schema="audit",
+        existing_type=sa.BigInteger(),
+        existing_nullable=True,
+        modify_type=XID8(),
+        postgresql_using="native_transaction_id::text::xid8",
+    )
+
+    reversed_op = alter.reverse()
+
+    assert isinstance(reversed_op, XID8AlterColumnOp)
+    assert reversed_op.schema == "audit"
+    assert reversed_op.existing_nullable is True
+    assert isinstance(reversed_op.existing_type, XID8)
+    assert isinstance(reversed_op.modify_type, sa.BigInteger)
+    assert reversed_op.postgresql_using == "native_transaction_id::text::bigint"
+    assert alter.postgresql_using == "native_transaction_id::text::xid8"
+
+
+@pytest.mark.usefixtures("test_client")
+@pytest.mark.parametrize("schema", [None, "audit"])
+def test_migration_generated_without_the_reorder_hook(tmp_path, schema):
+    """A project that ordered its first migration by hand may not use the hook."""
+    with migration_project(
+        tmp_path / "migrations", PostgreSQLAudit(schema_name=schema)
+    ) as project:
+        project.init_audit()
+        project.revision("1")
+        project.upgrade()
+        prefix = project.audit.context["schema_prefix"]
+        project.execute("CREATE EXTENSION IF NOT EXISTS btree_gist")
+        project.execute(f"DROP INDEX {prefix}pga_transaction_native_transaction_id_idx")
+        for table in ("pga_transaction", "pga_activity"):
+            project.execute(
+                f"ALTER TABLE {prefix}{table} ALTER COLUMN native_transaction_id "
+                "TYPE bigint USING native_transaction_id::text::bigint"
+            )
+        project.execute(
+            f"ALTER TABLE {prefix}pga_transaction "
+            "ADD CONSTRAINT pga_transaction_unique_native_tx_id EXCLUDE USING gist "
+            "(native_transaction_id WITH =, "
+            "tsrange(issued_at - INTERVAL '1 hour', issued_at) WITH &&)"
+        )
+        project.execute(
+            f"INSERT INTO {prefix}pga_transaction (native_transaction_id, issued_at) "
+            "VALUES (42, now())"
+        )
+        env = project.directory / "env.py"
+        hook = (
+            "process_revision_directives="
+            "chain_revision_directives(reorder_migration_ops),"
+        )
+        assert hook in env.read_text()
+        env.write_text(env.read_text().replace(hook, ""))
+
+        source = project.revision("2")
+        for type_name in ("xid8", "bigint"):
+            using = f"postgresql_using='native_transaction_id::text::{type_name}'"
+            assert source.count(using) == 2
+
+        types = f"SELECT pg_typeof(native_transaction_id)::text FROM {prefix}pga_transaction"
+        values = f"SELECT native_transaction_id::text FROM {prefix}pga_transaction"
+        project.upgrade()
+        assert project.scalars(types) == ["xid8"]
+        project.check()
+        project.downgrade("1")
+        assert project.scalars(types) == ["bigint"]
+        project.upgrade()
+        assert project.scalars(types) == ["xid8"]
+        assert project.scalars(values) == ["42"]
 
 
 def test_xid8_registered_without_init_app():

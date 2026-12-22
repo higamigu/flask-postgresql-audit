@@ -33,7 +33,12 @@ from .row_key import RowKeyFunctionOp, add_row_key_reordering
 from .schema import SchemaCreate, SchemaDrop
 from .tables import discard_audit_table_drops, discard_unchanged_foreign_keys
 from .trigger import discard_unquoted_trigger_drops
-from .xid8 import XID8AlterColumnOp, apply_xid8_type_changes, register_xid8_type
+from .xid8 import (
+    XID8AlterColumnOp,
+    add_xid8_using_clauses,
+    apply_xid8_type_changes,
+    register_xid8_type,
+)
 
 if TYPE_CHECKING:
     from ..core import Audit, PostgreSQLAudit
@@ -226,6 +231,8 @@ def finalize_audit_operations(
             audit.context["schema_name"],
             _audited_tables(audit),
         )
+    # Alembic derives the downgrade from these operations.
+    add_xid8_using_clauses(upgrade_ops)
     discard_unquoted_trigger_drops(upgrade_ops)
     add_docstatus_enum_op(upgrade_ops)
 

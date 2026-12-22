@@ -1,4 +1,5 @@
-from typing import Any
+from copy import copy
+from typing import Any, cast
 
 import sqlalchemy as sa
 from alembic.autogenerate import render, renderers
@@ -16,6 +17,15 @@ class XID8AlterColumnOp(ops.AlterColumnOp):
     def __init__(self, *args: Any, postgresql_using: str, **kw: Any) -> None:
         super().__init__(*args, **kw)
         self.postgresql_using = postgresql_using
+
+    def reverse(self) -> ops.AlterColumnOp:
+        # The base method passes only ``kw`` on to the constructor.
+        source = copy(self)
+        source.kw = {**self.kw, "postgresql_using": self.postgresql_using}
+        reversed_op = super(XID8AlterColumnOp, source).reverse()
+        if using := _xid8_using_clause(reversed_op):
+            cast(XID8AlterColumnOp, reversed_op).postgresql_using = using
+        return reversed_op
 
 
 @renderers.dispatch_for(XID8AlterColumnOp)
@@ -61,7 +71,8 @@ def _make_xid8_alter_column_op(op: ops.AlterColumnOp, using: str) -> XID8AlterCo
     )
 
 
-def _replace_xid8_ops(container: ops.OpContainer) -> None:
+def add_xid8_using_clauses(container: ops.OpContainer) -> None:
+    """Add ``USING`` clauses for ``native_transaction_id`` type migrations."""
     for index, op in enumerate(container.ops):
         if isinstance(op, XID8AlterColumnOp):
             continue
@@ -69,7 +80,7 @@ def _replace_xid8_ops(container: ops.OpContainer) -> None:
             if using := _xid8_using_clause(op):
                 container.ops[index] = _make_xid8_alter_column_op(op, using)
         elif isinstance(op, ops.OpContainer):
-            _replace_xid8_ops(op)
+            add_xid8_using_clauses(op)
 
 
 def apply_xid8_type_changes(directives: list[Any]) -> None:
@@ -80,4 +91,4 @@ def apply_xid8_type_changes(directives: list[Any]) -> None:
             getattr(directive, "downgrade_ops", None),
         ):
             if container is not None:
-                _replace_xid8_ops(container)
+                add_xid8_using_clauses(container)
