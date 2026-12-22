@@ -17,7 +17,7 @@ Forked from [PostgreSQL-Audit](https://github.com/kvesteri/postgresql-audit), tr
 
 ## Installation
 
-Requires Python 3.11+ and PostgreSQL 14+.
+Requires Python 3.11+, SQLAlchemy 2.0.45+, and PostgreSQL 14+.
 
 ```
 pip install flask-postgresql-audit
