@@ -167,7 +167,7 @@ stmt = audit.fetch_activity([article1, article2])
 activities = db.session.execute(stmt).all()
 ```
 
-The returned statement is a SQLAlchemy `select` object that joins `Activity` and `Transaction` tables, ordered by activity ID descending. It selects `id`, `verb`, `table_name`, the activity and transaction timestamps, transaction address and actor, `old_data`, and `changed_data`, with `schema_name`, `row_key`, and `transaction_id` appended as additional columns at the end. Row keys are computed from primary key values, so newly flushed, detached, expired, and deleted instances can be queried without reloading. For joined-table inheritance, querying a subclass model or instance includes activity for its own table and every inherited table in its mapper chain. Passing a string, bytes, a non-`Audit` model or instance, or a sequence containing non-`Audit` values raises `TypeError`. You can further customize or execute this statement.
+The returned statement is a SQLAlchemy `select` object that joins `Activity` and `Transaction` tables, ordered by activity ID descending. It selects `id`, `verb`, `table_name`, the activity and transaction timestamps, transaction address and actor, `old_data`, and `changed_data`, with `schema_name`, `row_key`, and `transaction_id` appended as additional columns at the end. Row keys are computed from primary key values, so newly flushed, detached, expired, and deleted instances can be queried without reloading. Composite primary-key values are ordered by database column name in both stored `row_key` values and `fetch_activity(instance)` lookups, independent of physical or model column order. For joined-table inheritance, querying a subclass model or instance includes activity for its own table and every inherited table in its mapper chain. Passing a string, bytes, a non-`Audit` model or instance, or a sequence containing non-`Audit` values raises `TypeError`. You can further customize or execute this statement.
 
 ## Different Schema
 You can isolate `pg_audit` objects entirely to a different schema by doing
@@ -425,6 +425,14 @@ raise `ImproperlyConfigured` instead of silently auditing those columns. For
 joined-table inheritance, configure an inherited-table column on the class that
 owns that table. Regenerate and apply migrations after correcting `exclude` so
 the database triggers are updated.
+
+Starting with 1.3.0, composite primary-key `row_key` values are sorted by
+database column name instead of physical or model column order. Regenerate and
+apply migrations to update `get_pk_values()`. Activity rows written before the
+migration keep their old `row_key` order and will not match
+`fetch_activity(instance)` lookups for composite keys; reorder or backfill their
+`row_key` values from `old_data`/`changed_data` when those key columns are
+available, or query those historical rows without the key lookup.
 
 Starting with 1.3.0, `create_activity()` uses
 `SET search_path = pg_catalog, pg_temp` and `get_pk_values()` schema-qualifies

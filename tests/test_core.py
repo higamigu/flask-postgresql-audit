@@ -1,6 +1,7 @@
 import logging
 import types
 import uuid
+from typing import cast
 
 import pytest
 import sqlalchemy as sa
@@ -1203,7 +1204,7 @@ class TestDeferredAuditColumns:
         assert len(rows) == 1
         assert rows[0].verb == "insert"
 
-    def test_fetch_activity_matches_composite_key_in_column_order(self):
+    def test_fetch_activity_matches_composite_key_in_name_order(self):
         item = CompositeKeyArticle(a=1, b="z", name="composite-key")
         db.session.add(item)
         db.session.commit()
@@ -1218,6 +1219,68 @@ class TestDeferredAuditColumns:
         rows = db.session.execute(audit.fetch_activity(loaded)).all()
         assert len(rows) == 1
         assert rows[0].verb == "insert"
+
+    def test_fetch_activity_matches_composite_key_when_physical_order_differs(self):
+        from flask_postgresql_audit.alembic import entities
+        from flask_postgresql_audit.utils import postgres_array_literal
+
+        table_name = "composite_key_reversed_order"
+
+        class Base(DeclarativeBase):
+            pass
+
+        class ReorderedMember(Base, Audit):
+            __tablename__ = table_name
+            __table_args__ = (sa.PrimaryKeyConstraint("user_id", "tenant_id"),)
+            tenant_id: Mapped[int]
+            user_id: Mapped[int]
+            role: Mapped[str | None]
+
+        table = cast(sa.Table, ReorderedMember.__table__)
+
+        connection = db.session.connection()
+        connection.execute(
+            sa.text(
+                f"CREATE TABLE {table_name} "
+                "(user_id integer, tenant_id integer, role text, "
+                "PRIMARY KEY (user_id, tenant_id))"
+            )
+        )
+        context = {
+            **audit.context,
+            "table_name": table_name,
+            "table_schema": audit._resolve_table_schema(table),
+            "excluded_columns": postgres_array_literal([]),
+        }
+        for factory in (
+            entities.trigger_insert_factory,
+            entities.trigger_update_factory,
+            entities.trigger_delete_factory,
+        ):
+            connection.execute(factory(**context).to_sql_statement_create())
+
+        first = ReorderedMember(tenant_id=1, user_id=2, role="one-two")
+        second = ReorderedMember(tenant_id=2, user_id=1, role="two-one")
+        db.session.add_all([first, second])
+        db.session.commit()
+
+        activities = db.session.scalars(
+            sa.select(audit.Activity)
+            .where(audit.Activity.table_name == table_name)
+            .order_by(audit.Activity.id)
+        ).all()
+        row_keys_by_role = {
+            activity.changed_data["role"]: activity.row_key for activity in activities
+        }
+        assert row_keys_by_role == {
+            "one-two": ["1", "2"],
+            "two-one": ["2", "1"],
+        }
+
+        first_rows = db.session.execute(audit.fetch_activity(first)).all()
+        assert [row.changed_data["role"] for row in first_rows] == ["one-two"]
+        second_rows = db.session.execute(audit.fetch_activity(second)).all()
+        assert [row.changed_data["role"] for row in second_rows] == ["two-one"]
 
     def test_fetch_activity_with_only_transient_objects_matches_nothing(self):
         transient = Article(name="transient")

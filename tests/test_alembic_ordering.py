@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+import sqlalchemy as sa
 from alembic.operations import ops
 from alembic_utils.pg_function import PGFunction
 from alembic_utils.pg_trigger import PGTrigger
@@ -378,3 +379,81 @@ def test_dropping_audited_table_ops_apply_and_reverse_on_database():
     assert trigger_count == 1
 
     connection.execute(sa.text(f"DROP TABLE IF EXISTS {schema}.{table_name} CASCADE"))
+
+
+@pytest.mark.usefixtures("test_client")
+def test_get_pk_values_upgrade_and_downgrade_reorders_composite_keys(
+    alembic_config_path,
+):
+    from tests.app import audit, db
+    from tests.utils import downgrade, revision, upgrade
+
+    prefix = audit.context["schema_prefix"]
+    with db.engine.begin() as connection:
+        connection.execute(
+            sa.text(
+                f"CREATE OR REPLACE FUNCTION {prefix}get_pk_values("
+                "relid oid, row_data jsonb) RETURNS jsonb AS $$\n"
+                "    DECLARE\n"
+                "        pk_columns text [];\n"
+                "        pk_values jsonb;\n"
+                "    BEGIN\n"
+                "        SELECT array_agg(a.attname ORDER BY a.attnum) INTO pk_columns\n"
+                "        FROM pg_catalog.pg_index AS i\n"
+                "            JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid\n"
+                "                AND a.attnum = ANY(i.indkey)\n"
+                "        WHERE i.indrelid = relid\n"
+                "            AND i.indisprimary;\n\n"
+                "        IF pk_columns IS NULL THEN\n"
+                "            RETURN '[]'::jsonb;\n"
+                "        END IF;\n\n"
+                "        SELECT jsonb_agg(row_data->>col) INTO pk_values\n"
+                "        FROM unnest(pk_columns) AS col;\n\n"
+                "        RETURN pk_values;\n"
+                "    END;\n"
+                "$$ LANGUAGE plpgsql"
+            )
+        )
+
+    def function_definition() -> str:
+        schema = audit.context["schema_name"]
+        with db.engine.connect() as connection:
+            definition = connection.scalar(
+                sa.text(
+                    """
+                    SELECT pg_get_functiondef(p.oid)
+                    FROM pg_proc AS p
+                    JOIN pg_namespace AS n ON n.oid = p.pronamespace
+                    WHERE p.proname = 'get_pk_values'
+                      AND n.nspname = :schema
+                    """
+                ),
+                {"schema": schema},
+            )
+        assert definition is not None
+        return definition
+
+    revision(
+        db.engine,
+        alembic_config_path,
+        autogenerate=True,
+        rev_id="2",
+        message="pk order",
+    )
+    generated_path = next((alembic_config_path / "versions").glob("2_*.py"))
+    generated = generated_path.read_text()
+    assert "get_pk_values" in generated
+    assert "ORDER BY a.attname" in generated
+
+    upgrade(db.engine, alembic_config_path, revision="head")
+    assert "ORDER BY a.attname" in function_definition()
+
+    downgrade(db.engine, alembic_config_path, revision="1")
+    assert "ORDER BY a.attnum" in function_definition()
+
+    # Leave the database consistent with the current model metadata again.
+    upgrade(db.engine, alembic_config_path, revision="head")
+    assert "ORDER BY a.attname" in function_definition()
+    generated_path.unlink()
+    with db.engine.begin() as connection:
+        connection.execute(sa.text("UPDATE alembic_version SET version_num = '1'"))
