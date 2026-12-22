@@ -366,13 +366,16 @@ For bulk writes that need an actor, use
 
 -   Activities always have a non-null `transaction_id`, because the audit trigger
     creates the placeholder row when no transaction row exists.
--   If an ORM `Session` write later in the same transaction upgrades a
-    placeholder row, the row receives the Session's actor and client address.
-    Earlier Core activities in that transaction are then attributed to it too.
+-   If a `Session` also writes through a flush or `session.execute()` in the same
+    transaction, the placeholder row receives the Session's actor and client address,
+    and so do all activities in that transaction.
 -   Database-level `ON DELETE CASCADE` and `SET NULL` changes on audited child
     tables follow the same rules.
--   A `pga_transaction` row is created for each `Session` transaction that
-    performs a DML statement or flush, even if no audited table changes.
+-   A `pga_transaction` row is created only for writes to audited tables. If another
+    `Session` write reaches one through a trigger or cascade, the audit trigger creates
+    the row, and it receives the actor right after the write and again before the
+    commit. This is too early for a deferred constraint trigger, which runs during the
+    commit: if only that changes an audited table, the activity has no actor.
 -   In `AUTOCOMMIT` mode every statement is its own transaction, so a row written
     before the statement would belong to another transaction. The listeners skip it
     and log a warning once per engine.
