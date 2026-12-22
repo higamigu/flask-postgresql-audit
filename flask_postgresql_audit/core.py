@@ -1108,6 +1108,8 @@ class PostgreSQLAudit:
     def _disable_connection(
         self, connection: sa.Connection, session: orm.Session | None = None
     ) -> None:
+        if connection.dialect.name != "postgresql":
+            return
         connection.execute(self.set_local("'false'"))
         if session is not None:
             disabled = _pg_audit_disabled_sessions.get()
@@ -1115,6 +1117,15 @@ class PostgreSQLAudit:
                 connections = disabled.connections.setdefault(session, [])
                 if connection not in connections:
                     connections.append(connection)
+
+    def _disable_open_connections(self, session: orm.Session) -> None:
+        transaction = session.get_transaction()
+        if transaction is None:
+            return
+        # SQLAlchemy has no public way to list the connections in use. Asking for
+        # one by bind would open it, and fails without a default bind.
+        for connection in {entry[0] for entry in transaction._connections.values()}:
+            self._disable_connection(connection, session)
 
     def _enable_connections(self, connections: list[sa.Connection]) -> None:
         for connection in connections:
@@ -1153,9 +1164,8 @@ class PostgreSQLAudit:
             token = _pg_audit_disabled_sessions.set(disabled)
         disabled.counts[actual_session] = disabled.counts.get(actual_session, 0) + 1
         try:
-            connection = actual_session.connection()
-            # after_begin may already have sent this for a new transaction.
-            self._disable_connection(connection, actual_session)
+            # after_begin covers connections the session starts using later.
+            self._disable_open_connections(actual_session)
             yield
         finally:
             remaining = disabled.counts[actual_session] - 1
@@ -1235,7 +1245,7 @@ class PostgreSQLAudit:
             and session.in_transaction()
             and session.is_active
         ):
-            self._disable_connection(session.connection(), session)
+            self._disable_open_connections(session)
 
     def insert_transaction(self, session: orm.Session):
         session = _resolve_session(session)
