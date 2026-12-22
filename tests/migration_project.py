@@ -1,6 +1,7 @@
 """A throwaway application with its own database and Alembic migrations."""
 
 import contextlib
+import io
 import shutil
 import uuid
 from collections.abc import Generator
@@ -59,8 +60,8 @@ class MigrationProject:
     def init_audit(self) -> None:
         self.audit.init_app(self.app, self.db)
 
-    def _run(self, action, *args, **kwargs) -> None:
-        config = Config()
+    def _run(self, action, *args, output: io.StringIO | None = None, **kwargs) -> None:
+        config = Config(output_buffer=output)
         config.set_main_option("script_location", str(self.directory))
         with self.db.engine.begin() as connection:
             config.attributes["connection"] = connection
@@ -84,6 +85,14 @@ class MigrationProject:
 
     def upgrade(self) -> None:
         self._run(command.upgrade, "head")
+
+    def apply_offline(self, action, revision: str) -> None:
+        """Generate SQL with `--sql`, and run it like psql would."""
+        output = io.StringIO()
+        self._run(action, revision, sql=True, output=output)
+        with self.db.engine.connect() as connection:
+            connection.execution_options(no_parameters=True)
+            connection.exec_driver_sql(output.getvalue())
 
     def downgrade(self, revision: str) -> None:
         self._run(command.downgrade, revision)

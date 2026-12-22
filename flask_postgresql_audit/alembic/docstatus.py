@@ -65,14 +65,18 @@ class CreateDocstatusEnumOp(DocstatusEnumOperation):
     def statement(self) -> str:
         values = ", ".join(quote_sql_literal(value) for value in self.enums)
         name = quote_sql_literal(self.type_name)
+        # No percent signs: they are doubled in the SQL that `--sql` writes.
+        message = quote_sql_literal(
+            f"type {self.type_name} already exists without the labels of this enum"
+        )
         return (
             "DO $$ BEGIN "
             f"CREATE TYPE {self.type_name} AS ENUM ({values}); "
             "EXCEPTION WHEN duplicate_object THEN "
             # Using an unrelated type would only fail later, when rows are written.
-            f"IF ARRAY[{values}] <> ARRAY(SELECT enumlabel::text FROM pg_enum "
-            f"WHERE enumtypid = to_regtype({name}) ORDER BY enumsortorder) THEN "
-            f"RAISE EXCEPTION 'type % already exists with other labels', {name}; "
+            f"IF NOT ARRAY[{values}] <@ ARRAY(SELECT enumlabel::text FROM pg_enum "
+            f"WHERE enumtypid = to_regtype({name})) THEN "
+            f"RAISE EXCEPTION USING MESSAGE = {message}; "
             "END IF; END $$"
         )
 
