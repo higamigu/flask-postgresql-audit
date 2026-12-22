@@ -6,6 +6,7 @@ release.
 ## Unreleased
 
 -   Correct the README: split the upgrade guide into separate checklists for 1.2.x and for versions before 1.2.0, which need opposite deploy and migration orders; make the quick start, Flask-Migrate setup, logging and `PGAggregate` examples work as written; state that activity is recorded on flush and that `jsonb_diff()` reports removed keys only with `jsonb_subtract_verbose=True`; and document `actor_cls`, `client_address_getter`, `audit.func` and the separate `DocumentStaging` actor getter.
+-   List 1.3.x as the supported release line in `SECURITY.md`.
 
 ## 1.3.0 (2026-12-22)
 
