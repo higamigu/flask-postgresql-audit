@@ -68,9 +68,9 @@ def transaction_model_factory(
         @classmethod
         def __table_args__(cls):
             return (
-                sa.UniqueConstraint(
+                sa.Index(
+                    "pga_transaction_native_transaction_id_idx",
                     cls.native_transaction_id,
-                    name="pga_transaction_unique_native_tx_id",
                 ),
                 {"schema": schema_name},
             )

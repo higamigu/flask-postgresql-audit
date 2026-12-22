@@ -282,6 +282,13 @@ names raise `ImproperlyConfigured` instead of silently auditing excluded
 columns. For joined-table inheritance, exclude a parent-table column on the
 parent class because each table's trigger uses the class that owns that table.
 
+### `changed_data` format
+
+For `update` activities, `changed_data` contains the full new value of every
+changed top-level column. Nested JSONB objects are not recursively diffed, so
+removed nested keys are included in the new column value. Use `jsonb_diff()` if
+you need a recursive nested diff at query time.
+
 ### Recording removed JSONB keys
 
 By default `jsonb_subtract()` only includes keys present in the new JSONB
@@ -369,7 +376,7 @@ in the same migration must be registered or ordered after the audit entities.
 `native_transaction_id` is migrated between `bigint` and `xid8`. When the
 database still has the exclusion constraint on
 `pga_transaction.native_transaction_id` used by releases before 1.2.0,
-autogenerate drops it before creating the replacement unique constraint and
+autogenerate drops it before creating the replacement non-unique index and
 restores it again on downgrade (recreating the `btree_gist` extension if
 needed), so the generated migration can be applied as-is.
 
@@ -412,29 +419,19 @@ the database triggers are updated.
 Starting with 1.3.0, placeholder `pga_transaction` rows for Core/database-client
 writes and database-level cascades are created by an updated `create_activity()`
 trigger. Regenerate and apply migrations to deploy the new function; until then
-those writes keep a `NULL` `transaction_id`. Session transaction inserts now use
-`ON CONFLICT DO UPDATE` to upgrade placeholder rows in the same transaction, so
-the application database role needs `UPDATE` on `pga_transaction` in addition
-to `INSERT` and `SELECT` on the columns used by the conflict condition.
+those writes keep a `NULL` `transaction_id`. Session transaction writes update
+placeholder rows and use `WHERE NOT EXISTS` to avoid duplicate current-transaction
+rows, so the application database role needs `UPDATE`, `INSERT` and `SELECT` on
+`pga_transaction` and the columns used by the transaction lookup.
 
-The old exclusion constraint allowed the same `native_transaction_id` to appear
-more than once when the rows were over an hour apart. This can happen after
-restoring a dump into a new cluster, which resets the transaction counter. The
-new unique constraint does not allow it. Autogenerate warns when such rows
-exist; resolve them before running the migration. To find them:
-
-```sql
-SELECT native_transaction_id, array_agg(id)
-FROM pga_transaction
-GROUP BY native_transaction_id
-HAVING count(*) > 1;
-```
-
-For the same reason, avoid restoring audit tables into a fresh cluster with
-`pg_dump`/`pg_restore` and then continuing to write to them: new transaction
-IDs can collide with old rows, and those activities are recorded with a `NULL`
-`transaction_id` while the old transaction row is left unchanged. `pg_upgrade`
-keeps the transaction counter and is not affected.
+Starting with 1.3.0, the unique constraint on
+`pga_transaction.native_transaction_id` is replaced by a non-unique index, and
+transaction lookup matches the current transaction start time (`NOW() AT TIME
+ZONE 'UTC'`) rather than a one-day session-timezone-dependent window. Regenerate
+and apply migrations to swap the constraint for the index; reused transaction
+IDs after a `pg_dump`/`pg_restore` into a fresh cluster now get new transaction
+rows alongside historical rows instead of colliding or losing attribution.
+`pg_upgrade` keeps the transaction counter and is not affected.
 
 ## Extensions
 

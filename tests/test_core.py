@@ -25,6 +25,7 @@ from .app import (
     Counter,
     File,
     Folder,
+    JsonbArticle,
     JtiChild,
     JtiParent,
     NullifyChild,
@@ -681,6 +682,7 @@ class TestRawAndCascadeAttribution:
                     session.flush()
 
                 activity = audit.Activity.__table__
+                new_tx_ids = set()
                 for row_id in (core_id, session_id):
                     transaction_id = connection.execute(
                         sa.select(activity.c.transaction_id).where(
@@ -688,7 +690,17 @@ class TestRawAndCascadeAttribution:
                             activity.c.row_key == [str(row_id)],
                         )
                     ).scalar_one()
-                    assert transaction_id is None
+                    assert transaction_id is not None
+                    assert transaction_id != old_tx_id
+                    new_tx_ids.add(transaction_id)
+                assert len(new_tx_ids) == 1
+                new_tx = connection.execute(
+                    sa.select(audit.Transaction.__table__).where(
+                        audit.Transaction.__table__.c.id == next(iter(new_tx_ids))
+                    )
+                ).one()
+                assert new_tx.actor_id == "test_actor"
+                assert str(new_tx.client_addr) == "127.0.0.1"
 
                 old = connection.execute(
                     sa.select(audit.Transaction.__table__).where(
@@ -700,6 +712,53 @@ class TestRawAndCascadeAttribution:
                 assert old.issued_at == old_issued_at
             finally:
                 transaction.rollback()
+
+    def test_transaction_lookup_is_independent_of_session_timezone(self, audit_getters):
+        row_id = 888003
+        try:
+            with Session(db.engine) as session:
+                session.execute(sa.text("SET TimeZone = 'Pacific/Kiritimati'"))
+                session.add(Article(id=row_id, name="kiritimati"))
+                session.commit()
+
+            with Session(db.engine) as session:
+                activity = session.scalars(
+                    sa.select(audit.Activity).where(
+                        audit.Activity.table_name == "article",
+                        audit.Activity.row_key == [str(row_id)],
+                    )
+                ).one()
+                assert activity.transaction_id is not None
+                transaction = session.get(audit.Transaction, activity.transaction_id)
+                assert transaction is not None
+                assert transaction.actor_id == "test_actor"
+                assert str(transaction.client_addr) == "127.0.0.1"
+        finally:
+            cleanup_audited_row(Article, row_id)
+
+    def test_update_jsonb_changed_data_stores_full_new_value(self):
+        item = JsonbArticle(meta={"a": 1, "b": 2, "tags": ["x", "y"]})
+        db.session.add(item)
+        db.session.commit()
+        item.meta = {"a": 1, "tags": ["x"]}
+        db.session.commit()
+
+        activity = db.session.scalars(
+            sa.select(audit.Activity)
+            .where(
+                audit.Activity.table_name == "jsonb_article",
+                audit.Activity.row_key == [str(item.id)],
+                audit.Activity.verb == "update",
+            )
+            .order_by(audit.Activity.id.desc())
+        ).first()
+        assert activity is not None
+        assert activity.old_data["meta"] == {
+            "a": 1,
+            "b": 2,
+            "tags": ["x", "y"],
+        }
+        assert activity.changed_data["meta"] == {"a": 1, "tags": ["x"]}
 
     def test_session_cte_insert_keeps_attribution(self, audit_getters):
         row_id = 885003

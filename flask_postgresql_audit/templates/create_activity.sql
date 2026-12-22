@@ -33,8 +33,13 @@ BEGIN
                                 FROM new_table
                             ) AS new_table
                             USING(row_number)
-                    ) as sub
-                WHERE ${schema_prefix}jsonb_subtract(new_data, old_data) - excluded_cols != '{}'::jsonb
+                    ) AS sub
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM jsonb_each(sub.new_data) AS n
+                    WHERE n.value IS DISTINCT FROM (sub.old_data -> n.key)
+                        AND NOT (n.key = ANY(excluded_cols))
+                )
             ) INTO _has_rows;
         ELSIF TG_OP = 'INSERT' THEN
             SELECT EXISTS (SELECT 1 FROM new_table) INTO _has_rows;
@@ -50,18 +55,7 @@ BEGIN
                 statement_timestamp() AT TIME ZONE 'UTC',
                 NULL,
                 NULL)
-            ON CONFLICT (native_transaction_id) DO NOTHING
             RETURNING id INTO _transaction_id;
-
-            IF _transaction_id IS NULL THEN
-                SELECT id
-                INTO _transaction_id
-                FROM ${schema_prefix}pga_transaction
-                WHERE native_transaction_id = pg_current_xact_id()
-                    AND issued_at >= (NOW() AT TIME ZONE 'UTC')
-                ORDER BY issued_at DESC
-                LIMIT 1;
-            END IF;
         END IF;
     END IF;
 
@@ -77,9 +71,9 @@ BEGIN
             statement_timestamp() AT TIME ZONE 'UTC' AS issued_at,
             pg_current_xact_id() AS native_transaction_id,
             LOWER(TG_OP) AS verb,
-            ${schema_prefix}get_pk_values(TG_RELID, new_data) AS row_key,
-            old_data - excluded_cols AS old_data,
-            ${schema_prefix}jsonb_subtract(new_data, old_data) - excluded_cols AS changed_data,
+            ${schema_prefix}get_pk_values(TG_RELID, rows.new_data) AS row_key,
+            rows.old_data - excluded_cols AS old_data,
+            changes.changed_data,
             _transaction_id AS transaction_id
         FROM (
                 SELECT *
@@ -92,8 +86,18 @@ BEGIN
                         FROM new_table
                     ) AS new_table
                     USING(row_number)
-            ) as sub
-        WHERE ${schema_prefix}jsonb_subtract(new_data, old_data) - excluded_cols != '{}'::jsonb;
+            ) AS rows
+        CROSS JOIN LATERAL (
+            SELECT COALESCE(
+                    (
+                        SELECT jsonb_object_agg(n.key, n.value)
+                        FROM jsonb_each(rows.new_data) AS n
+                        WHERE n.value IS DISTINCT FROM (rows.old_data -> n.key)
+                    ),
+                    '{}'::jsonb
+                ) - excluded_cols AS changed_data
+        ) AS changes
+        WHERE changes.changed_data != '{}'::jsonb;
     ELSIF (TG_OP = 'INSERT') THEN
         INSERT INTO ${schema_prefix}pga_activity(
             id, schema_name, table_name, relid, issued_at, native_transaction_id,

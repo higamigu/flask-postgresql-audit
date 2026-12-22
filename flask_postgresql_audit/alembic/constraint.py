@@ -1,11 +1,11 @@
-"""Alembic support for the native transaction ID constraint swap.
+"""Alembic support for the legacy native transaction ID constraint swap.
 
 Releases before ``1.2.0`` used a ``gist`` exclusion constraint on
 ``pga_transaction.native_transaction_id``. Version ``1.2.0`` replaced it with a
-plain unique constraint.
+plain unique constraint, and 1.3.0 replaced that with a non-unique index.
 Alembic never reflects exclusion constraints, so autogenerate cannot see the
-legacy constraint and would emit ``create_unique_constraint`` while the old
-constraint still owns the name, failing with a duplicate constraint error.
+legacy constraint and would leave it in place, still rejecting transaction ID
+reuse.
 
 The operations below drop the legacy constraint before the ``bigint`` to
 ``xid8`` type change and restore it again on downgrade.
@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import typing as t
 
-from alembic import util
 from alembic.autogenerate import renderers
 from alembic.operations import MigrateOperation
 from sqlalchemy import Connection, text
@@ -116,8 +115,6 @@ def legacy_constraint_op(
     table = f"{preparer.quote_schema(row.nspname)}.{preparer.quote(TABLE_NAME)}"
     constraint = preparer.quote(CONSTRAINT_NAME)
 
-    _warn_on_duplicate_transactions(connection, table)
-
     return NativeTransactionConstraintOp(
         drop_sql=f"ALTER TABLE {table} DROP CONSTRAINT {constraint}",
         create_sql=(
@@ -128,34 +125,3 @@ def legacy_constraint_op(
             ),
         ),
     )
-
-
-def _warn_on_duplicate_transactions(connection: Connection, table: str) -> None:
-    """Warn when existing rows would violate the new unique constraint.
-
-    The exclusion constraint allowed one ``native_transaction_id`` to repeat
-    when the rows were issued more than an hour apart, for example after a
-    dump and restore into a new cluster reset the transaction counter. Such
-    rows make ``create_unique_constraint`` fail, and removing audit history
-    is a decision this library leaves to the user.
-    """
-    duplicates = connection.scalar(
-        text(
-            f"""
-            SELECT count(*) FROM (
-                SELECT native_transaction_id
-                FROM {table}
-                GROUP BY native_transaction_id
-                HAVING count(*) > 1
-            ) AS duplicates
-            """
-        )
-    )
-    if duplicates:
-        util.warn(
-            f"{table} has {duplicates} native_transaction_id value(s) used by more"
-            f" than one row. Creating the unique constraint"
-            f" {CONSTRAINT_NAME!r} will fail until they are resolved. List them"
-            f" with: SELECT native_transaction_id, array_agg(id) FROM {table}"
-            " GROUP BY native_transaction_id HAVING count(*) > 1"
-        )
