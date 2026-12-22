@@ -229,12 +229,14 @@ def get_modified_columns(obj: orm.DeclarativeBase):
     state = sa.inspect(obj)
     mapper = state.mapper
     for key, attr in state.attrs.items():
-        if key in mapper.synonyms:
+        prop = mapper.attrs.get(key)
+        # Synonyms repeat another attribute. With concrete-table inheritance there are
+        # also placeholders for the parent's columns, whose history cannot be read.
+        if not isinstance(prop, (orm.ColumnProperty, orm.RelationshipProperty)):
             continue
         if not attr.history.has_changes():
             continue
 
-        prop = mapper.attrs[key]
         if isinstance(prop, orm.ColumnProperty):
             modified.update(prop.columns)
         if isinstance(prop, orm.RelationshipProperty) and prop.local_remote_pairs:
@@ -255,6 +257,14 @@ def _qualified_table_name(table: sa.Table) -> str:
     return ".".join(f'"{str(part).replace(chr(34), chr(34) * 2)}"' for part in parts)
 
 
+def _stored_column_name(column: sa.Column[t.Any]) -> str:
+    """Return the column's name as PostgreSQL stores it, limited to 63 bytes."""
+    name = column.name
+    if getattr(name, "quote", None) is False:
+        name = name.lower()
+    return name.encode()[:63].decode(errors="ignore")
+
+
 def _audit_properties_for(
     mapper: orm.Mapper[t.Any], class_: type[t.Any]
 ) -> dict[str, orm.ColumnProperty[t.Any]]:
@@ -270,7 +280,10 @@ def _audit_properties_for(
         *(
             argument
             for column in key_columns
-            for argument in (sa.cast(sa.literal(column.name), sa.Text), column)
+            for argument in (
+                sa.cast(sa.literal(_stored_column_name(column)), sa.Text),
+                column,
+            )
         )
     )
     rowkey = _AuditSchemaFunction("get_pk_values", class_, relid, jsonb)
@@ -463,9 +476,11 @@ def _validate_audit_args(
     owners = _table_owners(mapper)
     table_columns = {column.name for table in owners for column in table.c}
     missing = [column for column in columns if column not in table_columns]
-    if mapper.concrete and mapper.inherits is not None and missing:
-        # The class may have inherited an exclude that names parent-only columns.
-        inherited = getattr(mapper.inherits.class_, "__audit_args__", {})
+    concrete = next((m for m in mapper.iterate_to_root() if m.concrete), None)
+    if missing and concrete is not None and concrete.inherits is not None:
+        # The class may have inherited an exclude that names columns which only the
+        # parent of the concrete table has.
+        inherited = getattr(concrete.inherits.class_, "__audit_args__", {})
         missing = [
             column for column in missing if column not in inherited.get("exclude", ())
         ]
