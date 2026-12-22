@@ -678,7 +678,10 @@ new rows. It converts existing rows only if the migration contains
 `init_app()` checks `server_version_num` and raises `ImproperlyConfigured` when
 the server is older than PostgreSQL 14. The first audited write also raises
 `ImproperlyConfigured` with upgrade guidance when
-`pga_transaction.native_transaction_id` is not `xid8`. While Alembic is running,
+`pga_transaction.native_transaction_id` is not `xid8`. In 1.3.0 to 1.3.2, all other
+`Session` writes raise it as well. Since 1.3.3, a write whose target tables are known
+not to be audited logs one warning and succeeds. Textual SQL still raises the error,
+because its tables are not known. While Alembic is running,
 `Session` writes skip the transaction row instead if the table is missing or not
 migrated yet. The `init_app()` version check also runs under Alembic, and is
 skipped only when the database cannot be reached (a warning is logged).
