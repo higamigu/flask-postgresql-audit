@@ -17,6 +17,7 @@ from sqlalchemy import event, orm
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import (
     DBAPIError,
+    InternalError,
     PendingRollbackError,
     SQLAlchemyError,
     UnboundExecutionError,
@@ -474,13 +475,6 @@ def is_object_modified(obj: object):
         modified = {col.name for col in get_modified_columns(obj)}  # type: ignore
         return bool(modified - excluded)
     return False
-
-
-def _is_same_database(
-    first: sa.Connection | sa.Engine, second: sa.Connection | sa.Engine
-) -> bool:
-    # Engine.execution_options() returns another engine with the same pool.
-    return first.engine.pool is second.engine.pool
 
 
 def _open_connections(session: orm.Session) -> t.Collection[sa.Connection]:
@@ -1179,7 +1173,12 @@ class PostgreSQLAudit:
 
     def _disable_open_connections(self, session: orm.Session) -> None:
         for connection in _open_connections(session):
-            self._disable_connection(connection, session)
+            try:
+                self._disable_connection(connection, session)
+            except (InternalError, PendingRollbackError):
+                # A failed transaction accepts no writes. Rolling it back gets here
+                # again for a savepoint, or to after_begin otherwise.
+                continue
 
     def _restore_connections(self, connections: t.Iterable[sa.Connection]) -> None:
         """Enable connections again where a savepoint may have kept them disabled.
@@ -1292,7 +1291,8 @@ class PostgreSQLAudit:
             statement_bind = session.get_bind(**bind_arguments)
         except UnboundExecutionError:
             return
-        if not _is_same_database(statement_bind, transaction_bind):
+        # A session uses one connection for an engine, so this is one transaction.
+        if statement_bind.engine is not transaction_bind.engine:
             return
         self._insert_transaction(session, statement_bind)
 
@@ -1304,7 +1304,7 @@ class PostgreSQLAudit:
         if transaction_bind is None:
             return
         write_binds: set[sa.Connection | sa.Engine] = set()
-        # A flush uses the bind of the base mapper for all rows of an object.
+        # A flush asks for the bind of the base mapper of every object.
         for mapper in {
             sa.inspect(obj).mapper.base_mapper
             for obj in (*session.new, *session.deleted, *session.dirty)
@@ -1313,11 +1313,13 @@ class PostgreSQLAudit:
                 bind = session.get_bind(mapper=mapper)
             except UnboundExecutionError:
                 continue
-            if _is_same_database(bind, transaction_bind):
+            if bind.engine is transaction_bind.engine:
                 write_binds.add(bind)
-        # A session that already uses an engine rejects a connection given for it.
-        for bind in sorted(write_binds, key=lambda b: isinstance(b, sa.Engine)):
-            self._insert_transaction(session, bind)
+        if write_binds:
+            # The session uses one connection for all of these. It must be a given
+            # one if there is any, because it cannot be added after the engine.
+            write_bind = min(write_binds, key=lambda b: isinstance(b, sa.Engine))
+            self._insert_transaction(session, write_bind)
 
     def receive_after_begin(self, session: orm.Session, transaction, connection):
         if self._is_enabled_for_session(session):

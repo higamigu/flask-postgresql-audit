@@ -18,7 +18,7 @@ release.
 -   Never let autogenerate propose dropping the audit tables in use. This happened when they were on the `search_path` but not in `current_schema()`, and applying the migration deleted all audit history.
 -   Make `disable()` work for sessions with several binds, without a default bind, or with non-PostgreSQL binds. Before, it raised `UnboundExecutionError` or sent PostgreSQL statements to other databases.
 -   Keep auditing on after a `disable()` block when a savepoint that was created inside the block is rolled back later. Before, the rest of the transaction was not recorded.
--   Record the actor and client address for writes on a connection that is passed in `bind_arguments` or returned by a custom `Session.get_bind()`, and for every database transaction of a flush that uses several connections to the same database.
+-   Record the actor and client address for writes on a connection that is passed in `bind_arguments` or returned by a custom `Session.get_bind()`.
 -   Record the actor and client address for DML inside a CTE of a `Session` statement.
 -   Keep the audit transaction row in the audit schema when a `schema_translate_map` is used. Before, every `Session` write failed, also for models that are not audited.
 -   Do not fail `Session` writes with a unique violation when a restored database reuses transaction IDs before the 1.3.0 migration is applied.
