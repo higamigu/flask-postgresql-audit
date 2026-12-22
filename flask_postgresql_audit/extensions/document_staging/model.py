@@ -1,8 +1,7 @@
 import typing as t
-from datetime import datetime
+from datetime import UTC, datetime
 
 import sqlalchemy as sa
-from flask_sqlalchemy.session import Session
 from sqlalchemy import event, orm
 from sqlalchemy.dialects.postgresql import ENUM as PGEnum
 
@@ -16,6 +15,10 @@ def _clear_staging_transitions(state: t.Any, attrs: t.Sequence[str] | None) -> N
         state.info.pop("_document_staging_transitions", None)
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
 class DocumentStaging:
     __staging_configured__: t.ClassVar[bool]
     __staging_fk_keys__: t.ClassVar[list[sa.ColumnClause[t.Any]]]
@@ -25,12 +28,6 @@ class DocumentStaging:
         Docstatus.SUBMITTED: Docstatus.CANCELLED,
     }
 
-    __unique_docstatus__: t.ClassVar[list[Docstatus]] = [
-        Docstatus.DRAFT,
-        Docstatus.SUBMITTED,
-        Docstatus.CANCELLED,
-    ]
-
     if t.TYPE_CHECKING:
         __table__: sa.Table
         __tablename__: str
@@ -38,12 +35,11 @@ class DocumentStaging:
         def __init__(self, **kw: t.Any): ...
 
     def __init_subclass__(cls, *args, **kwargs) -> None:
-        event.listen(cls, "instrument_class", cls.__init_staging__)
         event.listen(cls, "expire", _clear_staging_transitions, raw=True)
         super().__init_subclass__(*args, **kwargs)
 
     @classmethod
-    def __init_staging__(cls, mapper: orm.Mapper[t.Self], class_: type[t.Self]):
+    def _configure_staging_class(cls, class_: type[t.Self]):
         if not getattr(class_, "__staging_configured__", False):
             table = class_.__table__
 
@@ -97,7 +93,7 @@ class DocumentStaging:
         active_history=True,
     )
 
-    created_on: OMap[datetime] = orm.mapped_column(default=sa.func.now())
+    created_on: OMap[datetime] = orm.mapped_column(default=_utc_now)
     created_by: OMap[str]
 
     submitted_by: OMap[str]
@@ -108,15 +104,21 @@ class DocumentStaging:
 
     @orm.declared_attr
     @classmethod
-    def revision(cls) -> "orm.Mapped[t.Self]":
-        return orm.relationship(cls, uselist=False)
-
-    @orm.declared_attr
-    @classmethod
-    def revision_of(cls) -> "orm.Mapped[t.Self]":
+    def revision(cls) -> "orm.Mapped[t.Self | None]":
         return orm.relationship(
             cls,
             uselist=False,
+            foreign_keys=lambda: cls.__staging_fk_keys__,
+            back_populates="revision_of",
+        )
+
+    @orm.declared_attr
+    @classmethod
+    def revision_of(cls) -> "orm.Mapped[t.Self | None]":
+        return orm.relationship(
+            cls,
+            uselist=False,
+            foreign_keys=lambda: cls.__staging_fk_keys__,
             remote_side=lambda: list(cls.__table__.primary_key.columns),
             back_populates="revision",
         )
@@ -127,6 +129,8 @@ class DocumentStaging:
         )
 
     def bump(self):
+        if self.docstatus is None:
+            self.docstatus = Docstatus.DRAFT
         if self.docstatus not in self.__bump_transitions__:
             msg = f"Invalid docstatus: {self.docstatus.name} cannot be bumped"
             raise ValueError(msg)
@@ -135,6 +139,8 @@ class DocumentStaging:
         self._record_transition(new_status)
 
     def revise(self, new_doc: t.Self):
+        if self.docstatus is None:
+            self.docstatus = Docstatus.DRAFT
         if self.docstatus != Docstatus.CANCELLED:
             msg = f"Invalid docstatus: {self.docstatus.name} cannot be revised"
             raise ValueError(msg)
@@ -143,11 +149,30 @@ class DocumentStaging:
         self.revision = new_doc
         return new_doc
 
-    def delete(self, session: orm.scoped_session[Session]):
+    def delete(self, session: orm.Session | orm.scoped_session[t.Any]):
+        if self.docstatus is None:
+            self.docstatus = Docstatus.DRAFT
         if self.docstatus != Docstatus.DRAFT:
             msg = f"Invalid docstatus: {self.docstatus.name} cannot be deleted"
             raise ValueError(msg)
-        session.delete(self)
+        actual_session = _resolve_session(session)
+        actual_session.delete(self)
         if parent := self.revision_of:
             parent.docstatus = Docstatus.CANCELLED
             parent._record_transition(Docstatus.CANCELLED)
+
+
+def _resolve_session(session: orm.Session | orm.scoped_session[t.Any]) -> orm.Session:
+    if isinstance(session, orm.scoped_session):
+        return session()
+    return session
+
+
+def _on_document_staging_mapper_instrument(
+    mapper: orm.Mapper[t.Any], class_: type[t.Any]
+) -> None:
+    if issubclass(class_, DocumentStaging):
+        DocumentStaging._configure_staging_class(class_)
+
+
+event.listen(orm.Mapper, "instrument_class", _on_document_staging_mapper_instrument)

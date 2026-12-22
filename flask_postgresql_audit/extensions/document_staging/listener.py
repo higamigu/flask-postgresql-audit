@@ -1,5 +1,4 @@
 import typing as t
-from datetime import UTC, datetime
 
 from flask_sqlalchemy.session import Session
 from sqlalchemy import event, inspect, orm
@@ -7,7 +6,7 @@ from sqlalchemy import event, inspect, orm
 from flask_postgresql_audit.core import _default_actor_id
 
 from .enum import Docstatus
-from .model import DocumentStaging
+from .model import DocumentStaging, _utc_now
 
 _O = t.TypeVar("_O", bound=object)
 
@@ -34,10 +33,10 @@ def _stamp_transitions(
     for status in transitions:
         if status == Docstatus.SUBMITTED:
             obj.submitted_by = _actor_id_getter()
-            obj.submitted_on = datetime.now(UTC)
+            obj.submitted_on = _utc_now()
         elif status == Docstatus.CANCELLED:
             obj.cancelled_by = _actor_id_getter()
-            obj.cancelled_on = datetime.now(UTC)
+            obj.cancelled_on = _utc_now()
 
 
 def _before_flush(
@@ -47,13 +46,15 @@ def _before_flush(
 ):
     for obj in session.new:
         if isinstance(obj, DocumentStaging):
-            if obj.docstatus == Docstatus.DRAFT or obj.docstatus is None:
-                obj.created_by = _actor_id_getter()
-                obj.created_on = datetime.now(UTC)
-            if transitions := inspect(obj).info.pop(
-                "_document_staging_transitions", None
-            ):
+            obj.created_by = _actor_id_getter()
+            obj.created_on = _utc_now()
+            transitions = inspect(obj).info.pop("_document_staging_transitions", None)
+            if transitions:
                 _stamp_transitions(obj, transitions)
+            elif obj.docstatus == Docstatus.SUBMITTED:
+                _stamp_transitions(obj, [Docstatus.SUBMITTED])
+            elif obj.docstatus == Docstatus.CANCELLED:
+                _stamp_transitions(obj, [Docstatus.CANCELLED])
     for obj in session.dirty:
         if isinstance(obj, DocumentStaging):
             state = inspect(obj)
@@ -67,7 +68,7 @@ def _before_flush(
                     continue
             if added == [Docstatus.SUBMITTED]:
                 obj.submitted_by = _actor_id_getter()
-                obj.submitted_on = datetime.now(UTC)
+                obj.submitted_on = _utc_now()
             if added == [Docstatus.CANCELLED]:
                 obj.cancelled_by = _actor_id_getter()
-                obj.cancelled_on = datetime.now(UTC)
+                obj.cancelled_on = _utc_now()
