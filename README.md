@@ -492,6 +492,12 @@ open on it, so not between a commit or rollback and the session's next statement
 `audit.is_enabled_for(session)` to check whether a specific session is currently
 audited.
 
+You can also set `audit.pg_audit_enabled = False` to disable auditing in the current
+context for transactions that begin afterwards. After you set it back to `True`, a
+transaction that is still open is audited again from the session's next flush or DML
+through `session.execute()`. Prefer `disable(session)`, which also covers a transaction
+that is already open.
+
 ## Enable Alembic Logger
 To see `pg_audit` messages while generating migrations, edit `alembic.ini`
 (`migrations/alembic.ini` with Flask-Migrate). Append `pg_audit` to the existing
