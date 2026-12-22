@@ -7,6 +7,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
+from flask_postgresql_audit.core import _is_dml_statement
 from tests.app import Article, audit, db
 from tests.test_core import audit_getters, cleanup_audited_row  # noqa: F401
 
@@ -114,8 +115,59 @@ class TestDisable:
             session.commit()
         assert actors(row_id) == []
 
+    def test_direct_writes_on_a_bound_connection(self, row_id):
+        insert = sa.insert(Article.__table__)
+        with db.engine.connect() as connection, Session(bind=connection) as session:
+            with audit.disable(session):
+                connection.execute(insert.values(id=row_id, name="a"))
+            rename(session, row_id, "b")
+            session.commit()
+            connection.commit()
+        assert actors(row_id) == ["test_actor"]
+
 
 class TestExplicitBind:
+    @pytest.mark.parametrize("use_connection", [True, False])
+    def test_get_bind_without_a_bind_parameter(self, row_id, use_connection):
+        with db.engine.connect() as connection:
+
+            class RoutingSession(Session):
+                def get_bind(self, mapper=None, clause=None):  # ty: ignore[incompatible-method-override]
+                    return connection if use_connection else db.engine
+
+            audit._verified_binds.clear()
+            with RoutingSession() as session:
+                session.add(Article(id=row_id, name="a"))
+                session.commit()
+                rename(session, row_id, "b")
+                session.commit()
+            connection.commit()
+        assert actors(row_id) == ["test_actor"] * 2
+
+    def test_mapper_bound_to_a_connection_of_the_default_bind(self, row_id):
+        with (
+            db.engine.connect() as connection,
+            Session(db.engine, binds={Article: connection}) as session,
+        ):
+            session.add(Article(id=row_id, name="a"))
+            session.commit()
+            connection.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    @pytest.mark.parametrize("already_used", [True, False])
+    def test_connection_of_an_engine_with_other_options(self, row_id, already_used):
+        engine = db.engine.execution_options(isolation_level="SERIALIZABLE")
+        with engine.connect() as connection, Session(db.engine) as session:
+            if already_used:
+                assert session.get(Article, row_id) is None
+            session.execute(
+                sa.insert(Article).values(id=row_id, name="a"),
+                bind_arguments={"bind": connection},
+            )
+            session.commit()
+            connection.commit()
+        assert actors(row_id) == ["test_actor"]
+
     def test_connection_bind_argument_keeps_attribution(self, row_id):
         with db.engine.connect() as connection, Session(db.engine) as session:
             bind_arguments = {"bind": connection}
@@ -210,6 +262,20 @@ class TestNestedDml:
             session.scalars(sa.select(Article).from_statement(statement)).all()
             session.commit()
         assert actors(row_id) == ["test_actor"]
+
+    def test_shared_ctes_are_visited_once(self):
+        stage = sa.select(Article.id).cte("stage_0")
+        for number in range(1, 30):
+            previous = stage
+            stage = (
+                sa.select(previous.c.id)
+                .where(
+                    previous.c.id
+                    > sa.select(sa.func.min(previous.c.id)).scalar_subquery()
+                )
+                .cte(f"stage_{number}")
+            )
+        assert not _is_dml_statement(sa.select(stage))
 
     def test_statement_that_is_not_a_clause(self):
         with Session(db.engine) as session:

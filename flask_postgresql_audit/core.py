@@ -23,7 +23,7 @@ from sqlalchemy.exc import (
 )
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm.interfaces import MANYTOMANY, ONETOMANY
-from sqlalchemy.sql import sqltypes, visitors
+from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql.elements import ClauseElement, TextClause
 from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.util import OrderedSet, WeakSequence
@@ -480,10 +480,23 @@ def is_object_modified(obj: object):
 
 
 def _is_same_bind(
-    first: sa.Connection | sa.Engine, second: sa.Connection | sa.Engine
+    bind: sa.Connection | sa.Engine, transaction_bind: sa.Connection | sa.Engine
 ) -> bool:
-    """Compare binds, treating a connection like the engine it belongs to."""
-    return first.engine is second.engine
+    """Return whether a write on ``bind`` belongs to a row on ``transaction_bind``."""
+    if isinstance(bind, sa.Connection):
+        # Engine.execution_options() returns another engine with the same pool.
+        return bind.engine.pool is transaction_bind.engine.pool
+    return bind is transaction_bind or bind is transaction_bind.engine
+
+
+def _open_connections(session: orm.Session) -> t.Collection[sa.Connection]:
+    """Return the connections that the session's transaction uses, opening none."""
+    transaction = session.get_transaction()
+    if transaction is None:
+        return ()
+    if hasattr(transaction, "connections"):  # since SQLAlchemy 2.1.7
+        return transaction.connections
+    return {entry[0] for entry in transaction._connections.values()}
 
 
 def _resolve_session(
@@ -751,8 +764,25 @@ def _is_dml_statement(statement: t.Any) -> bool:
             and isinstance(element.element, TextClause)
             and _is_dml_text(element.element)
         )
-        for element in visitors.iterate(statement)
+        for element in _iterate_elements(statement)
     )
+
+
+def _iterate_elements(statement: ClauseElement) -> t.Iterator[t.Any]:
+    """Visit each element once.
+
+    ``visitors.iterate()`` visits a CTE again for every select that reads from it,
+    which takes exponential time for a chain of them.
+    """
+    # Keeping the elements also prevents their ids from being reused.
+    seen: dict[int, t.Any] = {}
+    pending: list[t.Any] = [statement]
+    while pending:
+        element = pending.pop()
+        if id(element) not in seen:
+            seen[id(element)] = element
+            yield element
+            pending.extend(element.get_children())
 
 
 def _is_dml_text(statement: TextClause) -> bool:
@@ -1030,10 +1060,19 @@ class PostgreSQLAudit:
         except UnboundExecutionError:
             return None
 
+    def _transaction_bind_arguments(
+        self, session: orm.Session, used_connection: sa.Connection | None
+    ) -> dict[str, t.Any]:
+        arguments: dict[str, t.Any] = {"mapper": self.Transaction}
+        # Only if needed, because a get_bind() override may not accept "bind".
+        if used_connection not in (None, self._transaction_bind(session)):
+            arguments["bind"] = used_connection
+        return arguments
+
     def _check_transaction_column_type(
         self,
         session: orm.Session,
-        statement_bind: sa.Connection | sa.Engine | None = None,
+        used_connection: sa.Connection | None = None,
     ) -> bool:
         bind = self._transaction_bind(session)
         if bind is None:
@@ -1049,7 +1088,7 @@ class PostgreSQLAudit:
             self._non_postgres_binds.add(bind)
             return False
         connection = session.connection(
-            bind_arguments={"bind": statement_bind, "mapper": self.Transaction}
+            bind_arguments=self._transaction_bind_arguments(session, used_connection)
         )
         raw_version = connection.execute(sa.text("SHOW server_version_num")).scalar()
         self._validate_server_version(raw_version)
@@ -1148,12 +1187,7 @@ class PostgreSQLAudit:
                     connections.append(connection)
 
     def _disable_open_connections(self, session: orm.Session) -> None:
-        transaction = session.get_transaction()
-        if transaction is None:
-            return
-        # SQLAlchemy has no public way to list the connections in use. Asking for
-        # one by bind would open it, and fails without a default bind.
-        for connection in {entry[0] for entry in transaction._connections.values()}:
+        for connection in _open_connections(session):
             self._disable_connection(connection, session)
 
     def _enable_connections(self, connections: list[sa.Connection]) -> None:
@@ -1193,6 +1227,9 @@ class PostgreSQLAudit:
             token = _pg_audit_disabled_sessions.set(disabled)
         disabled.counts[actual_session] = disabled.counts.get(actual_session, 0) + 1
         try:
+            if isinstance(actual_session.bind, sa.Connection):
+                # Cover statements that are executed on this connection directly.
+                actual_session.connection()
             # after_begin covers connections the session starts using later.
             self._disable_open_connections(actual_session)
             yield
@@ -1246,8 +1283,6 @@ class PostgreSQLAudit:
             return
         if not _is_same_bind(statement_bind, transaction_bind):
             return
-        # The session can use only one connection per engine, so a connection given
-        # for the statement must be used for the transaction row too.
         self._insert_transaction(session, statement_bind)
 
     def receive_before_flush(self, session: orm.Session, flush_context, instances):
@@ -1263,7 +1298,7 @@ class PostgreSQLAudit:
             except UnboundExecutionError:
                 continue
             if _is_same_bind(object_bind, transaction_bind):
-                self.insert_transaction(session)
+                self._insert_transaction(session, object_bind)
                 return
 
     def receive_after_begin(self, session: orm.Session, transaction, connection):
@@ -1284,11 +1319,14 @@ class PostgreSQLAudit:
     def _insert_transaction(
         self,
         session: orm.Session,
-        statement_bind: sa.Connection | sa.Engine | None = None,
+        write_bind: sa.Connection | sa.Engine | None = None,
     ) -> None:
+        # The session can use only one connection per engine, so if the write uses a
+        # given connection, the transaction row must use it too.
+        used_connection = write_bind if isinstance(write_bind, sa.Connection) else None
         if self._is_enabled_for_session(
             session
-        ) and self._check_transaction_column_type(session, statement_bind):
+        ) and self._check_transaction_column_type(session, used_connection):
             values = {
                 "client_addr": _normalize_client_addr(self.get_client_addr()),
                 "actor_id": self.get_actor_id(),
@@ -1304,10 +1342,9 @@ class PostgreSQLAudit:
                 )
                 execute = partial(
                     session.execute,
-                    bind_arguments={
-                        "bind": statement_bind,
-                        "mapper": self.Transaction,
-                    },
+                    bind_arguments=self._transaction_bind_arguments(
+                        session, used_connection
+                    ),
                     # The trigger functions name the audit schema explicitly, so the
                     # audit tables must not follow a schema_translate_map.
                     execution_options={"schema_translate_map": {None: None}},
