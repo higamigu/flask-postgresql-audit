@@ -1,9 +1,14 @@
 """Reordering composite row_key values written before 1.3.0."""
 
 import contextlib
+import json
+import threading
+import time
 from collections.abc import Generator
 
 import pytest
+import sqlalchemy as sa
+from alembic import command
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy.exc import DBAPIError
@@ -192,6 +197,21 @@ class TestReorderOperation:
             with pytest.raises(DBAPIError, match="does not exist"):
                 reorder(project)
 
+    def test_offline_sql_of_a_manual_call(self, tmp_path):
+        with membership_project(tmp_path / "m") as project:
+            replace_key_function(project, "position")
+            write(project, "eu", 1)
+            path = project.directory / "versions" / "2_manual.py"
+            path.write_text(
+                "from alembic import op\n"
+                "import flask_postgresql_audit.alembic\n"
+                "revision, down_revision = '2', '1'\n"
+                "def upgrade():\n"
+                "    op.reorder_pga_row_keys('membership', schema='public')\n"
+            )
+            project.apply_offline(command.upgrade, "1:2")
+            assert row_keys(project) == [["1", "eu"]] * 3
+
     def test_names_with_colons_are_not_bind_parameters(self, tmp_path):
         with membership_project(tmp_path / "m") as project:
             project.execute('ALTER TABLE membership RENAME TO "a\\:b"')
@@ -205,3 +225,156 @@ class TestReorderOperation:
                 "membership",
                 order="attnum",  # ty: ignore[invalid-argument-type]
             )
+
+
+class TestGeneratedMigration:
+    @pytest.mark.parametrize("audit_schema", [None, "Audit Log"])
+    def test_upgrade_and_downgrade_reorder_all_rows(self, tmp_path, audit_schema):
+        with membership_project(
+            tmp_path / "m", audit_schema=audit_schema, exclude=("zone", "account")
+        ) as project:
+            replace_key_function(project, "position")
+            write(project, "eu", 1)
+
+            source = project.revision("2")
+            upgrade, _, downgrade = source.partition("def downgrade")
+            for part, order in ((upgrade, "name"), (downgrade, "position")):
+                assert part.count("op.reorder_pga_row_keys(") == 1
+                assert part.count(f"order={order!r}") == 1
+                assert part.index("op.reorder_pga_row_keys(") < part.index(
+                    "op.replace_entity("
+                )
+
+            project.upgrade()
+            write(project, "us", 2)
+            new_order = [["1", "eu"]] * 3 + [["2", "us"]] * 3
+            assert row_keys(project) == new_order
+            project.check()
+
+            project.downgrade("1")
+            old_order = [["eu", "1"]] * 3 + [["us", "2"]] * 3
+            assert row_keys(project) == old_order
+
+            project.upgrade()
+            assert row_keys(project) == new_order
+
+    def test_offline_sql_can_be_applied(self, tmp_path):
+        with membership_project(tmp_path / "m") as project:
+            replace_key_function(project, "position")
+            write(project, "eu", 1)
+            project.revision("2")
+            project.apply_offline(command.upgrade, "1:2")
+            assert row_keys(project) == [["1", "eu"]] * 3
+            project.apply_offline(command.downgrade, "2:1")
+            assert row_keys(project) == [["eu", "1"]] * 3
+
+    def test_skips_a_database_that_already_uses_the_new_order(self, tmp_path):
+        with membership_project(tmp_path / "m", exclude=("zone", "account")) as project:
+            replace_key_function(project, "position")
+            project.revision("2")
+            replace_key_function(project, "name")
+            write(project, "eu", 1)
+            project.upgrade()
+            assert row_keys(project) == [["1", "eu"]] * 3
+
+    def test_nothing_is_generated_without_composite_keys(self, tmp_path):
+        with migration_project(tmp_path / "m") as project:
+
+            class Article(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "article"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            replace_key_function(project, "position")
+            source = project.revision("2")
+            assert "op.replace_entity(" in source
+            assert "reorder_pga_row_keys" not in source
+
+    def test_nothing_is_generated_for_a_current_database(self, tmp_path):
+        with membership_project(tmp_path / "m") as project:
+            project.check()
+
+    def test_requires_read_committed(self, tmp_path):
+        with membership_project(tmp_path / "m") as project:
+            replace_key_function(project, "position")
+            engine = project.db.engine.execution_options(
+                isolation_level="REPEATABLE READ"
+            )
+            with engine.connect() as connection:
+                operations = Operations(MigrationContext.configure(connection))
+                with pytest.raises(DBAPIError, match="READ COMMITTED"):
+                    operations.invoke(
+                        ReorderRowKeysOp("membership", with_function_change=True)
+                    )
+
+    def test_requires_a_transaction(self, tmp_path):
+        with membership_project(tmp_path / "m") as project:
+            engine = project.db.engine.execution_options(isolation_level="AUTOCOMMIT")
+            with engine.connect() as connection:
+                operations = Operations(MigrationContext.configure(connection))
+                with pytest.raises(DBAPIError, match="transaction block"):
+                    operations.invoke(
+                        ReorderRowKeysOp("membership", with_function_change=True)
+                    )
+
+    def test_concurrent_writes_end_up_in_the_new_order(self, tmp_path):
+        """Cover a write in progress before, and one started during the migration."""
+        with membership_project(tmp_path / "m") as project:
+            replace_key_function(project, "position")
+            project.revision("2")
+            insert = sa.text("INSERT INTO membership VALUES ('eu', :account, 'x')")
+            engine = project.db.engine
+            app = project.app
+
+            def wait_for_lock(waiting: int) -> None:
+                deadline = time.monotonic() + 20
+                query = (
+                    "SELECT count(*) FROM pg_locks WHERE NOT granted "
+                    "AND relation = 'pga_activity'::regclass"
+                )
+                while project.scalars(query) != [waiting]:
+                    assert time.monotonic() < deadline, "no session waited"
+                    time.sleep(0.02)
+
+            errors: list[Exception] = []
+
+            def run(action) -> threading.Thread:
+                def target():
+                    try:
+                        with app.app_context():
+                            action()
+                    except Exception as exc:  # noqa: BLE001 - reported by the main thread
+                        errors.append(exc)
+
+                thread = threading.Thread(target=target)
+                thread.start()
+                return thread
+
+            with engine.connect() as before, engine.connect() as during:
+                # Both sessions have already used the old function.
+                before.execute(insert, {"account": 1})
+                before.commit()
+                during.execute(insert, {"account": 2})
+                during.commit()
+
+                before.execute(insert, {"account": 3})
+                migration = run(project.upgrade)
+                wait_for_lock(1)
+
+                def write_during():
+                    during.execute(insert, {"account": 4})
+                    during.commit()
+
+                writer = run(write_during)
+                wait_for_lock(2)
+                before.commit()
+                migration.join(20)
+                writer.join(20)
+
+            assert not errors
+            assert not migration.is_alive() and not writer.is_alive()
+            assert sorted(json.dumps(key) for key in row_keys(project)) == [
+                f'["{account}", "eu"]' for account in (1, 2, 3, 4)
+            ]

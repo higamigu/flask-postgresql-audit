@@ -4,6 +4,12 @@ Before 1.3.0, ``get_pk_values()`` ordered the values of a composite primary key 
 column position. Since then it orders them by column name, and ``fetch_activity()``
 looks them up in that order. ``op.reorder_pga_row_keys()`` converts existing rows in
 either direction.
+
+Autogenerate adds the operation to the migration that replaces the function. The table
+lock makes that safe while the application is writing: the triggers compute keys in the
+statement that inserts into ``pga_activity``, so each write either commits before the
+lock is granted, and is converted, or starts after the migration has committed, and uses
+the new function.
 """
 
 from __future__ import annotations
@@ -12,14 +18,24 @@ import typing as t
 
 import sqlalchemy as sa
 from alembic.autogenerate import renderers
-from alembic.operations import MigrateOperation, Operations
+from alembic.operations import MigrateOperation, Operations, ops
+from alembic_utils.reversible_op import (
+    ReplaceOp,
+    RevertOp,
+    render_replace_entity,
+    render_revert_entity,
+    replace_or_revert_entity,
+)
 
 from ..utils import quote_identifier, quote_sql_literal
 
 if t.TYPE_CHECKING:
     from alembic.autogenerate.api import AutogenContext
+    from alembic_utils.replaceable_entity import ReplaceableEntity
 
 Order = t.Literal["name", "position"]
+
+KEY_FUNCTION_SIGNATURE = "get_pk_values(relid oid, row_data jsonb)"
 
 # The SQL below must not contain percent signs: they are doubled in the SQL that
 # `alembic upgrade --sql` writes.
@@ -290,3 +306,95 @@ def render_reorder_row_keys(
         arguments.append("with_function_change=True")
     lines = "".join(f"    {argument},\n" for argument in arguments)
     return f"op.reorder_pga_row_keys(\n{lines})"
+
+
+class RowKeyFunctionOp(MigrateOperation):
+    """Mark an operation that replaces ``get_pk_values()`` and reorders the rows.
+
+    It is a single operation, so that nothing can be placed in between, and so that the
+    rows are reordered before the function is replaced in both directions.
+    """
+
+    reorder_ops: tuple[ReorderRowKeysOp, ...]
+
+
+class ReplaceRowKeyFunctionOp(ReplaceOp, RowKeyFunctionOp):
+    def __init__(
+        self, target: ReplaceableEntity, reorder_ops: t.Iterable[ReorderRowKeysOp]
+    ) -> None:
+        super().__init__(target)
+        self.reorder_ops = tuple(reorder_ops)
+
+    def reverse(self) -> RevertRowKeyFunctionOp:
+        return RevertRowKeyFunctionOp(
+            self.target, [op.reverse() for op in self.reorder_ops]
+        )
+
+
+class RevertRowKeyFunctionOp(RevertOp, RowKeyFunctionOp):
+    def __init__(
+        self, target: ReplaceableEntity, reorder_ops: t.Iterable[ReorderRowKeysOp]
+    ) -> None:
+        super().__init__(target)
+        self.reorder_ops = tuple(reorder_ops)
+
+
+@Operations.implementation_for(ReplaceRowKeyFunctionOp)
+def replace_row_key_function(
+    operations: Operations, operation: ReplaceRowKeyFunctionOp
+) -> None:
+    for reorder_op in operation.reorder_ops:
+        operations.invoke(reorder_op)
+    replace_or_revert_entity(operations, operation)
+
+
+@renderers.dispatch_for(ReplaceRowKeyFunctionOp)
+@renderers.dispatch_for(RevertRowKeyFunctionOp)
+def render_row_key_function(
+    autogen_context: AutogenContext,
+    op: ReplaceRowKeyFunctionOp | RevertRowKeyFunctionOp,
+) -> list[str]:
+    render = (
+        render_replace_entity
+        if isinstance(op, ReplaceRowKeyFunctionOp)
+        else render_revert_entity
+    )
+    return [
+        *(render_reorder_row_keys(autogen_context, item) for item in op.reorder_ops),
+        render(autogen_context, op),
+    ]
+
+
+def add_row_key_reordering(
+    connection: sa.Connection,
+    upgrade_ops: ops.UpgradeOps,
+    audit_schema: str,
+    tables: t.Iterable[tuple[str, sa.Table]],
+) -> None:
+    """Reorder existing keys when the migration replaces the function they came from."""
+    composite = sorted(
+        (schema, table.name) for schema, table in tables if len(table.primary_key) > 1
+    )
+    if not composite:
+        return
+    for position, op in enumerate(upgrade_ops.ops):
+        if (
+            type(op) is ReplaceOp
+            and op.target.schema == audit_schema
+            and op.target.signature == KEY_FUNCTION_SIGNATURE
+        ):
+            query = _USES_POSITION_ORDER.format(schema=":schema")
+            if connection.scalar(sa.text(query), {"schema": audit_schema}):
+                upgrade_ops.ops[position] = ReplaceRowKeyFunctionOp(
+                    op.target,
+                    [
+                        ReorderRowKeysOp(
+                            name,
+                            schema=schema,
+                            audit_schema=audit_schema,
+                            with_function_change=True,
+                        )
+                        for schema, name in composite
+                    ],
+                )
+            return
