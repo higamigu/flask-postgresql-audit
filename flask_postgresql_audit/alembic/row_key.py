@@ -14,6 +14,7 @@ the new function.
 
 from __future__ import annotations
 
+import logging
 import typing as t
 
 import sqlalchemy as sa
@@ -32,6 +33,8 @@ from ..utils import quote_identifier, quote_sql_literal
 if t.TYPE_CHECKING:
     from alembic.autogenerate.api import AutogenContext
     from alembic_utils.replaceable_entity import ReplaceableEntity
+
+logger = logging.getLogger("pg_audit.row_key")
 
 Order = t.Literal["name", "position"]
 
@@ -69,8 +72,6 @@ _CHECK_TABLE = """
 """
 
 _CHECK_UNDECIDED = """
-    SELECT count(*) INTO undecided FROM ({keys}) AS keys
-    WHERE keys.in_source = keys.in_wanted AND keys.new_key <> keys.row_key;
     IF undecided > 0 THEN
         RAISE EXCEPTION USING
             MESSAGE = 'cannot tell the current row_key order of ' || undecided
@@ -118,13 +119,18 @@ _KEYS = """
       END{bounds}
 """
 
+# Tells the client how many rows were left alone, since a DO block returns nothing.
+_UNMATCHED_SETTING = "flask_pga.unmatched_row_keys"
+
 _REORDER = """DO $pga_row_key$
 DECLARE
     target regclass := to_regclass({regclass});
     source text[];
     wanted text[];
     undecided bigint;
-BEGIN{check_target}
+    unmatched bigint;
+BEGIN
+    PERFORM set_config({unmatched_setting}, '0', false);{check_target}
     SELECT array_agg(a.attname ORDER BY a.{source_column}),
            array_agg(a.attname ORDER BY a.{wanted_column})
     INTO source, wanted
@@ -132,17 +138,40 @@ BEGIN{check_target}
     JOIN pg_catalog.pg_attribute AS a
       ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
     WHERE i.indrelid = target AND i.indisprimary;
-    IF source IS NULL OR source = wanted THEN
+    IF source IS NULL{skip_same_order} THEN
         RETURN;
     END IF;
+
+    WITH keys AS MATERIALIZED ({keys}),
+    reordered AS (
+        UPDATE {activity} AS activity SET row_key = keys.new_key
+        FROM keys
+        WHERE activity.id = keys.id
+          AND keys.new_key <> keys.row_key
+          AND keys.in_source
+    )
+    SELECT
+        count(*) FILTER (WHERE in_source AND in_wanted AND new_key <> row_key),
+        count(*) FILTER (WHERE NOT in_source AND NOT in_wanted)
+    INTO undecided, unmatched
+    FROM keys;
 {check_undecided}
-    UPDATE {activity} AS activity SET row_key = keys.new_key
-    FROM ({keys}) AS keys
-    WHERE activity.id = keys.id
-      AND keys.new_key <> keys.row_key
-      AND (keys.in_source OR NOT keys.in_wanted);
+    IF unmatched > 0 THEN
+        PERFORM set_config({unmatched_setting}, unmatched::text, false);
+        RAISE WARNING USING
+            MESSAGE = 'left the row_key of ' || unmatched || ' rows of ' || {regclass}
+                || ' unchanged, because their recorded key values match neither order';
+    END IF;
 END
 $pga_row_key$"""
+
+
+def _literal(value: str) -> str:
+    """Quote a string without using percent signs, see above."""
+    literal = quote_sql_literal(value)
+    if "%" in literal:
+        return "(" + literal.replace("%", "' || chr(37) || '") + ")"
+    return literal
 
 
 @Operations.register_operation("reorder_pga_row_keys")
@@ -193,7 +222,9 @@ class ReorderRowKeysOp(MigrateOperation):
         ``old_data`` and ``changed_data``, and are left alone. This is not possible if
         the key columns are excluded from auditing or were renamed. Such rows raise an
         error, unless ``min_id`` or ``max_id`` (``pga_activity.id``, inclusive) limits
-        the operation to rows that are known to need reordering.
+        the operation to rows that are known to need reordering, or
+        ``with_function_change`` is set. Rows whose recorded values match neither order
+        are never changed, and a warning with their number is logged.
 
         :param schema: schema of the audited table, by default ``current_schema()``.
         :param audit_schema: schema of ``pga_activity``, by default the one found
@@ -201,7 +232,8 @@ class ReorderRowKeysOp(MigrateOperation):
         :param with_function_change: used by generated migrations, directly before
             ``get_pk_values()`` is replaced. Blocks writes to audited tables until the
             transaction ends, and does nothing if the installed function already uses
-            the requested order.
+            the requested order. Otherwise, rows whose order cannot be recognized are
+            assumed to have the order of the installed function.
         """
         operations.invoke(
             cls(
@@ -221,15 +253,15 @@ class ReorderRowKeysOp(MigrateOperation):
         function_schema = "current_schema()"
         if self.audit_schema:
             activity = f"{quote_identifier(self.audit_schema, schema=True)}.{activity}"
-            function_schema = quote_sql_literal(self.audit_schema)
+            function_schema = _literal(self.audit_schema)
         # Quoted unconditionally, because to_regclass() folds unquoted names.
         quoted = [
             '"' + name.replace('"', '""') + '"'
             for name in (self.schema, self.table_name)
             if name
         ]
-        label = quote_sql_literal(".".join(quoted))
-        schema = quote_sql_literal(self.schema) if self.schema else "current_schema()"
+        label = _literal(".".join(quoted))
+        schema = _literal(self.schema) if self.schema else "current_schema()"
         bounds = "".join(
             f"\n      AND activity.id {operator} {int(bound)}"
             for operator, bound in ((">=", self.min_id), ("<=", self.max_id))
@@ -238,7 +270,7 @@ class ReorderRowKeysOp(MigrateOperation):
         keys = _KEYS.format(
             activity=activity,
             schema=schema,
-            table=quote_sql_literal(self.table_name),
+            table=_literal(self.table_name),
             bounds=bounds,
         )
         if self.with_function_change:
@@ -250,14 +282,17 @@ class ReorderRowKeysOp(MigrateOperation):
             check_target = _CHECK_TABLE.format(table_label=label)
         check_undecided = ""
         if not (self.with_function_change or bounds):
-            check_undecided = _CHECK_UNDECIDED.format(keys=keys, table_label=label)
+            check_undecided = _CHECK_UNDECIDED.format(table_label=label)
         columns = ("attnum", "attname")
         source, wanted = columns if self.order == "name" else reversed(columns)
         reorder = _REORDER.format(
             regclass=label,
+            unmatched_setting=quote_sql_literal(_UNMATCHED_SETTING),
             check_target=check_target,
             source_column=source,
             wanted_column=wanted,
+            # Without the lock there is time to look for rows that match neither order.
+            skip_same_order=" OR source = wanted" if self.with_function_change else "",
             check_undecided=check_undecided,
             activity=activity,
             keys=keys,
@@ -289,6 +324,20 @@ def reorder_row_keys(operations: Operations, operation: ReorderRowKeysOp) -> Non
     for statement in operation.statements:
         # Keep names that contain a colon from being read as bind parameters.
         operations.execute(sa.text(statement.replace(":", "\\:")))
+    context = operations.get_context()
+    if context.as_sql or context.connection is None:
+        return
+    # Drivers do not show the warning of the server.
+    unmatched = context.connection.scalar(
+        sa.select(sa.func.current_setting(_UNMATCHED_SETTING))
+    )
+    if unmatched != "0":
+        logger.warning(
+            "Left the row_key of %s rows of %s unchanged, because their recorded key "
+            "values match neither order",
+            unmatched,
+            operation.table_name,
+        )
 
 
 @renderers.dispatch_for(ReorderRowKeysOp)
@@ -385,16 +434,21 @@ def add_row_key_reordering(
         ):
             query = _USES_POSITION_ORDER.format(schema=":schema")
             if connection.scalar(sa.text(query), {"schema": audit_schema}):
-                upgrade_ops.ops[position] = ReplaceRowKeyFunctionOp(
-                    op.target,
-                    [
-                        ReorderRowKeysOp(
-                            name,
-                            schema=schema,
-                            audit_schema=audit_schema,
-                            with_function_change=True,
-                        )
-                        for schema, name in composite
-                    ],
+                # Last, because locking pga_activity before pga_transaction can deadlock
+                # with writes. reorder_migration_ops does this for downgrades too.
+                del upgrade_ops.ops[position]
+                upgrade_ops.ops.append(
+                    ReplaceRowKeyFunctionOp(
+                        op.target,
+                        [
+                            ReorderRowKeysOp(
+                                name,
+                                schema=schema,
+                                audit_schema=audit_schema,
+                                with_function_change=True,
+                            )
+                            for schema, name in composite
+                        ],
+                    )
                 )
             return
