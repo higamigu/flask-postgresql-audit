@@ -665,12 +665,12 @@ new rows. It converts existing rows only if the migration contains
 `init_app()` checks `server_version_num` and raises `ImproperlyConfigured` when
 the server is older than PostgreSQL 14. The first audited write also raises
 `ImproperlyConfigured` with upgrade guidance when
-`pga_transaction.native_transaction_id` is not `xid8`. The first-write check is
-skipped while Alembic is running; the `init_app()` version check is not gated by
-Alembic and is skipped only when the database cannot be reached (a warning is
-logged). `init_app()` opens a database connection even when `default_schema=` is
-given, so startup can wait for libpq's connect timeout if the database host is
-unreachable.
+`pga_transaction.native_transaction_id` is not `xid8`. While Alembic is running,
+`Session` writes skip the transaction row instead if the table is missing or not
+migrated yet. The `init_app()` version check also runs under Alembic, and is
+skipped only when the database cannot be reached (a warning is logged).
+`init_app()` opens a database connection even when `default_schema=` is given, so
+startup can wait for libpq's connect timeout if the database host is unreachable.
 
 `jsonb_subtract_verbose` is evaluated by truthiness and
 only affects the `jsonb_subtract()` and `jsonb_diff()` query helpers; stored

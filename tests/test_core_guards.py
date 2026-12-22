@@ -219,12 +219,28 @@ class TestTransactionColumnGuard:
         assert len(audit._warned_missing_binds) == 1
         assert len(audit._non_postgres_binds) == 0
 
-    def test_skipped_while_alembic_context_active(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("type_name", "expected"), [(None, False), ("bigint", False), ("xid8", True)]
+    )
+    def test_only_uses_a_current_table_while_alembic_is_running(
+        self, monkeypatch, caplog, type_name, expected
+    ):
         monkeypatch.setattr(core, "_is_alembic_context_active", lambda: True)
+        monkeypatch.setattr(core.logger, "disabled", False)
         audit = self._audit(monkeypatch)
-        audit._check_transaction_column_type(
-            SimpleNamespace(get_bind=lambda **kw: object())
-        )
+        session = self._session(type_name, version="130000")
+        with caplog.at_level(logging.WARNING, logger="flask_postgresql_audit.core"):
+            assert audit._check_transaction_column_type(session) is expected
+        assert caplog.text == ""
+        assert len(audit._verified_binds) == 0
+
+    def test_ignores_an_earlier_result_while_alembic_is_running(self, monkeypatch):
+        audit = self._audit(monkeypatch)
+        session = self._session(None)
+        audit._verified_binds.add(session.get_bind())
+        assert audit._check_transaction_column_type(session) is True
+        monkeypatch.setattr(core, "_is_alembic_context_active", lambda: True)
+        assert audit._check_transaction_column_type(session) is False
 
     def test_alembic_context_detection_uses_active_proxy(self):
         from alembic.config import Config
