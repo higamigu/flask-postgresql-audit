@@ -1559,6 +1559,11 @@ class PostgreSQLAudit:
         """
         if not getattr(connection.connection, "autocommit", False):
             return False
+        # An explicit BEGIN opens a transaction on such a connection as well. The
+        # status is 0 without one, in both psycopg and psycopg2.
+        info = getattr(connection.connection.dbapi_connection, "info", None)
+        if getattr(info, "transaction_status", 0):
+            return False
         # Engines made by execution_options() share the pool of their parent.
         pool = connection.engine.pool
         if pool not in self._warned_autocommit_pools:

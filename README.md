@@ -359,7 +359,7 @@ made:
 | `Session` flushes, and DML through `session.execute()` | Set from the getters |
 | `session.bulk_save_objects()`, `session.bulk_insert_mappings()` and `session.bulk_update_mappings()` | `NULL` (placeholder row) |
 | `session.connection().execute()`, Core connections, other database clients, or statements the listener does not recognize as DML | `NULL` (placeholder row) |
-| Any write on a connection in `AUTOCOMMIT` mode | `NULL` (placeholder row) |
+| Any write on a connection in `AUTOCOMMIT` mode, unless you send `BEGIN` yourself | `NULL` (placeholder row) |
 
 For bulk writes that need an actor, use
 `session.execute(insert(Model), [...])` instead of the legacy `bulk_*` methods.
