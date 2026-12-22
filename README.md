@@ -634,9 +634,10 @@ cannot write until `native_transaction_id` has been changed from `bigint` to
 
 ### Rolling back from 1.3.0
 
-Downgrade the migration first, using the version that generated it or a later one, and
-then roll back the package. If you are returning to a version before 1.2.0, stop all
-writes **before downgrading** and keep them stopped until both steps are done.
+Downgrade the migration first, and then roll back the package. Downgrade with the version
+that generated the migration or a later one, and with 1.3.1 or later if the migration
+contains `op.reorder_pga_row_keys()`. If you are returning to a version before 1.2.0, stop
+all writes **before downgrading** and keep them stopped until both steps are done.
 
 **Duplicate transaction IDs.** The downgrade restores a constraint on
 `pga_transaction.native_transaction_id` and can fail if duplicates exist, which
@@ -750,15 +751,18 @@ downgrade. For each audited table with a composite primary key, they contain an
 Not every row can be converted safely:
 
 -   Rows whose recorded key values match neither order are left alone, and a warning with
-    their number is logged. This happens if the primary key was changed to other columns,
+    their number is logged by Alembic. This happens if the primary key was changed to other columns,
     or if recorded values were edited.
--   The old order is taken from the current column positions. If a key column was dropped
-    and added again, rows from before that are left alone too. If the positions now match
-    the name order, only a call without `with_function_change=True` warns about them.
+-   The old order is taken from the current column positions, which change if a key column
+    is dropped and added again. Rows from before that are left alone too, if their key
+    values are recorded. If the positions now match the name order, only a call without
+    `with_function_change=True` warns about them.
 -   Rows without recorded key values, because the key columns are excluded from auditing
-    or were renamed, are assumed to have the old order. This is wrong if you rolled back
-    from 1.3.0 before and left rows in the new order. In that case, remove the calls and
-    convert only the other rows, by passing `min_id` and `max_id` as described below.
+    or were renamed, are assumed to have the old order that the current column positions
+    give. This is wrong if a key column was dropped and added again since, or if you rolled
+    back from 1.3.0 before and left rows in the new order. In these cases, remove the calls
+    and convert only the rows that need it, by passing `min_id` and `max_id` as described
+    below.
 
 #### Converting rows later
 
