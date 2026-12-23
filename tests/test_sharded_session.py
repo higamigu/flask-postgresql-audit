@@ -163,3 +163,34 @@ def test_named_shard_records_the_actor(shards, insert, named_by):
         session.execute(statement, **arguments)
         assert recorded_actors(shards["b"]) == ["test_actor"]
         assert recorded_actors(shards["a"]) == []
+
+
+def test_core_dml_ignores_an_identity_token(shards):
+    """SQLAlchemy uses it only for ORM DML, so the write goes to the other shard."""
+    transactions = audit.Transaction.__table__
+    with sharded_session(shards) as session:
+        session.execute(
+            sa.update(Article.__table__).values(name="Sharded"),
+            execution_options={"identity_token": "b"},
+        )
+        assert (
+            shards["b"].scalar(
+                sa.select(transactions.c.id).where(
+                    transactions.c.native_transaction_id == sa.func.pg_current_xact_id()
+                )
+            )
+            is None
+        )
+
+
+def test_orm_update_with_an_identity_token_records_the_actor(shards):
+    row = {"id": 880001, "name": "Sharded"}
+    shards["b"].execute(sa.insert(Article.__table__).values(**row))
+    with sharded_session(shards) as session:
+        session.execute(
+            sa.update(Article)
+            .where(Article.id == row["id"])
+            .values(name="Changed")
+            .execution_options(identity_token="b", synchronize_session=False)
+        )
+        assert recorded_actors(shards["b"]) == ["test_actor"] * 2
