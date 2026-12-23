@@ -11,7 +11,12 @@ import sqlalchemy as sa
 from flask_sqlalchemy.session import Session as FlaskSession
 from sqlalchemy import event
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.exc import DataError, InternalError, ProgrammingError
+from sqlalchemy.exc import (
+    DataError,
+    IntegrityError,
+    InternalError,
+    ProgrammingError,
+)
 from sqlalchemy.ext.horizontal_shard import ShardedSession
 from sqlalchemy.orm import Session, mapped_column
 
@@ -486,7 +491,7 @@ class TestWritesWithAnActor:
             rename_directly(session, row_id, "d")
         assert actors(row_id) == ["test_actor"] * 2
 
-    @pytest.mark.parametrize("how", ["rollback", "close"])
+    @pytest.mark.parametrize("how", ["rollback", "close", "failed flush"])
     def test_other_session_that_ends_on_the_connection(self, row_id, how):
         """The savepoint of its whole transaction is rolled back."""
         with (
@@ -497,9 +502,54 @@ class TestWritesWithAnActor:
             insert_directly(session, row_id)
             other.execute(sa.text("SELECT 1"))
             with audit.disable(session):
-                getattr(other, how)()
+                if how == "failed flush":
+                    other.add(Article(id=row_id, name="duplicate"))
+                    with pytest.raises(IntegrityError):
+                        other.flush()
+                else:
+                    getattr(other, how)()
                 self.write_with_the_driver(connection, row_id)
             rename_directly(session, row_id, "d")
+        assert actors(row_id) == ["test_actor"] * 2
+
+    @pytest.mark.parametrize("lost", ["by the server", "by the driver"])
+    def test_other_session_that_ends_on_a_lost_connection(self, lost):
+        """Closing a session does not need the database."""
+        with db.engine.connect() as connection:
+            session, other = Session(connection), Session(connection)
+            session.execute(sa.text("SELECT 1"))
+            other.execute(sa.text("SELECT 1"))
+            pid = connection.scalar(sa.text("SELECT pg_backend_pid()"))
+            with audit.disable(session):
+                if lost == "by the server":
+                    with db.engine.connect() as admin:
+                        admin.execute(sa.select(sa.func.pg_terminate_backend(pid)))
+                else:
+                    dbapi_connection = connection.connection.dbapi_connection
+                    assert dbapi_connection is not None
+                    dbapi_connection.close()
+                other.close()
+            connection.invalidate()
+
+    def test_other_session_that_ends_in_a_savepoint_that_has_ended(self, row_id):
+        """SQLAlchemy accepts no statement before the end of the with block."""
+        with (
+            db.engine.begin() as connection,
+            Session(connection) as session,
+            Session(connection) as other,
+        ):
+            insert_directly(session, row_id)
+            with audit.disable(session):
+                other.execute(sa.text("SELECT 1"))
+                with connection.begin_nested() as savepoint:
+                    savepoint.rollback()
+                    other.close()
+                connection.execute(
+                    sa.update(Article.__table__)
+                    .where(Article.id == row_id)
+                    .values(name="b")
+                )
+            rename_directly(session, row_id, "c")
         assert actors(row_id) == ["test_actor"] * 2
 
     def test_block_that_begins_in_a_failed_transaction(self, row_id):

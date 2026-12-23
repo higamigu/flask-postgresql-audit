@@ -403,8 +403,8 @@ it or select it explicitly.
     `PostgreSQLAudit` whose tables exist in the database is used if those of this one do not,
     and for a `Session` that you create yourself, which does not belong to a `db`.
 -   If several sessions share a connection, a write with `session.connection().execute()`
-    gets the actor of the session that has last begun a transaction, flushed, or written
-    with `session.execute()` there.
+    gets the actor of the session that has last begun a transaction, flushed, written with
+    `session.execute()`, or been passed to `audit.insert_transaction()` there.
 -   If `pga_transaction` is missing on the PostgreSQL bind, Session writes log one
     warning and do not send the actor.
 -   Audit statements ignore a `schema_translate_map`. Tenant
@@ -562,7 +562,9 @@ sessions remain audited, unless they share a connection with it, as in
 returns `True` for such a session. This covers every PostgreSQL connection the session uses,
 also with several binds. Statements that you execute directly on a connection are
 covered only while the session has a transaction open on it, so not between a commit or
-rollback and the session's next statement.
+rollback and the session's next statement. If the transaction of a shared connection ends
+inside the block, statements that you execute with a cursor of the driver are recorded until
+SQLAlchemy executes the next write there.
 
 `audit.pg_audit_enabled` is a context-wide property and reports `False` while any
 `disable()` block is active in the current context; use

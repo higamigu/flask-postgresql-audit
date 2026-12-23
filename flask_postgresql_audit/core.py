@@ -18,6 +18,7 @@ from sqlalchemy.dialects.postgresql import JSONB, TSTZRANGE
 from sqlalchemy.exc import (
     DBAPIError,
     InternalError,
+    InvalidRequestError,
     PendingRollbackError,
     SQLAlchemyError,
     UnboundExecutionError,
@@ -1908,34 +1909,39 @@ class PostgreSQLAudit:
         # The flush that failed.
         self._flush_values.pop(session, None)
         if not (session.in_transaction() and session.is_active):
-            return
-        if not self._is_enabled_for_session(session):
+            self._keep_disabled(session)
+        elif not self._is_enabled_for_session(session):
             self._disable_open_connections(session)
         else:
-            connections = _open_connections(session)
-            # Another session may be in a disable() block on the same connection.
-            held = self._held_connections()
-            self._disable_connections([c for c in connections if c in held], None)
-            self._restore_connections(connections)
+            self._keep_disabled(session)
+            self._restore_connections(_open_connections(session))
 
     def receive_after_transaction_end(self, session: orm.Session, transaction):
-        """Keep a connection switched off that another session still uses.
+        if transaction.parent is None:
+            self._keep_disabled(session)
 
-        A session can join the transaction of a connection with a savepoint. Rolling that
-        back restores the setting from before the savepoint.
+    def _keep_disabled(self, session: orm.Session) -> None:
+        """Repeat the setting where a session may have undone it for another one.
+
+        They can share a connection of which one is in a ``disable()`` block. Rolling back
+        a savepoint, also the one with which a session joins the transaction of the
+        connection, restores the setting from before it.
         """
-        if transaction.parent is not None:
-            return
-        self._disable_connections(
-            [
-                connection
-                for connection in self._held_connections()
-                if session in self._connection_sessions.get(connection, ())
-                and not connection.closed
-                and connection.in_transaction()
-            ],
-            None,
-        )
+        for connection in self._held_connections():
+            if (
+                session not in self._connection_sessions.get(connection, ())
+                or connection.closed
+                or not connection.in_transaction()
+            ):
+                continue
+            transaction = connection.get_transaction()
+            try:
+                self._disable_connection(connection)
+            except (DBAPIError, InvalidRequestError):
+                # The connection may be lost, and ending a session must not fail for
+                # that. If it can be used again, the next write repeats the setting.
+                if transaction is not None:
+                    self._unsynced_transactions.add(transaction)
 
     def _follow_connections(self, session: orm.Session) -> None:
         for connection in _open_connections(session):
