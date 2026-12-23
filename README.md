@@ -356,19 +356,19 @@ made:
 
 | Write | `actor_id` and `client_addr` |
 | ----- | ---------------------------- |
-| Core or textual DML through a `ShardedSession` without a mapper or shard ID in the bind arguments | No actor supplied by the listener (see below) |
+| Core or textual DML through a `ShardedSession` that names no shard | `NULL` (placeholder row), see below |
 | Other `Session` flushes and DML through `session.execute()` | Set from the getters |
 | `session.bulk_save_objects()`, `session.bulk_insert_mappings()` and `session.bulk_update_mappings()` | `NULL` (placeholder row) |
 | `session.connection().execute()`, Core connections, other database clients, or statements the listener does not recognize as DML | `NULL` (placeholder row) |
 | Any write on a connection in `AUTOCOMMIT` mode, unless you send `BEGIN` yourself | `NULL` (placeholder row) |
 
-A mapperless statement may be routed to several shards. Before routing,
-the listener cannot choose a single transaction to attribute. Each shard's
-trigger uses the transaction row already present there or creates a placeholder
-with a null actor and client address. Do not rely on these writes alone to
-record an actor. For a write to one known shard, pass its ID explicitly,
-for example `session.execute(statement, bind_arguments={"shard_id": "b"})`.
-The listener then uses that shard for the audit transaction.
+SQLAlchemy may send Core or textual DML through a `ShardedSession` to several shards, and
+decides this only after the listener has run. Such activities have no actor, unless the
+session has written to the same shard before in this transaction. To record the actor,
+name the shard, for example with
+`session.execute(statement, bind_arguments={"shard_id": "b"})` or
+`statement.options(set_shard_id("b"))`. A subclass whose `get_bind()` chooses a shard for
+statements without a mapper records the actor on that shard.
 
 For bulk writes that need an actor, use
 `session.execute(insert(Model), [...])` instead of the legacy `bulk_*` methods.

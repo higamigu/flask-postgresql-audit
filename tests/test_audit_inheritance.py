@@ -178,6 +178,16 @@ class TestSingleTableOfAnUnauditedClass:
 
         assert core._validate_audit_args(Child) == []
 
+    def test_table_that_another_class_audits_is_accepted(self):
+        """Its triggers record the rows of all classes."""
+        Plain = self.base()
+
+        class Sub(Plain, Audit):
+            __mapper_args__ = {"polymorphic_identity": "sub"}  # noqa: RUF012
+
+        type("Mirror", (Plain.__base__, Audit), {"__table__": Plain.__table__})
+        assert core._validate_audit_args(Sub) == []
+
     @pytest.mark.parametrize("late", [False, True], ids=["before", "after"])
     def test_startup_reports_it(self, late):
         """Also for a class that is defined after ``init_app()``."""

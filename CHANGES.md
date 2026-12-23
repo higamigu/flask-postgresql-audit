@@ -5,7 +5,7 @@ release.
 
 ## Unreleased
 
--   Do not fail Core and textual DML through a `ShardedSession` with an `AssertionError`, also for tables that are not audited. If the statement names no shard, SQLAlchemy may send it to several, so its activities have no actor. Pass `bind_arguments={"shard_id": ...}` to record one (#173, contributed by @devoleve).
+-   Do not fail Core and textual DML through a `ShardedSession` with an `AssertionError`, also for tables that are not audited. If the statement names no shard, SQLAlchemy may send it to several, so its activities have no actor. Name the shard to record one, for example with `bind_arguments={"shard_id": ...}`. This now also works for ORM DML (#173, contributed by @devoleve).
 -   **Can stop an application from starting:** raise `ImproperlyConfigured` when a single-table subclass uses `Audit` but the class that owns the table does not. Before, nothing was recorded for such a model, without a warning. Add `Audit` to the class named in the error and generate a migration, which audits all rows of the table, or remove `Audit` from the subclass (#155).
 -   Stop recording writes on connections in `AUTOCOMMIT` mode when auditing is switched off with `pg_audit_enabled = False` or `disable()`. Before, both had no effect there. The README names a limitation with PgBouncer (#172).
 -   Raise the minimum `alembic` version to 1.18.3. With older versions, autogenerate stopped with `NoReferencedTableError` when a foreign key in the database referred to a table that was not reflected (#165).
