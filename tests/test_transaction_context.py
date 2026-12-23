@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from flask_sqlalchemy.session import Session as FlaskSession
 from sqlalchemy import event
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.exc import DataError
+from sqlalchemy.exc import DataError, ProgrammingError
 from sqlalchemy.ext.horizontal_shard import ShardedSession
 from sqlalchemy.orm import Session, mapped_column
 
@@ -445,6 +445,42 @@ class TestWritesWithAnActor:
                     pass
                 self.write_with_the_driver(connection, row_id)
             rename_directly(session, row_id, "d")
+        assert actors(row_id) == ["test_actor"] * 2
+
+    def test_savepoint_of_another_session_on_the_connection(self, row_id):
+        """Rolling it back also undoes that auditing was switched off."""
+        with (
+            db.engine.begin() as connection,
+            Session(connection) as session,
+            Session(connection) as other,
+        ):
+            insert_directly(session, row_id)
+            savepoint = other.begin_nested()
+            other.execute(sa.text("SELECT 1"))
+            with audit.disable(session):
+                savepoint.rollback()
+                self.write_with_the_driver(connection, row_id)
+            rename_directly(session, row_id, "d")
+        assert actors(row_id) == ["test_actor"] * 2
+
+    def test_block_that_begins_in_a_failed_transaction(self, row_id):
+        """Auditing can only be switched off after the rollback."""
+        with (
+            db.engine.connect() as connection,
+            Session(connection) as session,
+            Session(connection) as other,
+        ):
+            insert_directly(session, row_id)
+            connection.commit()
+            other.execute(sa.text("SELECT 1"))
+            with pytest.raises(ProgrammingError):
+                session.execute(sa.text("SELECT missing"))
+            with audit.disable(session):
+                connection.rollback()
+                rename_directly(other, row_id, "b")
+                connection.commit()
+            rename_directly(session, row_id, "c")
+            connection.commit()
         assert actors(row_id) == ["test_actor"] * 2
 
     def test_session_that_begins_on_the_connection_of_a_disabled_one(self, row_id):

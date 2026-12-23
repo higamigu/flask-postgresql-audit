@@ -1630,6 +1630,14 @@ class PostgreSQLAudit:
             or connection.invalidated
         ):
             return
+        if session is not None:
+            # Also if the statement below fails: once the transaction is rolled back,
+            # another session on the connection must not be audited either.
+            disabled = _pg_audit_disabled_sessions.get()
+            if disabled is not None and session in disabled.counts:
+                connections = disabled.connections.setdefault(session, [])
+                if connection not in connections:
+                    connections.append(connection)
         has_autocommit = _has_autocommit(connection)
         if has_autocommit:
             # SET LOCAL would end with the statement, or with an explicit transaction.
@@ -1658,12 +1666,6 @@ class PostgreSQLAudit:
                 self._explicit_transactions.add(transaction)
             else:
                 self._explicit_transactions.discard(transaction)
-        if session is not None:
-            disabled = _pg_audit_disabled_sessions.get()
-            if disabled is not None and session in disabled.counts:
-                connections = disabled.connections.setdefault(session, [])
-                if connection not in connections:
-                    connections.append(connection)
 
     def _enable_after_commit(self, connection: sa.Connection) -> None:
         if not _is_disabled_in_autocommit(connection):
@@ -1801,9 +1803,11 @@ class PostgreSQLAudit:
     def disable(self, session: orm.Session | orm.scoped_session[t.Any]):
         """Disable auditing for the given session.
 
-        Only this session's connection is switched off; other sessions keep
-        auditing enabled, including transactions already open or started inside
-        the block. A ``scoped_session`` is resolved once on entry, so a new
+        Only the connections of this session are switched off. Sessions on other
+        connections keep auditing enabled, including transactions already open or
+        started inside the block. A session that shares a connection with this one
+        is not audited either, although ``is_enabled_for()`` returns ``True`` for
+        it, because PostgreSQL only knows the connection. A ``scoped_session`` is resolved once on entry, so a new
         session created after ``remove()`` inside the block is not covered.
         While any ``disable()`` block is active in the current context,
         ``pg_audit_enabled`` reports ``False`` even though other sessions are
@@ -1905,7 +1909,11 @@ class PostgreSQLAudit:
         if not self._is_enabled_for_session(session):
             self._disable_open_connections(session)
         else:
-            self._restore_connections(_open_connections(session))
+            connections = _open_connections(session)
+            # Another session may be in a disable() block on the same connection.
+            held = self._held_connections()
+            self._disable_connections([c for c in connections if c in held], None)
+            self._restore_connections(connections)
 
     def _follow_connections(self, session: orm.Session) -> None:
         for connection in _open_connections(session):
