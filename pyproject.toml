@@ -28,7 +28,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "alembic>=1.18.0",
+    "alembic>=1.18.3",
     "alembic-utils>=0.8.8",
     "flask>=3.1.2",
     "flask-sqlalchemy>=3.1.1",

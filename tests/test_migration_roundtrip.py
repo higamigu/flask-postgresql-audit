@@ -441,6 +441,21 @@ class TestExplicitDefaultSchema:
         assert upgrade.count("op.drop_constraint(") == 1
         assert upgrade.count("op.create_foreign_key(") == 1
 
+    def test_foreign_key_to_a_table_that_is_not_reflected_is_replaced(self, project):
+        """Alembic before 1.18.3 raised NoReferencedTableError."""
+        project.include_schemas = False
+        name = "pga_activity_transaction_id_fkey"
+        project.execute("CREATE SCHEMA other")
+        project.execute("CREATE TABLE other.pga_transaction (id bigint PRIMARY KEY)")
+        project.execute(
+            f"ALTER TABLE pga_activity DROP CONSTRAINT {name}, "
+            f"ADD CONSTRAINT {name} FOREIGN KEY (transaction_id) "
+            "REFERENCES other.pga_transaction (id)"
+        )
+        upgrade = project.revision("2").split("def downgrade")[0]
+        assert upgrade.count("op.drop_constraint(") == 1
+        assert upgrade.count("op.create_foreign_key(") == 1
+
     def test_missing_foreign_keys_are_still_detected(self, project):
         project.execute(
             "ALTER TABLE pga_activity DROP CONSTRAINT pga_activity_transaction_id_fkey"
@@ -454,7 +469,6 @@ class TestExplicitDefaultSchema:
     def test_only_a_foreign_key_to_the_same_table_is_unchanged(
         self, project, existing_schema, is_unchanged
     ):
-        """Alembic 1.18.0 cannot compare a foreign key to a table it did not reflect."""
         project.execute("CREATE SCHEMA other")
         project.execute("CREATE TABLE other.pga_transaction (id bigint PRIMARY KEY)")
         assert (
