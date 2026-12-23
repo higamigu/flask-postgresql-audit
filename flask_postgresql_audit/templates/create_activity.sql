@@ -1,206 +1,259 @@
 CREATE OR REPLACE FUNCTION ${schema_prefix}create_activity() RETURNS TRIGGER AS $$
+-- The columns of the audited table are in scope below, and may have any name.
+#variable_conflict use_variable
 DECLARE
-    audit_row ${schema_prefix}pga_activity;
-    excluded_cols text[] = ARRAY[]::text[];
-    _transaction_id BIGINT;
-    _has_rows BOOLEAN := FALSE;
+    excluded_columns text[] := coalesce(TG_ARGV[0]::text[], '{}');
+    virtual_columns text[];
+    key_columns text[];
+    may_contain_json boolean;
+    audit_transaction_id bigint;
 BEGIN
-    _transaction_id := (
+    -- Once per statement, because it is slow for every row. fetch_activity() expects
+    -- the same order as get_pk_values().
+    key_columns := ARRAY(
+        SELECT a.attname::text
+        FROM pg_index AS i
+            JOIN pg_attribute AS a ON a.attrelid = i.indrelid
+                AND a.attnum = ANY(i.indkey)
+        WHERE i.indrelid = TG_RELID
+            AND i.indisprimary
+        ORDER BY a.attname
+    );
+
+    -- Transition tables have no values for virtual generated columns. Only json, json[]
+    -- and types that are not built in can contain values that jsonb rejects.
+    SELECT
+        coalesce(array_agg(a.attname::text) FILTER (WHERE a.attgenerated = 'v'), '{}'),
+        coalesce(
+            bool_or(a.atttypid IN ('json'::regtype, 'json[]'::regtype)
+                OR a.atttypid >= 16384),
+            false)
+    INTO virtual_columns, may_contain_json
+    FROM pg_attribute AS a
+    WHERE a.attrelid = TG_RELID
+        AND a.attnum > 0
+        AND NOT a.attisdropped;
+    excluded_columns := excluded_columns || virtual_columns;
+
+    -- If there is none yet, each statement below adds one for its activities.
+    audit_transaction_id := (
         SELECT id
         FROM ${schema_prefix}pga_transaction
         WHERE native_transaction_id = pg_current_xact_id()
-            AND issued_at >= (NOW() AT TIME ZONE 'UTC')
+            AND issued_at >= (now() AT TIME ZONE 'UTC')
         ORDER BY issued_at DESC
         LIMIT 1
     );
 
-    IF TG_ARGV[0] IS NOT NULL THEN
-        excluded_cols = TG_ARGV[0]::text[];
-    END IF;
-
-    IF _transaction_id IS NULL THEN
-        IF TG_OP = 'UPDATE' THEN
-            WITH old_rows AS (
-                SELECT src.data AS old_data,
-                       ${schema_prefix}get_pk_values(TG_RELID, src.data) AS row_key
-                FROM (
-                    SELECT row_to_json(old_table.*)::jsonb AS data
-                    FROM old_table
-                ) AS src
-            ),
-            new_rows AS (
-                SELECT src.data AS new_data,
-                       ${schema_prefix}get_pk_values(TG_RELID, src.data) AS row_key
-                FROM (
-                    SELECT row_to_json(new_table.*)::jsonb AS data
-                    FROM new_table
-                ) AS src
-            ),
-            paired AS (
-                SELECT old_rows.row_key AS old_row_key,
-                       old_rows.old_data,
-                       new_rows.row_key AS new_row_key,
-                       new_rows.new_data
-                FROM old_rows
-                FULL OUTER JOIN new_rows
-                    ON old_rows.row_key = new_rows.row_key
-                    AND old_rows.row_key <> '[]'::jsonb
-            )
-            -- Keep this predicate in sync with the activities filter below.
-            SELECT EXISTS (
-                SELECT 1
-                FROM paired
-                WHERE old_row_key IS NULL
-                    OR new_row_key IS NULL
-                    OR EXISTS (
-                        SELECT 1
-                        FROM jsonb_each(new_data) AS n
-                        WHERE n.value IS DISTINCT FROM (old_data -> n.key)
-                            AND NOT (n.key = ANY(excluded_cols))
-                    )
-            ) INTO _has_rows;
-        ELSIF TG_OP = 'INSERT' THEN
-            SELECT EXISTS (SELECT 1 FROM new_table) INTO _has_rows;
-        ELSE
-            SELECT EXISTS (SELECT 1 FROM old_table) INTO _has_rows;
-        END IF;
-
-        IF _has_rows THEN
-            INSERT INTO ${schema_prefix}pga_transaction(
-                native_transaction_id, issued_at, client_addr, actor_id)
-            VALUES (
-                pg_current_xact_id(),
-                statement_timestamp() AT TIME ZONE 'UTC',
-                NULL,
-                NULL)
-            RETURNING id INTO _transaction_id;
-        END IF;
-    END IF;
-
-    IF (TG_OP = 'UPDATE') THEN
-        WITH old_rows AS (
-            SELECT src.data AS old_data,
-                   ${schema_prefix}get_pk_values(TG_RELID, src.data) AS row_key
-            FROM (
-                SELECT row_to_json(old_table.*)::jsonb AS data
-                FROM old_table
-            ) AS src
-        ),
-        new_rows AS (
-            SELECT src.data AS new_data,
-                   ${schema_prefix}get_pk_values(TG_RELID, src.data) AS row_key
-            FROM (
-                SELECT row_to_json(new_table.*)::jsonb AS data
-                FROM new_table
-            ) AS src
-        ),
-        paired AS (
-            SELECT old_rows.row_key AS old_row_key,
-                   old_rows.old_data,
-                   new_rows.row_key AS new_row_key,
-                   new_rows.new_data
-            FROM old_rows
-            FULL OUTER JOIN new_rows
-                ON old_rows.row_key = new_rows.row_key
-                AND old_rows.row_key <> '[]'::jsonb
-        ),
-        activities AS (
+    IF TG_OP = 'UPDATE' THEN
+        WITH activities AS MATERIALIZED (
             SELECT
                 CASE
-                    WHEN old_row_key IS NULL THEN 'insert'
-                    WHEN new_row_key IS NULL THEN 'delete'
+                    WHEN old_row.row_key IS NULL THEN 'insert'
+                    WHEN new_row.row_key IS NULL THEN 'delete'
                     ELSE 'update'
                 END AS verb,
+                coalesce(new_row.row_key, old_row.row_key) AS row_key,
+                coalesce(old_row.data, '{}') AS old_data,
                 CASE
-                    WHEN new_row_key IS NULL THEN old_row_key
-                    ELSE new_row_key
-                END AS row_key,
-                CASE
-                    WHEN old_row_key IS NULL THEN '{}'::jsonb
-                    ELSE old_data - excluded_cols
-                END AS old_data,
-                CASE
-                    WHEN old_row_key IS NULL THEN new_data - excluded_cols
-                    WHEN new_row_key IS NULL THEN '{}'::jsonb
-                    ELSE COALESCE(
-                        (
-                            SELECT jsonb_object_agg(n.key, n.value)
-                            FROM jsonb_each(new_data) AS n
-                            WHERE n.value IS DISTINCT FROM (old_data -> n.key)
-                        ),
-                        '{}'::jsonb
-                    ) - excluded_cols
+                    WHEN old_row.row_key IS NULL THEN new_row.data
+                    ELSE coalesce(changes.data, '{}')
                 END AS changed_data
-            FROM paired
-            -- Keep this predicate in sync with the _has_rows check above.
-            WHERE old_row_key IS NULL
-                OR new_row_key IS NULL
-                OR EXISTS (
-                    SELECT 1
-                    FROM jsonb_each(new_data) AS n
-                    WHERE n.value IS DISTINCT FROM (old_data -> n.key)
-                        AND NOT (n.key = ANY(excluded_cols))
-                )
+            FROM (
+                SELECT
+                    CASE cardinality(key_columns)
+                        WHEN 1 THEN jsonb_build_array(source.data ->> key_columns[1])
+                        ELSE (
+                            SELECT coalesce(
+                                jsonb_agg(source.data ->> key.name ORDER BY key.position), '[]')
+                            FROM unnest(key_columns) WITH ORDINALITY AS key(name, position)
+                        )
+                    END AS row_key,
+                    source.data - excluded_columns AS data
+                FROM (
+                    SELECT CASE
+                        WHEN may_contain_json
+                            THEN ${schema_prefix}audit_row_to_jsonb(old_table.*, TG_RELID)
+                        ELSE to_jsonb(old_table.*)
+                    END AS data
+                    FROM old_table
+                ) AS source
+            ) AS old_row
+            FULL JOIN (
+                SELECT
+                    CASE cardinality(key_columns)
+                        WHEN 1 THEN jsonb_build_array(source.data ->> key_columns[1])
+                        ELSE (
+                            SELECT coalesce(
+                                jsonb_agg(source.data ->> key.name ORDER BY key.position), '[]')
+                            FROM unnest(key_columns) WITH ORDINALITY AS key(name, position)
+                        )
+                    END AS row_key,
+                    source.data - excluded_columns AS data
+                FROM (
+                    SELECT CASE
+                        WHEN may_contain_json
+                            THEN ${schema_prefix}audit_row_to_jsonb(new_table.*, TG_RELID)
+                        ELSE to_jsonb(new_table.*)
+                    END AS data
+                    FROM new_table
+                ) AS source
+            ) AS new_row
+                ON new_row.row_key = old_row.row_key
+                AND old_row.row_key <> '[]'
+            LEFT JOIN LATERAL (
+                SELECT jsonb_object_agg(new_value.key, new_value.value) AS data
+                FROM jsonb_each(new_row.data) AS new_value
+                WHERE new_value.value IS DISTINCT FROM old_row.data -> new_value.key
+            ) AS changes
+                ON old_row.row_key IS NOT NULL
+                AND new_row.row_key IS NOT NULL
+            WHERE old_row.row_key IS NULL
+                OR new_row.row_key IS NULL
+                OR changes.data IS NOT NULL
+            ORDER BY CASE
+                WHEN new_row.row_key IS NULL THEN 0
+                WHEN old_row.row_key IS NULL THEN 2
+                ELSE 1
+            END
+        ),
+        placeholder AS (
+            INSERT INTO ${schema_prefix}pga_transaction(
+                native_transaction_id, issued_at)
+            SELECT pg_current_xact_id(), statement_timestamp() AT TIME ZONE 'UTC'
+            WHERE audit_transaction_id IS NULL
+                AND EXISTS (SELECT FROM activities)
+            RETURNING id
         )
         INSERT INTO ${schema_prefix}pga_activity(
-            id, schema_name, table_name, relid, issued_at, native_transaction_id,
+            schema_name, table_name, relid, issued_at, native_transaction_id,
             verb, row_key, old_data, changed_data, transaction_id)
         SELECT
-            nextval(${activity_id_seq_literal}) as id,
-            TG_TABLE_SCHEMA::text AS schema_name,
-            TG_TABLE_NAME::text AS table_name,
-            TG_RELID AS relid,
-            statement_timestamp() AT TIME ZONE 'UTC' AS issued_at,
-            pg_current_xact_id() AS native_transaction_id,
+            TG_TABLE_SCHEMA,
+            TG_TABLE_NAME,
+            TG_RELID,
+            statement_timestamp() AT TIME ZONE 'UTC',
+            pg_current_xact_id(),
             activities.verb,
             activities.row_key,
             activities.old_data,
             activities.changed_data,
-            _transaction_id AS transaction_id
-        FROM activities
-        ORDER BY CASE activities.verb
-            WHEN 'delete' THEN 0
-            WHEN 'update' THEN 1
-            ELSE 2
-        END;
-    ELSIF (TG_OP = 'INSERT') THEN
+            coalesce(audit_transaction_id, (SELECT id FROM placeholder))
+        FROM activities;
+    ELSIF TG_OP = 'INSERT' THEN
+        WITH activities AS MATERIALIZED (
+            SELECT
+                'insert' AS verb,
+                changed_row.row_key,
+                '{}'::jsonb AS old_data,
+                changed_row.data AS changed_data
+            FROM (
+                SELECT
+                    CASE cardinality(key_columns)
+                        WHEN 1 THEN jsonb_build_array(source.data ->> key_columns[1])
+                        ELSE (
+                            SELECT coalesce(
+                                jsonb_agg(source.data ->> key.name ORDER BY key.position), '[]')
+                            FROM unnest(key_columns) WITH ORDINALITY AS key(name, position)
+                        )
+                    END AS row_key,
+                    source.data - excluded_columns AS data
+                FROM (
+                    SELECT CASE
+                        WHEN may_contain_json
+                            THEN ${schema_prefix}audit_row_to_jsonb(new_table.*, TG_RELID)
+                        ELSE to_jsonb(new_table.*)
+                    END AS data
+                    FROM new_table
+                ) AS source
+            ) AS changed_row
+        ),
+        placeholder AS (
+            INSERT INTO ${schema_prefix}pga_transaction(
+                native_transaction_id, issued_at)
+            SELECT pg_current_xact_id(), statement_timestamp() AT TIME ZONE 'UTC'
+            WHERE audit_transaction_id IS NULL
+                AND EXISTS (SELECT FROM activities)
+            RETURNING id
+        )
         INSERT INTO ${schema_prefix}pga_activity(
-            id, schema_name, table_name, relid, issued_at, native_transaction_id,
+            schema_name, table_name, relid, issued_at, native_transaction_id,
             verb, row_key, old_data, changed_data, transaction_id)
         SELECT
-            nextval(${activity_id_seq_literal}) as id,
-            TG_TABLE_SCHEMA::text AS schema_name,
-            TG_TABLE_NAME::text AS table_name,
-            TG_RELID AS relid,
-            statement_timestamp() AT TIME ZONE 'UTC' AS issued_at,
-            pg_current_xact_id() AS native_transaction_id,
-            LOWER(TG_OP) AS verb,
-            ${schema_prefix}get_pk_values(TG_RELID, to_jsonb(new_table)) AS row_key,
-            '{}'::jsonb AS old_data,
-            row_to_json(new_table.*)::jsonb - excluded_cols AS changed_data,
-            _transaction_id AS transaction_id
-        FROM new_table;
-    ELSEIF TG_OP = 'DELETE' THEN
+            TG_TABLE_SCHEMA,
+            TG_TABLE_NAME,
+            TG_RELID,
+            statement_timestamp() AT TIME ZONE 'UTC',
+            pg_current_xact_id(),
+            activities.verb,
+            activities.row_key,
+            activities.old_data,
+            activities.changed_data,
+            coalesce(audit_transaction_id, (SELECT id FROM placeholder))
+        FROM activities;
+    ELSIF TG_OP = 'DELETE' THEN
+        WITH activities AS MATERIALIZED (
+            SELECT
+                'delete' AS verb,
+                changed_row.row_key,
+                changed_row.data AS old_data,
+                '{}'::jsonb AS changed_data
+            FROM (
+                SELECT
+                    CASE cardinality(key_columns)
+                        WHEN 1 THEN jsonb_build_array(source.data ->> key_columns[1])
+                        ELSE (
+                            SELECT coalesce(
+                                jsonb_agg(source.data ->> key.name ORDER BY key.position), '[]')
+                            FROM unnest(key_columns) WITH ORDINALITY AS key(name, position)
+                        )
+                    END AS row_key,
+                    source.data - excluded_columns AS data
+                FROM (
+                    SELECT CASE
+                        WHEN may_contain_json
+                            THEN ${schema_prefix}audit_row_to_jsonb(old_table.*, TG_RELID)
+                        ELSE to_jsonb(old_table.*)
+                    END AS data
+                    FROM old_table
+                ) AS source
+            ) AS changed_row
+        ),
+        placeholder AS (
+            INSERT INTO ${schema_prefix}pga_transaction(
+                native_transaction_id, issued_at)
+            SELECT pg_current_xact_id(), statement_timestamp() AT TIME ZONE 'UTC'
+            WHERE audit_transaction_id IS NULL
+                AND EXISTS (SELECT FROM activities)
+            RETURNING id
+        )
         INSERT INTO ${schema_prefix}pga_activity(
-            id, schema_name, table_name, relid, issued_at, native_transaction_id,
+            schema_name, table_name, relid, issued_at, native_transaction_id,
             verb, row_key, old_data, changed_data, transaction_id)
         SELECT
-            nextval(${activity_id_seq_literal}) as id,
-            TG_TABLE_SCHEMA::text AS schema_name,
-            TG_TABLE_NAME::text AS table_name,
-            TG_RELID AS relid,
-            statement_timestamp() AT TIME ZONE 'UTC' AS issued_at,
-            pg_current_xact_id() AS native_transaction_id,
-            LOWER(TG_OP) AS verb,
-            ${schema_prefix}get_pk_values(TG_RELID, to_jsonb(old_table)) AS row_key,
-            row_to_json(old_table.*)::jsonb - excluded_cols AS old_data,
-            '{}'::jsonb AS changed_data,
-            _transaction_id AS transaction_id
-        FROM old_table;
+            TG_TABLE_SCHEMA,
+            TG_TABLE_NAME,
+            TG_RELID,
+            statement_timestamp() AT TIME ZONE 'UTC',
+            pg_current_xact_id(),
+            activities.verb,
+            activities.row_key,
+            activities.old_data,
+            activities.changed_data,
+            coalesce(audit_transaction_id, (SELECT id FROM placeholder))
+        FROM activities;
     END IF;
     RETURN NULL;
 END;
 $$
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, pg_temp;
+SET search_path = pg_catalog, pg_temp
+-- Without this, the statements are planned again on every call.
+SET plan_cache_mode = force_generic_plan
+-- The recorded text must not depend on the session that writes.
+SET timezone = 'UTC'
+SET datestyle = 'ISO, MDY'
+SET intervalstyle = 'postgres'
+SET bytea_output = 'hex'
+SET extra_float_digits = 1;

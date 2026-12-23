@@ -25,7 +25,8 @@ SQL_DEFINITION_PATTERN = re.compile(
 def load_template(tmpl_name: str):
     with open(os.path.join(ROOT_PATH, f"templates/{tmpl_name}")) as f:
         s = f.read()
-    return string.Template(s.replace("$$", "$$$$"))
+    # Keep dollar quotes, and the parameters of EXECUTE.
+    return string.Template(re.sub(r"\$\$|\$(?=\d)", lambda match: match[0] * 2, s))
 
 
 def parse_template(tmpl_name: str, **context):
