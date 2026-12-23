@@ -59,7 +59,12 @@ def _is_alembic_context_active() -> bool:
 _pg_audit_enabled: ContextVar[bool] = ContextVar("pg_audit_enabled", default=True)
 
 _SQL_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[(),;]")
-_DOLLAR_QUOTE_TAG = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+# PostgreSQL accepts every character outside of ASCII in names. A name can contain "$"
+# as well, but not begin with it.
+_DOLLAR_QUOTE_TAG = re.compile(
+    r"(?<![\w$\x80-\U0010ffff])"
+    r"\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_\x80-\U0010ffff]*)?\$"
+)
 _DML_KEYWORDS = frozenset(
     {"insert", "update", "delete", "merge", "truncate", "copy", "call", "do"}
 )

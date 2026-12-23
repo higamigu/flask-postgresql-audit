@@ -395,12 +395,12 @@ it or select it explicitly.
     call it without a schema and it has the name of a common function that only reads, such
     as `rank()`, or if there is a comment between its name and the parenthesis.
 -   End transactions with `session.commit()` and `session.rollback()`, not as text. If you
-    do execute `COMMIT`, `ROLLBACK`, `ROLLBACK TO SAVEPOINT`, `RESET` or `DISCARD`, do not
-    put it in one string with a write, because it discards the actor before the write.
-    `COMMIT; BEGIN` goes unnoticed if you execute it with a cursor of the driver. psycopg2
-    does not notice a textual `COMMIT` or `ROLLBACK` at all: until the session's next
-    `commit()` or `rollback()`, every statement is committed at once, and its activity has
-    no actor.
+    do execute `COMMIT`, `ROLLBACK`, `ROLLBACK TO SAVEPOINT` or `RESET`, do not put it in
+    one string with a write, because it discards the actor before the write. Do not execute
+    it with a cursor of the driver either: SQLAlchemy does not see it there, so later writes
+    may have no actor. psycopg2 does not notice a textual `COMMIT` or `ROLLBACK` at all:
+    until the session's next `commit()` or `rollback()`, every statement is committed at
+    once, and its activity has no actor.
 -   In `AUTOCOMMIT` mode every statement is its own transaction, so the settings would be
     gone before the write. The listeners skip it and log a warning once per engine.
 -   This works for every PostgreSQL connection of a session, also with several binds or
@@ -581,9 +581,10 @@ also with several binds. Statements that you execute directly on a connection ar
 covered only while the session has a transaction open on it, so not between a commit or
 rollback and the session's next statement. If the transaction of a shared connection ends
 inside the block, statements that you execute with a cursor of the driver are recorded until
-SQLAlchemy executes the next write there. Do not end a transaction or savepoint as text
-inside the block, or in the transaction before it: in the cases where that
-[loses the actor](#how-transactions-are-attributed), writes in the block are recorded.
+SQLAlchemy executes the next write there. The same applies after a `ROLLBACK`, `ROLLBACK TO
+SAVEPOINT` or `RESET` that you execute as text inside the block. In the cases where such a
+statement [loses the actor](#how-transactions-are-attributed), all writes in the block can
+be recorded, also if it came before the block in the same transaction.
 
 `audit.pg_audit_enabled` is a context-wide property and reports `False` while any
 `disable()` block is active in the current context; use
