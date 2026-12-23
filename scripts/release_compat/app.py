@@ -17,6 +17,9 @@ CLIENT_ADDR = "192.0.2.10"
 
 app = Flask(__name__)
 app.config["SQLALCHEMY_DATABASE_URI"] = os.environ["COMPAT_DATABASE_URL"]
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+    "connect_args": {"options": "-c TimeZone=Asia/Jakarta"}
+}
 
 db = SQLAlchemy()
 audit = PostgreSQLAudit(
@@ -40,6 +43,15 @@ class Membership(db.Model, Audit):  # ty: ignore[unsupported-base]
 
     tenant_id = sa.Column(sa.Integer, primary_key=True, autoincrement=False)
     account_id = sa.Column(sa.Integer, primary_key=True, autoincrement=False)
+    name = sa.Column(sa.Text)
+
+
+class Reading(db.Model, Audit):  # ty: ignore[unsupported-base]
+    """Key whose text depends on the time zone of the session."""
+
+    __tablename__ = "compat_reading"
+
+    at = sa.Column(sa.DateTime(timezone=True), primary_key=True)
     name = sa.Column(sa.Text)
 
 
