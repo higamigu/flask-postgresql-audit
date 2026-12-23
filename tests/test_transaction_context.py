@@ -1160,6 +1160,10 @@ class TestStreamedResults:
         (r"SET LOCAL x = '\'; UPDATE a SET b = 'c'", True),
         ("SET LOCAL x = $$'$$; UPDATE a SET b = ''", True),
         ("SET LOCAL x = $a$ /* $a$; UPDATE a SET b = '*/'", True),
+        ("SET LOCAL x = $é1$'$é1$; UPDATE a SET b = ''", True),
+        ("SAVEPOINT a$$; UPDATE a SET b = 1; RELEASE SAVEPOINT a$$", True),
+        ("SAVEPOINT é$b$; UPDATE a SET b = 1; RELEASE SAVEPOINT é$b$", True),
+        ("SET LOCAL x = $é$; UPDATE a$é$", False),
     ],
 )
 def test_statements_that_may_write(sql, expected):
