@@ -4,7 +4,7 @@ import ipaddress
 import logging
 import re
 import typing as t
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar, Token
 from weakref import WeakKeyDictionary, WeakSet
 
@@ -922,11 +922,12 @@ def _named_shard(state: orm.ORMExecuteState) -> t.Any:
     for option in state._non_compile_orm_options:
         if isinstance(option, set_shard_id):
             return option.shard_id
-    options = state.execution_options
-    if (state.is_update or state.is_delete) and options.get("identity_token"):
-        return options["identity_token"]
-    if "_sa_shard_id" in options:
-        return options["_sa_shard_id"]
+    if state.is_update or state.is_delete:
+        identity_token = state.update_delete_options._identity_token
+        if identity_token is not None:
+            return identity_token
+    if "_sa_shard_id" in state.execution_options:
+        return state.execution_options["_sa_shard_id"]
     return state.bind_arguments.get("shard_id")
 
 
@@ -972,11 +973,8 @@ def _is_disabled_in_autocommit(connection: sa.Connection) -> bool:
 
 def _reset_audit_setting(dbapi_connection: t.Any, info: dict[t.Any, t.Any]) -> None:
     # Executing this on the sa.Connection would begin a transaction on it.
-    cursor = dbapi_connection.cursor()
-    try:
+    with closing(dbapi_connection.cursor()) as cursor:
         cursor.execute(_RESET_AUDIT)
-    finally:
-        cursor.close()
     # Rolling back an explicit transaction would undo this, so repeat it afterwards.
     if _is_idle(dbapi_connection):
         info.pop(_DISABLED_IN_AUTOCOMMIT, None)
@@ -994,13 +992,19 @@ def _enable_in_autocommit(connection: sa.Connection) -> None:
 
 
 def _enable_after_rollback(connection: sa.Connection) -> None:
-    if _is_disabled_in_autocommit(connection):
-        # SQLAlchemy reports a rollback before the driver does it. That would undo the
-        # reset if the application has opened a transaction with an explicit BEGIN.
+    if not _is_disabled_in_autocommit(connection):
+        return
+    # SQLAlchemy reports a rollback before the driver does it. That would undo the reset
+    # if the application has opened a transaction with an explicit BEGIN.
+    if not getattr(connection.dialect, "skip_autocommit_rollback", False):
         dbapi_connection: t.Any = connection.connection.dbapi_connection
         with suppress(Exception):
             dbapi_connection.rollback()
-        _enable_in_autocommit(connection)
+            if not _is_idle(dbapi_connection):
+                # psycopg2 rolls back only a transaction that it began itself.
+                with closing(dbapi_connection.cursor()) as cursor:
+                    cursor.execute("ROLLBACK")
+    _enable_in_autocommit(connection)
 
 
 def _on_pool_checkin(dbapi_connection: t.Any, connection_record: t.Any) -> None:
@@ -1014,8 +1018,11 @@ def _on_pool_checkin(dbapi_connection: t.Any, connection_record: t.Any) -> None:
     try:
         # The connection may not be in AUTOCOMMIT mode any more.
         dbapi_connection.rollback()
-        _reset_audit_setting(dbapi_connection, connection_record.info)
-        dbapi_connection.commit()
+        # psycopg2 may have kept a transaction open that was begun with an explicit
+        # BEGIN. Committing would then write what the application has rolled back.
+        if _is_idle(dbapi_connection):
+            _reset_audit_setting(dbapi_connection, connection_record.info)
+            dbapi_connection.commit()
     except Exception as exc:  # noqa: BLE001
         error = exc
     if error is None and _is_idle(dbapi_connection):
@@ -1575,7 +1582,8 @@ class PostgreSQLAudit:
                 # SET LOCAL false; do not block restoring the other connections.
                 continue
             transaction = connection.get_transaction()
-            if transaction is not None:
+            # Rolling back an explicit transaction can still undo the reset.
+            if transaction is not None and not _is_disabled_in_autocommit(connection):
                 self._paused_transactions.discard(transaction)
 
     def _sync_connections(self, session: orm.Session) -> None:

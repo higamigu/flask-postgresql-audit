@@ -631,10 +631,6 @@ class TestDisabledAutocommit:
                 connection.rollback()
             else:
                 getattr(session, end.removeprefix("session."))()
-            if not core._is_idle(connection.connection.dbapi_connection):
-                # psycopg2 leaves an explicit transaction open.
-                connection.exec_driver_sql("ROLLBACK")
-                connection.commit()
             self.rename_directly(connection, row_id, "b")
             session.close()
         assert len(actors(row_id)) == 1
@@ -656,6 +652,60 @@ class TestDisabledAutocommit:
             session.rollback()
         with pool.engine.begin() as connection:
             self.rename_directly(connection, row_id, "b")
+        assert len(actors(row_id)) == 1
+
+    @pytest.mark.parametrize("end", ["rollback", "close"])
+    @pytest.mark.parametrize("reset", ["reset", "missed"])
+    def test_rolled_back_writes_stay_rolled_back(
+        self, row_id, pool, monkeypatch, end, reset
+    ):
+        """psycopg2 does not roll back a transaction that it did not begin itself."""
+        with monkeypatch.context() as patch, pool.new_session() as session:
+            if reset == "missed":
+                patch.setattr(core, "_enable_after_rollback", lambda connection: None)
+            with audit.disable(session):
+                session.execute(sa.text("SELECT 1"))
+                session.execute(sa.text("BEGIN"))
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+            getattr(session, end)()
+        table = Article.__table__
+        with pool.engine.connect() as connection:
+            assert connection.scalar(sa.text("SELECT 1")) == 1
+        with db.engine.connect() as connection:
+            stored = connection.scalars(
+                sa.select(table.c.id).where(table.c.id == row_id)
+            )
+            assert stored.all() == []
+
+    def test_session_is_audited_after_a_textual_rollback(self, row_id, pool):
+        with pool.new_session() as session:
+            with audit.disable(session):
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+                session.execute(sa.text("BEGIN"))
+            session.execute(sa.text("ROLLBACK"))
+            rename(session, row_id, "b")
+            session.commit()
+        assert len(actors(row_id)) == 1
+
+    def test_transaction_that_sqlalchemy_keeps_is_not_rolled_back(self, row_id):
+        engine = sa.create_engine(
+            db.engine.url,
+            isolation_level="AUTOCOMMIT",
+            skip_autocommit_rollback=True,
+        )
+        with engine.connect() as connection, Session(connection) as session:
+            with audit.disable(session):
+                session.execute(sa.text("SELECT 1"))
+                session.execute(sa.text("BEGIN"))
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+            session.rollback()
+            connection.exec_driver_sql("COMMIT")
+            connection.commit()
+            self.rename_directly(connection, row_id, "b")
+        engine.dispose()
         assert len(actors(row_id)) == 1
 
     def test_stays_disabled_after_an_explicit_commit(self, row_id, pool):
