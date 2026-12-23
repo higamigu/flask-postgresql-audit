@@ -3,7 +3,7 @@
 Here you can see the full list of changes between each Flask-PostgreSQL-Audit
 release.
 
-## Unreleased
+## 1.4.1 (2026-12-23)
 
 -   Support connections and engines with the execution option `stream_results` or `yield_per`. Since 1.4.0, a `SELECT` that calls a function could fail there with `syntax error at or near "SHOW"`. `disable()`, `pg_audit_enabled = False` and `insert_transaction()` failed there in earlier versions too (#188).
 -   Record the actor and client address of the right `PostgreSQLAudit` when a process has several `SQLAlchemy` objects, each with its own database and `PostgreSQLAudit`. Before, writes to one database could get the actor of another one's getter, or fail with its error. This covers `db.session`; a `Session` that you create yourself still uses the first `PostgreSQLAudit` whose tables exist in the database (#189).
