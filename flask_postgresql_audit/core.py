@@ -23,7 +23,7 @@ from sqlalchemy.exc import (
     UnboundExecutionError,
 )
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.ext.horizontal_shard import ShardedSession
+from sqlalchemy.ext.horizontal_shard import ShardedSession, set_shard_id
 from sqlalchemy.orm.interfaces import MANYTOMANY, ONETOMANY
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql.elements import ClauseElement, TextClause
@@ -480,7 +480,12 @@ def _validate_audit_args(
     mapper = mapper or sa.inspect(cls)
     owners = _table_owners(mapper)
     table_owner = owners[mapper.local_table]
-    if not issubclass(table_owner, Audit):
+    if not issubclass(table_owner, Audit) and not any(
+        # Another audited class may be mapped to the same table.
+        issubclass(_table_owners(other)[other.local_table], Audit)
+        for other in mapper.registry.mappers
+        if other.local_table is mapper.local_table
+    ):
         owner_name = table_owner.__name__
         table_name = getattr(mapper.local_table, "name", mapper.local_table)
         raise ImproperlyConfigured(
@@ -896,19 +901,33 @@ def _has_no_actor(table: t.Any) -> sa.ColumnElement[bool]:
     return sa.and_(table.c.actor_id.is_(None), table.c.client_addr.is_(None))
 
 
-def _can_invoke_statement(state: orm.ORMExecuteState) -> bool:
+def _can_invoke_statement(
+    session: orm.Session, bind_arguments: dict[str, t.Any]
+) -> bool:
     """Return whether ``ORMExecuteState.invoke_statement()`` works for the session.
 
     It passes one more argument to ``get_bind()``, which not every override accepts.
     The signature of an override does not tell if it passes the argument on.
     """
-    bind_arguments: dict[str, t.Any] = {**state.bind_arguments, "_sa_skip_events": True}
     try:
-        state.session.get_bind(**bind_arguments)
+        session.get_bind(**bind_arguments, _sa_skip_events=True)
     except Exception:  # noqa: BLE001
         # The same call without this argument has succeeded before.
         return False
     return True
+
+
+def _named_shard(state: orm.ORMExecuteState) -> t.Any:
+    """Return the shard that a statement names, looked up like SQLAlchemy does."""
+    for option in state._non_compile_orm_options:
+        if isinstance(option, set_shard_id):
+            return option.shard_id
+    options = state.execution_options
+    if (state.is_update or state.is_delete) and options.get("identity_token"):
+        return options["identity_token"]
+    if "_sa_shard_id" in options:
+        return options["_sa_shard_id"]
+    return state.bind_arguments.get("shard_id")
 
 
 def _active_savepoints(connection: sa.Connection) -> frozenset[str]:
@@ -972,6 +991,16 @@ def _enable_in_autocommit(connection: sa.Connection) -> None:
             _reset_audit_setting(
                 connection.connection.dbapi_connection, connection.info
             )
+
+
+def _enable_after_rollback(connection: sa.Connection) -> None:
+    if _is_disabled_in_autocommit(connection):
+        # SQLAlchemy reports a rollback before the driver does it. That would undo the
+        # reset if the application has opened a transaction with an explicit BEGIN.
+        dbapi_connection: t.Any = connection.connection.dbapi_connection
+        with suppress(Exception):
+            dbapi_connection.rollback()
+        _enable_in_autocommit(connection)
 
 
 def _on_pool_checkin(dbapi_connection: t.Any, connection_record: t.Any) -> None:
@@ -1468,9 +1497,12 @@ class PostgreSQLAudit:
             # SET LOCAL would end with the statement. Undo this when the transaction of
             # the sa.Connection ends, which is as long as SET LOCAL would last.
             connection.info[_DISABLED_IN_AUTOCOMMIT] = True
-            for event_name in ("commit", "rollback"):
-                if not event.contains(connection, event_name, _enable_in_autocommit):
-                    event.listen(connection, event_name, _enable_in_autocommit)
+            for event_name, handler in (
+                ("commit", _enable_in_autocommit),
+                ("rollback", _enable_after_rollback),
+            ):
+                if not event.contains(connection, event_name, handler):
+                    event.listen(connection, event_name, handler)
             connection.execute(sa.text("SET flask_pga.enable_audit = 'false'"))
         else:
             connection.execute(self.set_local("'false'"))
@@ -1554,6 +1586,11 @@ class PostgreSQLAudit:
                     connection
                     for connection in _open_connections(session)
                     if connection.get_transaction() not in self._paused_transactions
+                    # An explicit COMMIT has ended the effect of SET LOCAL.
+                    or (
+                        _in_autocommit(connection)
+                        and not _is_disabled_in_autocommit(connection)
+                    )
                 ],
                 session,
             )
@@ -1637,17 +1674,20 @@ class PostgreSQLAudit:
         session = orm_execute_state.session
         self._sync_connections(session)
         bind_arguments = getattr(orm_execute_state, "bind_arguments", None) or {}
-        sharded_core = (
-            isinstance(session, ShardedSession) and bind_arguments.get("mapper") is None
-        )
-        if sharded_core and bind_arguments.get("shard_id") is None:
-            # The execute chooser may fan out to multiple shards. There is
-            # no single bind to attribute before routing.
-            return
+        is_sharded = isinstance(session, ShardedSession)
+        shard_id = _named_shard(orm_execute_state) if is_sharded else None
+        if shard_id is not None:
+            bind_arguments = {**bind_arguments, "shard_id": shard_id}
         try:
             statement_bind = session.get_bind(**bind_arguments)
         except UnboundExecutionError:
             return
+        except Exception:
+            if is_sharded and shard_id is None and bind_arguments.get("mapper") is None:
+                # Only the execute chooser can route this, maybe to several shards.
+                # There is no single bind to attribute before that.
+                return
+            raise
         mapper = orm_execute_state.bind_mapper
         if mapper is not None and _is_bulk_dml(orm_execute_state):
             try:
@@ -1658,10 +1698,10 @@ class PostgreSQLAudit:
             # for its engine as well, but cannot add it after the engine.
             if not _is_same_database(mapper_bind, statement_bind):
                 statement_bind = mapper_bind
-        # For an explicit shard, asking the mapper chooser again could
+        # For a named shard, asking the mapper chooser again could
         # select a different database than the one receiving the write.
         transaction_bind = (
-            statement_bind if sharded_core else self._transaction_bind(session)
+            self._transaction_bind(session) if shard_id is None else statement_bind
         )
         if not _is_same_database(transaction_bind, statement_bind):
             # get_bind() may choose the bind by the kind of statement, for example to
@@ -1685,7 +1725,7 @@ class PostgreSQLAudit:
         connection = self._attribute_late(
             session, statement_bind, transaction_bind, audited=audited is None
         )
-        if connection is None or not _can_invoke_statement(orm_execute_state):
+        if connection is None or not _can_invoke_statement(session, bind_arguments):
             return
         result = orm_execute_state.invoke_statement()
         self._fill_placeholder_late(connection)
