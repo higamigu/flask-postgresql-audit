@@ -1372,6 +1372,8 @@ class PostgreSQLAudit:
         self._disabled_transactions: WeakSet[sa.Transaction] = WeakSet()
         # Those of them in which it has not been enabled again since.
         self._paused_transactions: WeakSet[sa.Transaction] = WeakSet()
+        # Those of the first in which a textual ROLLBACK or COMMIT may have changed that.
+        self._unsynced_transactions: WeakSet[sa.Transaction] = WeakSet()
         self._warned_autocommit_pools: WeakSet[sa.Pool] = WeakSet()
         self._warned_missing_engines: WeakSet[sa.Engine] = WeakSet()
         self._warned_unmigrated_engines: WeakSet[sa.Engine] = WeakSet()
@@ -1623,6 +1625,7 @@ class PostgreSQLAudit:
         if transaction is not None:
             self._disabled_transactions.add(transaction)
             self._paused_transactions.add(transaction)
+            self._unsynced_transactions.discard(transaction)
         if session is not None:
             disabled = _pg_audit_disabled_sessions.get()
             if disabled is not None and session in disabled.counts:
@@ -1706,6 +1709,7 @@ class PostgreSQLAudit:
             # Rolling back an explicit transaction can still undo the reset.
             if transaction is not None and not _is_disabled_in_autocommit(connection):
                 self._paused_transactions.discard(transaction)
+                self._unsynced_transactions.discard(transaction)
 
     def _sync_connections(self, session: orm.Session) -> None:
         """Apply a change of ``pg_audit_enabled`` to transactions that are open."""
@@ -1715,17 +1719,19 @@ class PostgreSQLAudit:
                     connection
                     for connection in _open_connections(session)
                     if connection.get_transaction() not in self._paused_transactions
+                    or connection.get_transaction() in self._unsynced_transactions
                     # An explicit transaction may have changed the setting.
                     or _has_autocommit(connection)
                 ],
                 session,
             )
-        elif self._paused_transactions:
+        elif self._paused_transactions or self._unsynced_transactions:
             self._restore_connections(
                 [
                     connection
                     for connection in _open_connections(session)
                     if connection.get_transaction() in self._paused_transactions
+                    or connection.get_transaction() in self._unsynced_transactions
                 ]
             )
 
@@ -1898,6 +1904,8 @@ class PostgreSQLAudit:
         is_ended = not is_dml and _ENDS_SETTINGS.search(statement) is not None
         if is_ended:
             current.sent = None
+            if transaction in self._disabled_transactions:
+                self._unsynced_transactions.add(transaction)
         # It may change the audit tables or the trigger function.
         is_ddl = not is_dml and _DDL_KEYWORD.search(statement) is not None
         if is_ddl:
@@ -1912,8 +1920,11 @@ class PostgreSQLAudit:
         current.is_sending = True
         try:
             is_enabled = self._is_enabled_for_session(session)
-            if is_enabled == (transaction in self._paused_transactions):
-                # The flag has changed, and only this write shows it.
+            if (
+                is_enabled == (transaction in self._paused_transactions)
+                or transaction in self._unsynced_transactions
+            ):
+                # Direct and bulk writes have no other event that does this.
                 self._sync_connections(session)
             if not is_enabled:
                 return
@@ -2144,11 +2155,16 @@ class PostgreSQLAudit:
             }
             is_placeholder = sa.true()
             keeps_actor = sa.true() if values["actor_id"] is None else sa.false()
+        latest_id = (
+            sa.select(sa.func.max(table.c.id))
+            .where(_is_current_transaction(table))
+            .scalar_subquery()
+        )
         # The trigger has written this one for direct writes before the session.
         connection.execute(
             sa.update(table)
             .where(
-                _is_current_transaction(table),
+                table.c.id == latest_id,
                 table.c.actor_id.is_(None),
                 table.c.client_addr.is_(None),
                 is_placeholder,

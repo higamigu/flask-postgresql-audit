@@ -276,6 +276,68 @@ class TestWritesWithAnActor:
             rename_directly(session, row_id, "c")
         assert actors(row_id) == [None, None]
 
+    @pytest.mark.parametrize("how", ["direct", "bulk", "flush"])
+    @pytest.mark.parametrize("block", [True, False])
+    def test_rollback_that_undoes_switching_off(self, row_id, how, block):
+        """The next write switches auditing off again."""
+        engine = db.engine.execution_options(isolation_level="AUTOCOMMIT")
+        with Session(engine) as session:
+            connection = session.connection()
+            insert_directly(session, row_id)
+            connection.exec_driver_sql("BEGIN")
+            try:
+                with audit.disable(session) if block else contextlib.nullcontext():
+                    audit.pg_audit_enabled = block
+                    rename_directly(session, row_id, "b")
+                    connection.exec_driver_sql("ROLLBACK")
+                    self.write(session, row_id, how)
+            finally:
+                audit.pg_audit_enabled = True
+        assert actors(row_id) == [None]
+
+    @staticmethod
+    def write(session, row_id, how):
+        if how == "direct":
+            rename_directly(session, row_id, "c")
+        elif how == "bulk":
+            session.bulk_update_mappings(
+                sa.inspect(Article), [{"id": row_id, "name": "c"}]
+            )
+        else:
+            session.get_one(Article, row_id).name = "c"
+            session.flush()
+
+    @pytest.mark.parametrize("how", ["direct", "bulk", "flush"])
+    def test_textual_savepoint_from_a_disable_block(self, row_id, how):
+        """Rolling it back restores the setting from inside the block."""
+        with Session(db.engine) as session:
+            insert_directly(session, row_id)
+            with audit.disable(session):
+                session.execute(sa.text("SAVEPOINT a"))
+            session.execute(sa.text("ROLLBACK TO SAVEPOINT a"))
+            self.write(session, row_id, how)
+            session.commit()
+        assert actors(row_id) == ["test_actor"] * 2
+
+    @pytest.mark.parametrize("how", ["direct", "bulk", "flush"])
+    @pytest.mark.parametrize("off_first", [True, False])
+    def test_textual_savepoint_from_before_the_flag(self, row_id, how, off_first):
+        """Rolling it back restores the setting from when auditing was on."""
+        with Session(db.engine) as session:
+            insert_directly(session, row_id)
+            session.execute(sa.text("SAVEPOINT a"))
+            try:
+                audit.pg_audit_enabled = False
+                rename_directly(session, row_id, "b")
+                audit.pg_audit_enabled = not off_first
+                session.execute(sa.text("ROLLBACK TO SAVEPOINT a"))
+                audit.pg_audit_enabled = False
+                self.write(session, row_id, how)
+            finally:
+                audit.pg_audit_enabled = True
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
     def test_write_after_the_driver_ended_the_transaction(self, row_id):
         with Session(db.engine) as session:
             insert_directly(session, row_id)
@@ -921,6 +983,24 @@ class TestSource:
             with Session(connection) as session:
                 audit.insert_transaction(session)
                 rename_directly(session, row_id, "b")
+        assert transactions_of(row_id) == [
+            (None, None, "trigger"),
+            ("nightly-job", None, "trigger"),
+        ]
+
+    def test_insert_transaction_keeps_rows_before_the_newest(self, row_id):
+        """Only the newest row can get the actor, as in the trigger."""
+        with db.engine.begin() as connection:
+            connection.execute(sa.insert(Article.__table__).values(id=row_id, name="a"))
+            connection.execute(
+                sa.text("SELECT set_config('flask_pga.actor_id', 'nightly-job', true)")
+            )
+            table = Article.__table__
+            connection.execute(
+                sa.update(table).where(table.c.id == row_id).values(name="b")
+            )
+            with Session(connection) as session:
+                audit.insert_transaction(session)
         assert transactions_of(row_id) == [
             (None, None, "trigger"),
             ("nightly-job", None, "trigger"),
