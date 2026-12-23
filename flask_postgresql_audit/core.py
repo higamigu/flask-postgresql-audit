@@ -1539,8 +1539,13 @@ class PostgreSQLAudit:
             self.receive_connection_commit(connection)
             # psycopg2 commits only a transaction that it began itself. An error must
             # reach the application, because its writes are lost then.
-            connection.exec_driver_sql("COMMIT")
-        _enable_in_autocommit(connection)
+            try:
+                connection.exec_driver_sql("COMMIT")
+            finally:
+                # SQLAlchemy reports no rollback after a failed commit.
+                _enable_in_autocommit(connection)
+        else:
+            _enable_in_autocommit(connection)
 
     def _disable_open_connections(self, session: orm.Session) -> None:
         self._disable_connections(_open_connections(session), session)
