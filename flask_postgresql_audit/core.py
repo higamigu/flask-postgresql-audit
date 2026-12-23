@@ -65,11 +65,17 @@ _DML_KEYWORDS = frozenset(
 _WRITE_KEYWORD = re.compile(
     r"\b(?:insert|update|delete|merge|truncate|copy|call|do|execute)\b", re.IGNORECASE
 )
-_FUNCTION_CALL = re.compile(r'([\w$]+|")\s*\(')
+_FUNCTION_CALL = re.compile(
+    r"(?:\bpg_catalog\s*\.\s*|(?P<schema>\.)\s*)?"
+    r'(?P<name>(?<![\w$])[\w$]++|")\s*\(',
+    re.IGNORECASE,
+)
 # Keywords, types and functions that often precede a parenthesis in a query, and do not
 # write. Any other function may be user-defined.
 _READING_NAME = re.compile(
-    r"pg_\w+"
+    r"pg_(?:(?:try_)?advisory|current|get|has|is|size|table)_\w+"
+    r"|pg_(?:backend_pid|column_size|database_size|encoding_to_char|indexes_size"
+    r"|notify|relation_size|sleep|total_relation_size|typeof)"
     r"|all|and|any|array|array_agg|as|avg|between|bool_and|bool_or|by|case|cast"
     r"|char|coalesce|concat|count|cube|current_setting|date_trunc|dense_rank"
     r"|distinct|else|except|exists|extract|filter|from|greatest|grouping|having|in"
@@ -78,7 +84,8 @@ _READING_NAME = re.compile(
     r"|right|rollup|row|row_number|select|sets|some|string_agg|substring|sum|then"
     r"|to_char|trim|union|unnest|upper|using|values|varchar|when|where"
 )
-_SQL_SPACE = r"(?:\s|/\*[\s\S]*?\*/|--[^\n]*(?:\n|\Z))*"
+# Possessive, because trying every way to split several comments takes exponential time.
+_SQL_SPACE = r"(?:\s|/\*[\s\S]*?\*/|--[^\n]*(?:\n|\Z))*+"
 # PostgreSQL accepts some of these only before the first query of a transaction, and
 # under REPEATABLE READ, a query before LOCK takes the snapshot too early.
 _CONTROL_STATEMENT = re.compile(
@@ -926,7 +933,8 @@ def _may_write(sql: str) -> bool:
     if _WRITE_KEYWORD.search(sql):
         return True
     return any(
-        _READING_NAME.fullmatch(match[1].lower()) is None
+        match["schema"] is not None
+        or _READING_NAME.fullmatch(match["name"].lower()) is None
         for match in _FUNCTION_CALL.finditer(sql)
     )
 
@@ -939,10 +947,9 @@ def _is_current_transaction(table: t.Any) -> sa.ColumnElement[bool]:
 
 
 class _SessionTransaction:
-    """A database transaction that a session uses."""
+    """A database transaction that a session uses, or has used."""
 
-    def __init__(self, session: orm.Session) -> None:
-        self.session = ref(session)
+    def __init__(self) -> None:
         # What was sent last, unless it may have been undone since.
         self.sent: dict[str, t.Any] | None = None
         self.is_sending = False
@@ -1368,20 +1375,19 @@ class PostgreSQLAudit:
         self._warned_autocommit_pools: WeakSet[sa.Pool] = WeakSet()
         self._warned_missing_engines: WeakSet[sa.Engine] = WeakSet()
         self._warned_unmigrated_engines: WeakSet[sa.Engine] = WeakSet()
-        self._followed_connections: WeakSet[sa.Connection] = WeakSet()
         self._session_transactions: WeakKeyDictionary[
             sa.Transaction, _SessionTransaction
         ] = WeakKeyDictionary()
-        # Connections that have ended the transaction of a session that is still in use.
-        self._awaited_transactions: WeakKeyDictionary[
-            sa.Connection, ref[orm.Session]
+        # The sessions that have used each connection, the latest one last.
+        self._connection_sessions: WeakKeyDictionary[
+            sa.Connection, WeakKeyDictionary[orm.Session, None]
         ] = WeakKeyDictionary()
         # By transaction table, and whether there is no actor.
         self._context_statements: dict[tuple[t.Any, bool], sa.Select] = {}
-        # The actor of the current flush of each session, once it is known.
-        self._flush_values: WeakKeyDictionary[orm.Session, dict | None] = (
-            WeakKeyDictionary()
-        )
+        # The latest flush of each session, and its actor once that is known.
+        self._flush_values: WeakKeyDictionary[
+            orm.Session, tuple[ref[t.Any], dict[str, t.Any] | None]
+        ] = WeakKeyDictionary()
 
     def _validate_server_version(self, raw_version: t.Any) -> None:
         try:
@@ -1485,6 +1491,7 @@ class PostgreSQLAudit:
         connection: sa.Connection,
         current: _SessionTransaction | None = None,
         *,
+        session: orm.Session | None = None,
         sql: str | None = None,
     ) -> bool:
         """Return whether a write on a connection can record its transaction.
@@ -1517,7 +1524,6 @@ class PostgreSQLAudit:
         relname = _qualified_table_name(self.Transaction.__table__)
         if type_name is None:
             # Other databases of the session do not need the table.
-            session = None if current is None else current.session()
             bind = None if session is None else self._transaction_bind(session)
             if (
                 engine not in self._warned_missing_engines
@@ -1799,14 +1805,15 @@ class PostgreSQLAudit:
         self._follow_connections(session)
         # Ask for the actor once per flush, and before it, because the getter may use
         # the session. Other databases may not be audited, so they are asked for later.
-        self._flush_values[session] = None
+        values = None
         bind = self._transaction_bind(session)
         if (
             bind is not None
             and bind.engine in self._verified_engines
             and self._is_enabled_for_session(session)
         ):
-            self._flush_values[session] = self._actor_values()
+            values = self._actor_values()
+        self._flush_values[session] = ref(flush_context), values
 
     def receive_after_flush(self, session: orm.Session, flush_context):
         self._flush_values.pop(session, None)
@@ -1847,19 +1854,25 @@ class PostgreSQLAudit:
             or connection.invalidated
         ):
             return
-        if connection not in self._followed_connections:
-            self._followed_connections.add(connection)
+        sessions = self._connection_sessions.get(connection)
+        if sessions is None:
+            sessions = self._connection_sessions[connection] = WeakKeyDictionary()
             event.listen(
                 connection, "before_cursor_execute", self.receive_before_cursor_execute
             )
-        transaction = connection.get_transaction()
-        if transaction is None:
-            # The caller has committed a connection that the session still uses.
-            self._awaited_transactions[connection] = ref(session)
-        elif transaction in self._session_transactions:
-            self._session_transactions[transaction].session = ref(session)
-        else:
-            self._session_transactions[transaction] = _SessionTransaction(session)
+        sessions.pop(session, None)
+        sessions[session] = None
+
+    def _session_of(self, connection: sa.Connection) -> orm.Session | None:
+        """Return the session that uses a connection now.
+
+        It may have ended since, while the caller still uses the connection. Or the caller
+        may have begun another transaction on it, which SQLAlchemy does not report.
+        """
+        for session in reversed(list(self._connection_sessions.get(connection, ()))):
+            if connection in _open_connections(session):
+                return session
+        return None
 
     def receive_before_cursor_execute(
         self,
@@ -1873,12 +1886,10 @@ class PostgreSQLAudit:
         transaction = connection.get_transaction()
         if transaction is None:
             return
-        awaited = self._awaited_transactions.pop(connection, None)
-        session = None if awaited is None else awaited()
-        if session is not None and transaction not in self._session_transactions:
-            self._session_transactions[transaction] = _SessionTransaction(session)
         current = self._session_transactions.get(transaction)
-        if current is None or current.is_sending:
+        if current is None:
+            current = self._session_transactions[transaction] = _SessionTransaction()
+        if current.is_sending:
             return
         is_dml = bool(
             context is not None
@@ -1887,34 +1898,33 @@ class PostgreSQLAudit:
         is_ended = not is_dml and _ENDS_SETTINGS.search(statement) is not None
         if is_ended:
             current.sent = None
-        if not is_dml and _DDL_KEYWORD.search(statement):
-            # It may change the audit tables or the trigger function.
+        # It may change the audit tables or the trigger function.
+        is_ddl = not is_dml and _DDL_KEYWORD.search(statement) is not None
+        if is_ddl:
             current.sent = None
             current.is_checked = False
-        if (
-            not (is_dml or _may_write(statement))
-            or self._is_paused(transaction, current.session())
-            or self._is_audit_table_dml(context)
-        ):
+        if not (is_dml or _may_write(statement)) or self._is_audit_table_dml(context):
+            return
+        session = self._session_of(connection)
+        if session is None:
             return
         # The statements and the getter below may execute statements themselves.
         current.is_sending = True
         try:
+            is_enabled = self._is_enabled_for_session(session)
+            if is_enabled == (transaction in self._paused_transactions):
+                # The flag has changed, and only this write shows it.
+                self._sync_connections(session)
+            if not is_enabled:
+                return
             values = self._send_actor(
-                connection, transaction, current, statement, is_dml=is_dml
+                connection, session, current, statement, is_dml=is_dml
             )
         finally:
             current.is_sending = False
-        current.sent = None if is_ended else values
-
-    def _is_paused(
-        self, transaction: sa.Transaction, session: orm.Session | None
-    ) -> bool:
-        # The first condition can still hold after auditing was enabled in an explicit
-        # transaction. The second one alone says nothing about direct writes.
-        return transaction in self._paused_transactions and not (
-            session is None or self._is_enabled_for_session(session)
-        )
+        current.sent = None if is_ended or is_ddl else values
+        if is_ddl:
+            current.is_checked = False
 
     def _is_audit_table_dml(self, context: t.Any) -> bool:
         """Return whether a statement only changes the audit tables themselves."""
@@ -1929,7 +1939,7 @@ class PostgreSQLAudit:
     def _send_actor(
         self,
         connection: sa.Connection,
-        transaction: sa.Transaction,
+        session: orm.Session,
         current: _SessionTransaction,
         statement: str,
         *,
@@ -1942,11 +1952,17 @@ class PostgreSQLAudit:
             if is_dml or _is_dml_text(statement):
                 self._warn_autocommit(connection)
             return None
-        if not self._check_transaction_table(connection, current, sql=statement):
+        if not self._check_transaction_table(
+            connection, current, session=session, sql=statement
+        ):
             return None
-        if _transaction_owners.setdefault(transaction, self) is not self:
+        transaction = connection.get_transaction()
+        if (
+            transaction is None
+            or _transaction_owners.setdefault(transaction, self) is not self
+        ):
             return None
-        values = self._session_values(current.session())
+        values = self._session_values(session)
         # A new transaction begins if the driver, or a textual COMMIT, ended the last.
         if values == current.sent and not _is_idle(
             connection.connection.dbapi_connection
@@ -1960,25 +1976,30 @@ class PostgreSQLAudit:
             return values
         return None
 
-    def _session_values(self, session: orm.Session | None) -> dict[str, t.Any]:
+    def _session_values(self, session: orm.Session) -> dict[str, t.Any]:
         """Return the actor for the next write of a session."""
-        # bulk_save_objects() and others also set _flushing, but report no flush.
-        is_flushing = (
-            session is not None
-            and session in self._flush_values
-            and getattr(session, "_flushing", True)
+        reference, values = self._flush_values.get(session, (None, None))
+        flush = None if reference is None else reference()
+        # SQLAlchemy does not report the end of a flush that has not come this far.
+        # bulk_save_objects() and others set _flushing too, but do not report a flush.
+        is_flushing = getattr(flush, "transaction", None) is not None and getattr(
+            session, "_flushing", True
         )
-        if session is None or not is_flushing:
-            return self._actor_values()
-        values = self._flush_values[session]
-        if values is None:
-            values = self._flush_values[session] = self._actor_values()
+        if is_flushing and values is not None:
+            return values
+        # A query in the getter would otherwise write pending objects, without an actor.
+        with session.no_autoflush:
+            values = self._actor_values()
+        if is_flushing and reference is not None:
+            self._flush_values[session] = reference, values
         return values
 
     def _actor_values(self) -> dict[str, t.Any]:
+        actor_id = self.get_actor_id()
         return {
             "client_addr": _normalize_client_addr(self.get_client_addr()),
-            "actor_id": self.get_actor_id(),
+            # The settings of PostgreSQL cannot tell an empty text from no value.
+            "actor_id": None if actor_id == "" else actor_id,
         }
 
     def _set_context(self, connection: sa.Connection, values: dict[str, t.Any]) -> bool:
@@ -2075,10 +2096,12 @@ class PostgreSQLAudit:
             # The caller has committed a connection that the session still uses.
             transaction = connection.begin()
         self._follow_connection(session, connection)
-        current = self._session_transactions[transaction]
+        current = self._session_transactions.get(transaction)
+        if current is None:
+            current = self._session_transactions[transaction] = _SessionTransaction()
         current.is_sending = True
         try:
-            if self._check_transaction_table(connection, current):
+            if self._check_transaction_table(connection, current, session=session):
                 values = self._session_values(session)
                 has_source = self._set_context(connection, values)
                 self._write_transaction(connection, values, has_source=has_source)
@@ -2095,10 +2118,32 @@ class PostgreSQLAudit:
     ) -> None:
         """Write the row of the current transaction, unless the newest one fits."""
         table = self.Transaction.__table__
-        is_placeholder = sa.true()
+
+        def setting(name: str) -> sa.ColumnElement[str]:
+            value = sa.func.current_setting(f"flask_pga.{name}", True, type_=sa.Text)
+            return sa.func.nullif(value, "", type_=sa.Text)
+
+        columns: dict[str, sa.ColumnElement[t.Any]]
         if has_source:
-            values = {**values, "source": "session"}
-            is_placeholder = table.c.source == "trigger"
+            # Like the trigger, because the transaction may have kept another actor.
+            columns = {
+                name: sa.cast(setting(name), table.c[name].type) for name in values
+            }
+            columns["source"] = sa.func.coalesce(setting("source"), "trigger")
+            is_placeholder = sa.and_(
+                table.c.source == "trigger", setting("source") == "session"
+            )
+            keeps_actor = sa.false()
+        else:
+            # psycopg2 sends no types, and PostgreSQL compares only equal ones.
+            columns = {
+                name: sa.cast(
+                    sa.literal(value, type_=table.c[name].type), table.c[name].type
+                )
+                for name, value in values.items()
+            }
+            is_placeholder = sa.true()
+            keeps_actor = sa.true() if values["actor_id"] is None else sa.false()
         # The trigger has written this one for direct writes before the session.
         connection.execute(
             sa.update(table)
@@ -2108,7 +2153,7 @@ class PostgreSQLAudit:
                 table.c.client_addr.is_(None),
                 is_placeholder,
             )
-            .values(**values),
+            .values(**columns),
             execution_options=_UNTRANSLATED,
         )
         newest = (
@@ -2118,25 +2163,22 @@ class PostgreSQLAudit:
             .limit(1)
             .subquery()
         )
-
-        def literal(name: str) -> sa.ColumnElement[t.Any]:
-            return sa.literal(values[name], type_=table.c[name].type)
-
-        fits = (
-            newest.c.actor_id.is_not(None) if values["actor_id"] is None else sa.false()
-        ) | sa.and_(
-            newest.c.actor_id.is_not_distinct_from(literal("actor_id")),
-            newest.c.client_addr.is_not_distinct_from(literal("client_addr")),
+        fits = sa.or_(
+            sa.and_(keeps_actor, newest.c.actor_id.is_not(None)),
+            sa.and_(
+                newest.c.actor_id.is_not_distinct_from(columns["actor_id"]),
+                newest.c.client_addr.is_not_distinct_from(columns["client_addr"]),
+            ),
         )
         connection.execute(
             postgresql.insert(table)
             .from_select(
-                ["native_transaction_id", "issued_at", *values],
+                ["native_transaction_id", "issued_at", *columns],
                 sa.select(
                     sa.func.pg_current_xact_id(),
                     # The trigger function from before 1.4.0 uses the latest row.
                     sa.func.timezone("UTC", sa.func.statement_timestamp()),
-                    *(literal(name) for name in values),
+                    *columns.values(),
                 ).where(~sa.exists(sa.select(1).select_from(newest).where(fits))),
             )
             # The unique constraint used before 1.3.0 also rejects an old row
@@ -2213,7 +2255,8 @@ class PostgreSQLAudit:
                 event.remove(orm.Session, event_name, handler)
         # Connections that are still open keep their listener.
         self._session_transactions.clear()
-        self._awaited_transactions.clear()
+        for sessions in self._connection_sessions.values():
+            sessions.clear()
         for transaction, owner in list(_transaction_owners.items()):
             if owner is self:
                 del _transaction_owners[transaction]

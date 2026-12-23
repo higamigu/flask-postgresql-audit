@@ -184,9 +184,9 @@ class TestTransactionColumnGuard:
 
     def _check(self, audit, session, connection=None) -> bool:
         """Check the table for the first write of a session in a transaction."""
-        current = core._SessionTransaction(session)
+        current = core._SessionTransaction()
         return audit._check_transaction_table(
-            connection or session.connection(), current
+            connection or session.connection(), current, session=session
         )
 
     def test_bigint_native_transaction_id_raises_clear_error(self, monkeypatch):
