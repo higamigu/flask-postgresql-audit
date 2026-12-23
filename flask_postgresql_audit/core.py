@@ -1374,6 +1374,8 @@ class PostgreSQLAudit:
         self._paused_transactions: WeakSet[sa.Transaction] = WeakSet()
         # Those of the first in which a textual ROLLBACK or COMMIT may have changed that.
         self._unsynced_transactions: WeakSet[sa.Transaction] = WeakSet()
+        # Those in AUTOCOMMIT mode in which it was disabled after an explicit BEGIN.
+        self._explicit_transactions: WeakSet[sa.Transaction] = WeakSet()
         self._warned_autocommit_pools: WeakSet[sa.Pool] = WeakSet()
         self._warned_missing_engines: WeakSet[sa.Engine] = WeakSet()
         self._warned_unmigrated_engines: WeakSet[sa.Engine] = WeakSet()
@@ -1606,9 +1608,14 @@ class PostgreSQLAudit:
     def _disable_connection(
         self, connection: sa.Connection, session: orm.Session | None = None
     ) -> None:
-        if connection.dialect.name != "postgresql":
+        if (
+            connection.dialect.name != "postgresql"
+            or connection.closed
+            or connection.invalidated
+        ):
             return
-        if _has_autocommit(connection):
+        has_autocommit = _has_autocommit(connection)
+        if has_autocommit:
             # SET LOCAL would end with the statement, or with an explicit transaction.
             # Undo this when the transaction of the sa.Connection ends.
             connection.info[_DISABLED_IN_AUTOCOMMIT] = True
@@ -1626,6 +1633,10 @@ class PostgreSQLAudit:
             self._disabled_transactions.add(transaction)
             self._paused_transactions.add(transaction)
             self._unsynced_transactions.discard(transaction)
+            if has_autocommit and not _is_idle(connection.connection.dbapi_connection):
+                self._explicit_transactions.add(transaction)
+            else:
+                self._explicit_transactions.discard(transaction)
         if session is not None:
             disabled = _pg_audit_disabled_sessions.get()
             if disabled is not None and session in disabled.counts:
@@ -1729,6 +1740,8 @@ class PostgreSQLAudit:
         switch_off: list[sa.Connection] = []
         switch_on: list[sa.Connection] = []
         for connection in connections:
+            if connection.closed or connection.invalidated:
+                continue
             transaction = connection.get_transaction()
             is_paused = transaction in self._paused_transactions
             if is_disabled or connection in held:
@@ -1753,8 +1766,11 @@ class PostgreSQLAudit:
             transaction in self._paused_transactions
             and not connection.closed
             and not connection.invalidated
-            and not _has_autocommit(connection)
-            # The driver has ended the transaction, and SET LOCAL with it.
+            and (
+                transaction in self._explicit_transactions
+                or not _has_autocommit(connection)
+            )
+            # The driver has ended the transaction, which can undo the setting.
             and _is_idle(connection.connection.dbapi_connection)
         )
 
@@ -1796,7 +1812,7 @@ class PostgreSQLAudit:
                 connections = disabled.connections.pop(actual_session, [])
                 # Otherwise _sync_connections() does this once the flag is set again.
                 if self._is_enabled_for_session(actual_session):
-                    self._enable_connections(connections)
+                    self._restore_connections(connections)
             if not disabled.counts and token is not None:
                 _pg_audit_disabled_sessions.reset(token)
 
@@ -1848,7 +1864,10 @@ class PostgreSQLAudit:
         self._flush_values.pop(session, None)
 
     def receive_after_begin(self, session: orm.Session, transaction, connection):
-        if self._is_enabled_for_session(session):
+        if (
+            self._is_enabled_for_session(session)
+            and connection not in self._held_connections()
+        ):
             self._restore_connections([connection])
         else:
             self._disable_connections([connection], session)
@@ -1935,10 +1954,6 @@ class PostgreSQLAudit:
         is_ended = not is_dml and _ENDS_SETTINGS.search(statement) is not None
         # It may change the audit tables or the trigger function.
         is_ddl = not is_dml and _DDL_KEYWORD.search(statement) is not None
-        if is_ended or is_ddl:
-            current.sent = None
-        if is_ddl:
-            current.is_checked = False
         if (is_dml or _may_write(statement)) and not self._is_audit_table_dml(context):
             # The statements and the getter in here may execute statements themselves.
             current.is_sending = True
@@ -1948,7 +1963,6 @@ class PostgreSQLAudit:
                 )
             finally:
                 current.is_sending = False
-        # What was sent just now may not outlive the statement either.
         if is_ended or is_ddl:
             current.sent = None
         if is_ddl:
