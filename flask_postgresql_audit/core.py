@@ -946,20 +946,26 @@ _DISABLED_IN_AUTOCOMMIT = "flask_pga.disabled_in_autocommit"
 _RESET_AUDIT = "RESET flask_pga.enable_audit"
 
 
-def _is_idle(dbapi_connection: t.Any) -> bool:
-    """Return whether the driver reports that no transaction is open.
-
-    The status is 0 then, in both psycopg and psycopg2. Other drivers may not have it.
-    """
+def _transaction_status(dbapi_connection: t.Any) -> int | None:
+    """Return the status that libpq reports, or ``None`` if the driver has none."""
     info = getattr(dbapi_connection, "info", None)
-    return getattr(info, "transaction_status", None) == 0
+    return getattr(info, "transaction_status", None)
 
 
-def _in_autocommit(connection: sa.Connection) -> bool:
-    """Return whether the next statement is a transaction of its own."""
-    # An explicit BEGIN opens a transaction on an AUTOCOMMIT connection as well.
-    return bool(getattr(connection.connection, "autocommit", False)) and _is_idle(
-        connection.connection.dbapi_connection
+def _is_idle(dbapi_connection: t.Any) -> bool:
+    """Return whether the driver reports that no transaction is open."""
+    # The value is the same in psycopg and psycopg2.
+    return _transaction_status(dbapi_connection) == 0
+
+
+def _has_autocommit(connection: sa.Connection) -> bool:
+    """Return whether the connection is in AUTOCOMMIT mode, if the driver tells.
+
+    An explicit BEGIN can still open a transaction on it, see ``_is_idle()``.
+    """
+    return (
+        bool(getattr(connection.connection, "autocommit", False))
+        and _transaction_status(connection.connection.dbapi_connection) is not None
     )
 
 
@@ -1500,12 +1506,12 @@ class PostgreSQLAudit:
     ) -> None:
         if connection.dialect.name != "postgresql":
             return
-        if _in_autocommit(connection):
-            # SET LOCAL would end with the statement. Undo this when the transaction of
-            # the sa.Connection ends, which is as long as SET LOCAL would last.
+        if _has_autocommit(connection):
+            # SET LOCAL would end with the statement, or with an explicit transaction.
+            # Undo this when the transaction of the sa.Connection ends.
             connection.info[_DISABLED_IN_AUTOCOMMIT] = True
             for event_name, handler in (
-                ("commit", _enable_in_autocommit),
+                ("commit", self._enable_after_commit),
                 ("rollback", _enable_after_rollback),
             ):
                 if not event.contains(connection, event_name, handler):
@@ -1523,6 +1529,18 @@ class PostgreSQLAudit:
                 connections = disabled.connections.setdefault(session, [])
                 if connection not in connections:
                     connections.append(connection)
+
+    def _enable_after_commit(self, connection: sa.Connection) -> None:
+        if not _is_disabled_in_autocommit(connection):
+            return
+        if not _is_idle(connection.connection.dbapi_connection):
+            # The actor belongs in the same transaction. The listener that adds it may
+            # be registered after this one, and then finds nothing left to do.
+            self.receive_connection_commit(connection)
+            # psycopg2 commits only a transaction that it began itself. An error must
+            # reach the application, because its writes are lost then.
+            connection.exec_driver_sql("COMMIT")
+        _enable_in_autocommit(connection)
 
     def _disable_open_connections(self, session: orm.Session) -> None:
         self._disable_connections(_open_connections(session), session)
@@ -1564,7 +1582,10 @@ class PostgreSQLAudit:
 
     def _enable_connections(self, connections: list[sa.Connection]) -> None:
         for connection in connections:
-            if (
+            if _is_disabled_in_autocommit(connection):
+                # The setting belongs to the connection, not to a transaction.
+                _enable_in_autocommit(connection)
+            elif (
                 connection.closed
                 or connection.invalidated
                 or not connection.in_transaction()
@@ -1572,15 +1593,13 @@ class PostgreSQLAudit:
                 # A closed or invalidated connection has no transaction left
                 # to re-enable; rolling back also undoes SET LOCAL false.
                 continue
-            try:
-                if _is_disabled_in_autocommit(connection):
-                    _enable_in_autocommit(connection)
-                else:
+            else:
+                try:
                     connection.execute(self.set_local("'true'"))
-            except (DBAPIError, PendingRollbackError):
-                # A failed transaction must be rolled back, which also undoes
-                # SET LOCAL false; do not block restoring the other connections.
-                continue
+                except (DBAPIError, PendingRollbackError):
+                    # A failed transaction must be rolled back, which also undoes
+                    # SET LOCAL false; do not block restoring the other connections.
+                    continue
             transaction = connection.get_transaction()
             # Rolling back an explicit transaction can still undo the reset.
             if transaction is not None and not _is_disabled_in_autocommit(connection):
@@ -1594,11 +1613,8 @@ class PostgreSQLAudit:
                     connection
                     for connection in _open_connections(session)
                     if connection.get_transaction() not in self._paused_transactions
-                    # An explicit COMMIT has ended the effect of SET LOCAL.
-                    or (
-                        _in_autocommit(connection)
-                        and not _is_disabled_in_autocommit(connection)
-                    )
+                    # An explicit transaction may have changed the setting.
+                    or _has_autocommit(connection)
                 ],
                 session,
             )
@@ -1884,7 +1900,7 @@ class PostgreSQLAudit:
         if self._is_enabled_for_session(session):
             self._restore_connections([connection])
         else:
-            self._disable_connection(connection, session)
+            self._disable_connections([connection], session)
 
     def receive_after_soft_rollback(self, session: orm.Session, transaction):
         if not (session.in_transaction() and session.is_active):
@@ -2061,7 +2077,9 @@ class PostgreSQLAudit:
         A transaction row would then belong to another transaction than the write.
         """
         # If the driver does not tell, an unused row is better than a lost actor.
-        if not _in_autocommit(connection):
+        if not _has_autocommit(connection) or not _is_idle(
+            connection.connection.dbapi_connection
+        ):
             return False
         # Engines made by execution_options() share the pool of their parent.
         pool = connection.engine.pool
