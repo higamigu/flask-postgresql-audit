@@ -3,4 +3,4 @@ SELECT coalesce(
         nullif(current_setting(setting, 't'), ''),
         fallback
     );
-$$ LANGUAGE SQL;
+$$ LANGUAGE SQL STABLE PARALLEL SAFE;

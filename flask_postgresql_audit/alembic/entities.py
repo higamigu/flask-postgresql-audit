@@ -11,6 +11,8 @@ AUDIT_ENTITY_MARKER = "_pg_audit_entity"
 
 AUDIT_FUNCTION_SIGNATURES = frozenset(
     {
+        "audit_columns_to_jsonb(row_data record, table_row anyelement)",
+        "audit_row_to_jsonb(row_data record, relid oid)",
         "create_activity()",
         "get_pk_values(relid oid, row_data jsonb)",
         "get_setting(setting text, fallback text)",
@@ -57,15 +59,36 @@ def _audit_entity(entity):
 
 
 def create_activity_factory(**context):
-    context.setdefault(
-        "activity_id_seq_literal",
-        quote_sql_literal(f"{context.get('schema_prefix', '')}pga_activity_id_seq"),
-    )
     sql = parse_template("create_activity.sql", **context)
     return _audit_entity(
         PGFunction(
             schema=context["schema_name"],
             signature="create_activity()",
+            definition=sql["definition"],
+        )
+    )
+
+
+def audit_columns_to_jsonb_factory(**context):
+    sql = parse_template("audit_columns_to_jsonb.sql", **context)
+    return _audit_entity(
+        PGFunction(
+            schema=context["schema_name"],
+            signature="audit_columns_to_jsonb(row_data record, table_row anyelement)",
+            definition=sql["definition"],
+        )
+    )
+
+
+def audit_row_to_jsonb_factory(**context):
+    context["audit_columns_to_jsonb_literal"] = quote_sql_literal(
+        f"{context['schema_prefix']}audit_columns_to_jsonb"
+    )
+    sql = parse_template("audit_row_to_jsonb.sql", **context)
+    return _audit_entity(
+        PGFunction(
+            schema=context["schema_name"],
+            signature="audit_row_to_jsonb(row_data record, relid oid)",
             definition=sql["definition"],
         )
     )

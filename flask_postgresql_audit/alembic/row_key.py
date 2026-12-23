@@ -6,10 +6,14 @@ looks them up in that order. ``op.reorder_pga_row_keys()`` converts existing row
 either direction.
 
 Autogenerate adds the operation to the migration that replaces the function. The table
-lock makes that safe while the application is writing: the triggers compute keys in the
-statement that inserts into ``pga_activity``, so each write either commits before the
-lock is granted, and is converted, or starts after the migration has committed, and uses
-the new function.
+lock makes that safe while the application is writing: before 1.4.0, the triggers compute
+keys in the statement that inserts into ``pga_activity``, so each write either commits
+before the lock is granted, and is converted, or starts after the migration has committed,
+and uses the new function.
+
+Since 1.4.0, the triggers look up the key columns before that statement. When a migration
+from an older version is downgraded, a write that waits for the lock can therefore still
+record its key in name order. The README tells users to stop writes for this.
 """
 
 from __future__ import annotations

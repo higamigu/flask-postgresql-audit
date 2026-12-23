@@ -32,8 +32,44 @@ from tests.utils import REPO_ROOT
 pytestmark = pytest.mark.usefixtures("test_client")
 
 
+# What matters here about the trigger function of the releases before 1.4.0: it calls
+# get_pk_values() for each row, in the statement that inserts into pga_activity.
+OLD_TRIGGER_FUNCTION = """
+CREATE OR REPLACE FUNCTION {prefix}create_activity() RETURNS trigger AS $$
+DECLARE
+    excluded_cols text[] := TG_ARGV[0];
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        INSERT INTO {prefix}pga_activity(schema_name, table_name, verb, row_key,
+            old_data, changed_data, relid, issued_at)
+        SELECT TG_TABLE_SCHEMA, TG_TABLE_NAME, 'insert',
+            {prefix}get_pk_values(TG_RELID, to_jsonb(n)), '{{}}',
+            to_jsonb(n) - excluded_cols, TG_RELID, now() AT TIME ZONE 'UTC'
+        FROM new_table AS n;
+    ELSIF TG_OP = 'DELETE' THEN
+        INSERT INTO {prefix}pga_activity(schema_name, table_name, verb, row_key,
+            old_data, changed_data, relid, issued_at)
+        SELECT TG_TABLE_SCHEMA, TG_TABLE_NAME, 'delete',
+            {prefix}get_pk_values(TG_RELID, to_jsonb(o)),
+            to_jsonb(o) - excluded_cols, '{{}}', TG_RELID, now() AT TIME ZONE 'UTC'
+        FROM old_table AS o;
+    ELSE
+        INSERT INTO {prefix}pga_activity(schema_name, table_name, verb, row_key,
+            old_data, changed_data, relid, issued_at)
+        SELECT TG_TABLE_SCHEMA, TG_TABLE_NAME, 'update',
+            {prefix}get_pk_values(TG_RELID, to_jsonb(n)),
+            to_jsonb(o) - excluded_cols,
+            jsonb_build_object('name', n.name), TG_RELID, now() AT TIME ZONE 'UTC'
+        FROM old_table AS o CROSS JOIN new_table AS n;
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+"""
+
+
 def replace_key_function(project: MigrationProject, order: str) -> None:
-    """Install get_pk_values() as released before 1.3.0, or the current one."""
+    """Install get_pk_values() as released before 1.3.0, or in 1.3.x, and its caller."""
     entity = entities.get_pk_values(**project.audit.context)
     if order == "position":
         assert "ORDER BY a.attname" in entity.definition
@@ -43,6 +79,8 @@ def replace_key_function(project: MigrationProject, order: str) -> None:
     with project.db.engine.begin() as connection:
         for statement in entity.to_sql_statement_create_or_replace():
             connection.execute(statement)
+        prefix = project.audit.context["schema_prefix"]
+        connection.exec_driver_sql(OLD_TRIGGER_FUNCTION.format(prefix=prefix))
 
 
 @contextlib.contextmanager
@@ -377,9 +415,9 @@ class TestGeneratedMigration:
             for part, order in ((upgrade, "name"), (downgrade, "position")):
                 assert part.count("op.reorder_pga_row_keys(") == 1
                 assert part.count(f"order={order!r}") == 1
-                assert part.index("op.reorder_pga_row_keys(") < part.index(
-                    "op.replace_entity("
-                )
+                function = re.search(r"op\.replace_entity\(\w+_get_pk_values\)", part)
+                assert function is not None
+                assert part.index("op.reorder_pga_row_keys(") < function.start()
 
             project.upgrade()
             write(project, "us", 2)
@@ -430,7 +468,7 @@ class TestGeneratedMigration:
             write(project, "us", 2)
             assert row_keys(project) == [["eu", "1"]] * 3 + [["2", "us"]] * 3
 
-            before_function = "    op.replace_entity("
+            before_function = "    op.replace_entity(public_get_pk_values)"
             upgrade, separator, downgrade = source.partition("def downgrade")
             for order in ("name", "position"):
                 options = f"order={order!r}, with_function_change=True"
