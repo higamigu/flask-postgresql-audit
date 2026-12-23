@@ -3,6 +3,10 @@
 Here you can see the full list of changes between each Flask-PostgreSQL-Audit
 release.
 
+## Unreleased
+
+-   Support connections and engines with the execution option `stream_results` or `yield_per`. Since 1.4.0, a `SELECT` that calls a function could fail there with `syntax error at or near "SHOW"`. `disable()`, `pg_audit_enabled = False` and `insert_transaction()` failed there in earlier versions too (#188).
+
 ## 1.4.0 (2026-12-23)
 
 -   Do not fail Core and textual DML through a `ShardedSession` with an `AssertionError`, also for tables that are not audited. Such writes now record the actor on every shard that they reach (#173, contributed by @devoleve).

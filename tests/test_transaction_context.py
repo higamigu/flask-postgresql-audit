@@ -35,6 +35,9 @@ pytestmark = pytest.mark.usefixtures("test_client", "audit_getters")
 
 _row_ids = itertools.count(990001)
 
+# SQLAlchemy cannot write with a server-side cursor either.
+NOT_STREAMED = {"stream_results": False, "yield_per": None}
+
 
 @pytest.fixture
 def row_id():
@@ -689,6 +692,87 @@ class TestSentStatements:
             rename_directly(session, row_id, "b")
             connection.commit()
         assert actors(row_id) == ["test_actor"] * 2
+
+
+class TestStreamedResults:
+    """A server-side cursor cannot execute SHOW, SET or a write."""
+
+    @pytest.fixture(params=["stream_results", "yield_per"])
+    def session(self, request, monkeypatch):
+        """A session whose connection uses such a cursor for every statement."""
+        monkeypatch.setattr(audit, "_verified_engines", core.WeakSet())
+        value = True if request.param == "stream_results" else 10
+        with Session(db.engine) as session:
+            session.connection(execution_options={request.param: value})
+            yield session
+
+    def test_function_call(self, session, row_id):
+        """The first statement of a process that may write checks the audit tables."""
+        statement = sa.text("SELECT abs(:id)")
+        assert session.scalar(statement, {"id": -row_id}) == row_id
+
+    def test_function_that_writes(self, session, row_id):
+        name = f"pga_test_write_{row_id}"
+        with db.engine.begin() as connection:
+            connection.exec_driver_sql(
+                f"CREATE FUNCTION {name}() RETURNS int LANGUAGE sql AS "
+                f"'INSERT INTO article (id, name) VALUES ({row_id}, ''a'') RETURNING id'"
+            )
+        try:
+            assert session.scalar(sa.text(f"SELECT {name}()")) == row_id
+            session.commit()
+        finally:
+            with db.engine.begin() as connection:
+                connection.exec_driver_sql(f"DROP FUNCTION {name}")
+        assert actors(row_id) == ["test_actor"]
+
+    @pytest.mark.parametrize("how", ["disable", "flag"])
+    def test_switching_auditing_off_and_on(self, session, row_id, how):
+        connection = session.connection()
+
+        def write(name: str) -> None:
+            connection.exec_driver_sql(
+                f"INSERT INTO article (id, name) VALUES ({row_id}, '{name}') "
+                "ON CONFLICT (id) DO UPDATE SET name = excluded.name",
+                execution_options=NOT_STREAMED,
+            )
+
+        if how == "disable":
+            with audit.disable(session):
+                write("a")
+        else:
+            try:
+                audit.pg_audit_enabled = False
+                write("a")
+            finally:
+                audit.pg_audit_enabled = True
+        write("b")
+        session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_insert_transaction(self, session, row_id):
+        audit.insert_transaction(session)
+        with contextlib.closing(session.connection().connection.cursor()) as cursor:
+            cursor.execute(f"INSERT INTO article (id, name) VALUES ({row_id}, 'a')")
+        session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_disable_in_autocommit_mode(self, row_id):
+        """With psycopg2, the commit ends an explicit transaction as text."""
+        options = {"isolation_level": "AUTOCOMMIT", "stream_results": True}
+        with Session(db.engine) as session:
+            connection = session.connection(execution_options=options)
+            with audit.disable(session):
+                connection.exec_driver_sql("BEGIN", execution_options=NOT_STREAMED)
+                connection.exec_driver_sql(
+                    f"INSERT INTO article (id, name) VALUES ({row_id}, 'a')",
+                    execution_options=NOT_STREAMED,
+                )
+                session.commit()
+        with db.engine.connect() as connection:
+            count = sa.select(sa.func.count()).where(Article.id == row_id)
+            assert connection.scalar(count) == 1
+        assert actors(row_id) == []
 
 
 @pytest.mark.parametrize(
