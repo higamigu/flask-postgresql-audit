@@ -451,7 +451,9 @@ With inheritance, a table's triggers use the `__audit_args__` of the class that 
 the table:
 
 -   Joined-table inheritance: exclude a parent-table column on the parent class.
--   Single-table inheritance: exclude columns on the topmost class of the table.
+-   Single-table inheritance: exclude columns on the topmost class of the table. That
+    class must use `Audit` itself. If only a subclass does, `ImproperlyConfigured` is
+    raised since 1.4.0. Before, nothing was recorded for it.
 -   Concrete-table inheritance: every class owns its table. It inherits the parent's
     `__audit_args__` unless it sets its own.
 
@@ -511,9 +513,9 @@ Unknown `PostgreSQLAudit` keyword arguments raise `TypeError`.
 
 Use `with audit.disable(session):` to disable auditing for one session. Other
 sessions remain audited. This covers every PostgreSQL connection the session uses,
-also with several binds, except connections in `AUTOCOMMIT` mode. Statements that you
-execute directly on a connection are covered only while the session has a transaction
-open on it, so not between a commit or rollback and the session's next statement.
+also with several binds. Statements that you execute directly on a connection are
+covered only while the session has a transaction open on it, so not between a commit or
+rollback and the session's next statement.
 
 `audit.pg_audit_enabled` is a context-wide property and reports `False` while any
 `disable()` block is active in the current context; use
@@ -525,6 +527,15 @@ context, and back to `True` to enable it again. A transaction that is already op
 follows from the session's next flush or DML through `session.execute()`. Prefer
 `disable(session)`, which also covers other writes on the connections that the session
 has open.
+
+On a connection in `AUTOCOMMIT` mode, both switch auditing off with a setting that
+belongs to the connection instead of the transaction. It is reset when the block, or the
+session's transaction, ends, and at the latest when the connection returns to its pool.
+If the reset fails there, a warning is logged and the connection is discarded, so the next
+user of the pool never gets a connection that is not audited. An external pooler that
+shares one server connection between clients after each transaction, such as PgBouncer
+with `pool_mode = transaction`, breaks this: the setting can reach another client. Do not
+disable auditing in `AUTOCOMMIT` mode there.
 
 ## Enable Alembic Logger
 To see `pg_audit` messages while generating migrations, edit `alembic.ini`
