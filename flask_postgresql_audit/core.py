@@ -1651,7 +1651,7 @@ class PostgreSQLAudit:
         self._disable_connections(_open_connections(session), session)
 
     def _disable_connections(
-        self, connections: t.Iterable[sa.Connection], session: orm.Session
+        self, connections: t.Iterable[sa.Connection], session: orm.Session | None
     ) -> None:
         for connection in connections:
             try:
@@ -1661,18 +1661,20 @@ class PostgreSQLAudit:
                 # again for a savepoint, or to after_begin otherwise.
                 continue
 
+    def _held_connections(self) -> list[sa.Connection]:
+        """Return the connections of all open ``disable()`` blocks."""
+        disabled = _pg_audit_disabled_sessions.get()
+        if disabled is None:
+            return []
+        return [c for connections in disabled.connections.values() for c in connections]
+
     def _restore_connections(self, connections: t.Iterable[sa.Connection]) -> None:
         """Enable connections again where a savepoint may have kept them disabled.
 
         Rolling back a savepoint restores the setting from when it was created,
         which may have been inside a ``disable()`` block that has ended since.
         """
-        disabled = _pg_audit_disabled_sessions.get()
-        in_use = (
-            [c for held in disabled.connections.values() for c in held]
-            if disabled is not None
-            else []
-        )
+        in_use = self._held_connections()
         self._enable_connections(
             [
                 connection
@@ -1711,29 +1713,50 @@ class PostgreSQLAudit:
                 self._paused_transactions.discard(transaction)
                 self._unsynced_transactions.discard(transaction)
 
-    def _sync_connections(self, session: orm.Session) -> None:
-        """Apply a change of ``pg_audit_enabled`` to transactions that are open."""
-        if not self._is_enabled_for_session(session):
-            self._disable_connections(
-                [
-                    connection
-                    for connection in _open_connections(session)
-                    if connection.get_transaction() not in self._paused_transactions
-                    or connection.get_transaction() in self._unsynced_transactions
+    def _sync_connections(
+        self,
+        session: orm.Session | None,
+        connections: t.Collection[sa.Connection],
+    ) -> None:
+        """Apply a change of ``pg_audit_enabled`` to transactions that are open.
+
+        Also repeat the setting where something else has ended or undone it. Without a
+        session, this only switches auditing on again.
+        """
+        is_disabled = session is not None and not self._is_enabled_for_session(session)
+        # Another session that uses the connection may be in a disable() block.
+        held = self._held_connections()
+        switch_off: list[sa.Connection] = []
+        switch_on: list[sa.Connection] = []
+        for connection in connections:
+            transaction = connection.get_transaction()
+            is_paused = transaction in self._paused_transactions
+            if is_disabled or connection in held:
+                if (
+                    not is_paused
+                    or self._is_unsynced(connection)
                     # An explicit transaction may have changed the setting.
                     or _has_autocommit(connection)
-                ],
-                session,
-            )
-        elif self._paused_transactions or self._unsynced_transactions:
-            self._restore_connections(
-                [
-                    connection
-                    for connection in _open_connections(session)
-                    if connection.get_transaction() in self._paused_transactions
-                    or connection.get_transaction() in self._unsynced_transactions
-                ]
-            )
+                ):
+                    switch_off.append(connection)
+            elif _pg_audit_enabled.get() and (
+                is_paused or transaction in self._unsynced_transactions
+            ):
+                switch_on.append(connection)
+        self._disable_connections(switch_off, session)
+        self._restore_connections(switch_on)
+
+    def _is_unsynced(self, connection: sa.Connection) -> bool:
+        """Return whether PostgreSQL may have another setting than was sent last."""
+        transaction = connection.get_transaction()
+        return transaction in self._unsynced_transactions or (
+            transaction in self._paused_transactions
+            and not connection.closed
+            and not connection.invalidated
+            and not _has_autocommit(connection)
+            # The driver has ended the transaction, and SET LOCAL with it.
+            and _is_idle(connection.connection.dbapi_connection)
+        )
 
     @contextmanager
     def disable(self, session: orm.Session | orm.scoped_session[t.Any]):
@@ -1800,14 +1823,14 @@ class PostgreSQLAudit:
         for mapper in audit_mappers:
             _validate_audit_args(mapper.class_, mapper)
         session = orm_execute_state.session
-        self._sync_connections(session)
+        self._sync_connections(session, _open_connections(session))
         self._follow_connections(session)
 
     def receive_before_flush(self, session: orm.Session, flush_context, instances):
         modified = is_session_modified(session)
         if not (modified or session.new or session.deleted or session.dirty):
             return
-        self._sync_connections(session)
+        self._sync_connections(session, _open_connections(session))
         self._follow_connections(session)
         # Ask for the actor once per flush, and before it, because the getter may use
         # the session. Other databases may not be audited, so they are asked for later.
@@ -1897,45 +1920,64 @@ class PostgreSQLAudit:
             current = self._session_transactions[transaction] = _SessionTransaction()
         if current.is_sending:
             return
+        # The driver, or a textual COMMIT, may have ended the transaction. Any statement
+        # begins the next one, so a later write could not tell.
+        if current.sent is not None and _is_idle(
+            connection.connection.dbapi_connection
+        ):
+            current.sent = None
+        if transaction in self._paused_transactions and self._is_unsynced(connection):
+            self._unsynced_transactions.add(transaction)
         is_dml = bool(
             context is not None
             and (context.isinsert or context.isupdate or context.isdelete)
         )
         is_ended = not is_dml and _ENDS_SETTINGS.search(statement) is not None
-        if is_ended:
-            current.sent = None
-            if transaction in self._disabled_transactions:
-                self._unsynced_transactions.add(transaction)
         # It may change the audit tables or the trigger function.
         is_ddl = not is_dml and _DDL_KEYWORD.search(statement) is not None
-        if is_ddl:
+        if is_ended or is_ddl:
             current.sent = None
-            current.is_checked = False
-        if not (is_dml or _may_write(statement)) or self._is_audit_table_dml(context):
-            return
-        session = self._session_of(connection)
-        if session is None:
-            return
-        # The statements and the getter below may execute statements themselves.
-        current.is_sending = True
-        try:
-            is_enabled = self._is_enabled_for_session(session)
-            if (
-                is_enabled == (transaction in self._paused_transactions)
-                or transaction in self._unsynced_transactions
-            ):
-                # Direct and bulk writes have no other event that does this.
-                self._sync_connections(session)
-            if not is_enabled:
-                return
-            values = self._send_actor(
-                connection, session, current, statement, is_dml=is_dml
-            )
-        finally:
-            current.is_sending = False
-        current.sent = None if is_ended or is_ddl else values
         if is_ddl:
             current.is_checked = False
+        if (is_dml or _may_write(statement)) and not self._is_audit_table_dml(context):
+            # The statements and the getter in here may execute statements themselves.
+            current.is_sending = True
+            try:
+                current.sent = self._prepare_write(
+                    connection, transaction, current, statement, is_dml=is_dml
+                )
+            finally:
+                current.is_sending = False
+        # What was sent just now may not outlive the statement either.
+        if is_ended or is_ddl:
+            current.sent = None
+        if is_ddl:
+            current.is_checked = False
+        if is_ended and transaction in self._disabled_transactions:
+            self._unsynced_transactions.add(transaction)
+
+    def _prepare_write(
+        self,
+        connection: sa.Connection,
+        transaction: sa.Transaction,
+        current: _SessionTransaction,
+        statement: str,
+        *,
+        is_dml: bool,
+    ) -> dict[str, t.Any] | None:
+        """Send what the trigger needs, and return the actor if it will stay known."""
+        session = self._session_of(connection)
+        is_enabled = (
+            session is None or self._is_enabled_for_session(session)
+        ) and connection not in self._held_connections()
+        # Direct and bulk writes have no other event that does this.
+        if is_enabled == (transaction in self._paused_transactions) or (
+            self._is_unsynced(connection)
+        ):
+            self._sync_connections(session, [connection])
+        if session is None or not is_enabled:
+            return current.sent
+        return self._send_actor(connection, session, current, statement, is_dml=is_dml)
 
     def _is_audit_table_dml(self, context: t.Any) -> bool:
         """Return whether a statement only changes the audit tables themselves."""
@@ -1974,10 +2016,7 @@ class PostgreSQLAudit:
         ):
             return None
         values = self._session_values(session)
-        # A new transaction begins if the driver, or a textual COMMIT, ended the last.
-        if values == current.sent and not _is_idle(
-            connection.connection.dbapi_connection
-        ):
+        if values == current.sent:
             return values
         if self._set_context(connection, values):
             return values
