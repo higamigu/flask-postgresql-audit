@@ -1202,6 +1202,13 @@ def _row_key_expression(
     return sa.func.jsonb_build_array(*key_parts, type_=JSONB)
 
 
+def _row_key_hash(row_key: sa.ColumnElement[t.Any]) -> sa.ColumnElement[int]:
+    # A literal, because the index is not used if the server gets it as a parameter.
+    return sa.func.jsonb_hash_extended(
+        row_key, sa.literal_column("0"), type_=sa.BigInteger
+    )
+
+
 def _mapper_inheritance_chain(
     mapper: orm.Mapper[t.Any],
 ) -> list[orm.Mapper[t.Any]]:
@@ -2415,6 +2422,10 @@ class PostgreSQLAudit:
                             self.Activity.table_name == table.name,
                             self.Activity.schema_name
                             == self._resolve_table_schema(table),
+                            # For the index, see activity_model_factory().
+                            _row_key_hash(self.Activity.row_key).in_(
+                                [_row_key_hash(row_key) for row_key in row_keys]
+                            ),
                             self.Activity.row_key.in_(row_keys),
                         )
                     )

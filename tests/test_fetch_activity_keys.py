@@ -153,3 +153,42 @@ class TestTimeZone:
             ).one()
             (row,) = db.session.execute(audit.fetch_activity(obj))
             assert obj.__audit_rowkey__ == row.row_key
+
+
+class TestIndexes:
+    def plan(self, statement) -> str:
+        db.session.execute(sa.text("SET LOCAL enable_seqscan = off"))
+        sql = statement.compile(
+            db.engine, compile_kwargs={"render_postcompile": True}
+        )
+        rows = db.session.connection().exec_driver_sql(
+            f"EXPLAIN {sql}", sql.params
+        )
+        return "\n".join(rows.scalars())
+
+    @pytest.mark.parametrize("count", [1, 3])
+    def test_activities_of_instances_are_found_by_key(self, count):
+        """Without an index, this reads the whole table (#36)."""
+        articles = [StringKeyArticle(id=f"key {n}") for n in range(count)]
+        db.session.add_all(articles)
+        db.session.flush()
+
+        plan = self.plan(audit.fetch_activity(articles))
+
+        assert "ix_pga_activity_row" in plan
+        condition = plan.split("ix_pga_activity_row", 1)[1]
+        assert "jsonb_hash_extended" in condition.split("Index Cond:", 1)[1]
+
+    def test_activities_of_a_transaction_are_found_by_its_id(self):
+        activity = audit.Activity
+        plan = self.plan(sa.select(activity.id).where(activity.transaction_id == 1))
+
+        assert "ix_pga_activity_transaction_id" in plan
+
+    def test_do_not_limit_the_length_of_keys(self):
+        """A B-tree entry has at most 2704 bytes. The table's own index compresses."""
+        article = StringKeyArticle(id="long key " * 5000)
+        db.session.add(article)
+        db.session.flush()
+
+        assert fetched_verbs(article) == ["insert"]

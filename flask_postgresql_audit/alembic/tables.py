@@ -6,6 +6,8 @@ import typing as t
 import sqlalchemy as sa
 from alembic.operations import ops
 
+from ..models import ACTIVITY_ROW_INDEX, ACTIVITY_TRANSACTION_INDEX
+
 logger = logging.getLogger("pg_audit.tables")
 
 
@@ -62,6 +64,22 @@ def discard_audit_table_drops(
             if not isinstance(op, (ops.DropTableOp, ops.ModifyTableOps))
             or (op.table_name, op.schema) not in discarded
         ]
+
+
+def skip_existing_activity_indexes(upgrade_ops: ops.OpContainer) -> None:
+    """Let the indexes added in 1.4.0 be built before the migration.
+
+    Building them blocks writes, unless it is done with CONCURRENTLY, which cannot run
+    in the transaction of a migration.
+    """
+    for op in upgrade_ops.ops:
+        if isinstance(op, ops.OpContainer):
+            skip_existing_activity_indexes(op)
+        elif isinstance(op, ops.CreateIndexOp) and op.index_name in (
+            ACTIVITY_ROW_INDEX,
+            ACTIVITY_TRANSACTION_INDEX,
+        ):
+            op.if_not_exists = True
 
 
 def discard_unchanged_foreign_keys(
