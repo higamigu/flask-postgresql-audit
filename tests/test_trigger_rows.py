@@ -141,7 +141,9 @@ class TestValuesThatJsonbRejects:
 
     def test_does_not_evaluate_the_constraint_of_a_domain(self):
         """It may call a function that is not on the search_path of the trigger."""
-        execute("CREATE FUNCTION probe_limit() RETURNS integer AS 'SELECT 10' LANGUAGE sql")
+        execute(
+            "CREATE FUNCTION probe_limit() RETURNS integer AS 'SELECT 10' LANGUAGE sql"
+        )
         execute(
             "CREATE FUNCTION probe_valid(value integer) RETURNS boolean "
             "AS 'BEGIN RETURN value < probe_limit(); END' LANGUAGE plpgsql"
@@ -266,7 +268,9 @@ class TestStatements:
 
     def test_key_columns_are_not_looked_up_for_every_row(self):
         """This made bulk writes about twenty times slower (#43)."""
-        create_audited_table("tenant integer, id integer, n integer, PRIMARY KEY (tenant, id)")
+        create_audited_table(
+            "tenant integer, id integer, n integer, PRIMARY KEY (tenant, id)"
+        )
         execute(f"INSERT INTO {TABLE} VALUES (0, 0, 0)")
         execute(f"UPDATE {TABLE} SET n = n + 1")
         execute(f"DELETE FROM {TABLE}")
@@ -339,8 +343,8 @@ class TestStatements:
             "ts": "'2026-01-01 01:02:03.4'::timestamp",
             "u": "'0b1e8c5e-9d0c-4d9f-8f3c-2a4a0e0d5c11'::uuid",
             "arr": "ARRAY[[1,2],[3,NULL]]",
-            "doc": "'{\"b\": 1.0, \"a\": null}'::jsonb",
-            "js": "'{\"b\": 1.0, \"b\": 2}'::json",
+            "doc": '\'{"b": 1.0, "a": null}\'::jsonb',
+            "js": '\'{"b": 1.0, "b": 2}\'::json',
             "ip": "'10.0.0.1/8'::inet",
             "none": "NULL::text",
         }

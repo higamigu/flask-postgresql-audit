@@ -158,12 +158,8 @@ class TestTimeZone:
 class TestIndexes:
     def plan(self, statement) -> str:
         db.session.execute(sa.text("SET LOCAL enable_seqscan = off"))
-        sql = statement.compile(
-            db.engine, compile_kwargs={"render_postcompile": True}
-        )
-        rows = db.session.connection().exec_driver_sql(
-            f"EXPLAIN {sql}", sql.params
-        )
+        sql = statement.compile(db.engine, compile_kwargs={"render_postcompile": True})
+        rows = db.session.connection().exec_driver_sql(f"EXPLAIN {sql}", sql.params)
         return "\n".join(rows.scalars())
 
     @pytest.mark.parametrize("count", [1, 3])
