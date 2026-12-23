@@ -14,7 +14,7 @@ BEGIN
         SELECT a.attname::text
         FROM pg_index AS i
             JOIN pg_attribute AS a ON a.attrelid = i.indrelid
-                AND a.attnum = ANY(i.indkey)
+                AND a.attnum = ANY(i.indkey[0:i.indnkeyatts - 1])
         WHERE i.indrelid = TG_RELID
             AND i.indisprimary
         ORDER BY a.attname
