@@ -243,9 +243,9 @@ class TestTimeZone:
             at: Mapped[datetime] = mapped_column(Timestamp, primary_key=True)
 
         set_time_zone("Asia/Jakarta")
-        keys = core._row_key_expressions(sa.inspect(Decorated), (NOON,))
+        query = core._select_row_keys(sa.inspect(Decorated), [(NOON,)])
 
-        assert [db.session.scalar(sa.select(key)) for key in keys] == [
+        assert db.session.scalars(query).all() == [
             ["2026-03-29T12:00:00+00:00"],
             ["2026-03-29T19:00:00+07:00"],
         ]
@@ -381,9 +381,32 @@ class TestOtherSettings:
         assert core._recorded_text(sa.column("id", type_)) is None
         assert core._recorded_text(sa.column("id", sa.ARRAY(type_))) is None
 
+    @pytest.mark.parametrize("days", [-2, -1, 0, 1])
+    @pytest.mark.parametrize("seconds", [0, 1.5, 3600, 86399])
+    @pytest.mark.parametrize("reader", OTHER_SETTINGS, ids=lambda s: s["IntervalStyle"])
+    def test_interval_with_different_signs(self, reader, days, seconds):
+        """In the SQL standard, one sign at the beginning applies to the whole value."""
+
+        class Base(DeclarativeBase):
+            pass
+
+        class Job(Base):
+            __tablename__ = "job"
+            every: Mapped[timedelta] = mapped_column(primary_key=True)
+
+        every = timedelta(days=days, seconds=seconds)
+        query = core._select_row_keys(sa.inspect(Job), [(every,)])
+        self.set(SETTINGS_OF_THE_TRIGGERS)
+        value = sa.func.make_interval(0, 0, 0, days, 0, 0, seconds)
+        recorded = db.session.scalar(sa.select(core._json_text(value)))
+
+        self.set(reader)
+
+        assert db.session.scalars(query).first() == [recorded]
+
 
 class TestIndexes:
-    def plan(self, statement) -> str:
+    def plan(self, statement, table_name: str = "string_key_article") -> str:
         """Return the plan for a table with some rows.
 
         All indexes of an empty table cost the same once autovacuum has seen it.
@@ -395,7 +418,7 @@ class TestIndexes:
                 ["schema_name", "table_name", "row_key", "transaction_id"],
                 sa.select(
                     sa.literal("public"),
-                    sa.literal("string_key_article"),
+                    sa.literal(table_name),
                     sa.func.jsonb_build_array(sa.cast(number, sa.Text)),
                     sa.null(),
                 ),
@@ -418,6 +441,59 @@ class TestIndexes:
         assert "ix_pga_activity_row" in plan
         condition = plan.split("ix_pga_activity_row", 1)[1]
         assert "jsonb_hash_extended" in condition.split("Index Cond:", 1)[1]
+
+    @pytest.mark.parametrize("count", [1, 3])
+    def test_keys_that_depend_on_settings_are_calculated_once(self, count):
+        """Not once per activity, because the expressions are expensive."""
+        readings = [Reading(sensor=n, at=NOON) for n in range(count)]
+        db.session.add_all(readings)
+        db.session.flush()
+        statement = audit.fetch_activity(readings)
+
+        plan = self.plan(statement, "reading")
+
+        assert "ix_pga_activity_row" in plan
+        index, rest = plan.split("ix_pga_activity_row", 1)[1].split("Filter:", 1)
+        assert "jsonb_hash_extended" in index.split("Index Cond:", 1)[1]
+        assert "regexp_replace" not in rest.split("\n", 1)[0]
+
+    @pytest.mark.parametrize(
+        ("type_", "value"),
+        [
+            (postgresql.INTERVAL(), timedelta(days=1)),
+            (postgresql.DATERANGE(), Range(date(2026, 3, 29), None)),
+            (sa.LargeBinary(), b"a"),
+        ],
+        ids=str,
+    )
+    def test_number_of_parameters(self, type_, value):
+        """psycopg 3 allows 65535, so each object must only add its own key."""
+
+        class Base(DeclarativeBase):
+            pass
+
+        class Item(Audit, Base):
+            __tablename__ = "item"
+            id: Mapped[t.Any] = mapped_column(type_, primary_key=True)
+
+        def parameters(count: int) -> int:
+            items = [Item(id=value) for _ in range(count)]
+            for item in items:
+                orm.make_transient_to_detached(item)
+            statement = audit.fetch_activity(items).compile(
+                db.engine, compile_kwargs={"render_postcompile": True}
+            )
+            return len(statement.params)
+
+        assert parameters(12) - parameters(2) == 10
+
+    def test_statement_for_one_instance_can_be_cached(self):
+        """Compiling it takes longer than executing it."""
+        reading = Reading(sensor=1, at=NOON)
+        db.session.add(reading)
+        db.session.flush()
+
+        assert audit.fetch_activity(reading)._generate_cache_key() is not None
 
     def test_activities_of_a_transaction_are_found_by_its_id(self):
         activity = audit.Activity

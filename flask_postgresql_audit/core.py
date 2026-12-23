@@ -6,6 +6,7 @@ import re
 import typing as t
 from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar, Token
+from datetime import timedelta
 from weakref import WeakKeyDictionary, WeakSet, ref
 
 import sqlalchemy as sa
@@ -1355,28 +1356,10 @@ def _array_text(
     )
 
 
-def _row_key_expressions(
+def _row_key_values(
     mapper: orm.Mapper[t.Any], identity: tuple[t.Any, ...]
-) -> list[sa.ColumnElement[t.Any]]:
-    """Return the keys that an object may have been recorded with."""
-    with_session_settings = _row_key_expression(mapper, identity)
-    if all(
-        _recorded_text(column) is None
-        for column in mapper.local_table.c
-        if column.primary_key
-    ):
-        return [with_session_settings]
-    # Before 1.4.0, keys depended on the settings of the session that wrote them. These
-    # are not known, so assume that they are the ones of the session that reads them.
-    return [
-        _row_key_expression(mapper, identity, as_recorded=True),
-        with_session_settings,
-    ]
-
-
-def _row_key_expression(
-    mapper: orm.Mapper[t.Any], identity: tuple[t.Any, ...], *, as_recorded: bool = False
-) -> sa.ColumnElement[t.Any]:
+) -> list[tuple[sa.ColumnElement[t.Any], t.Any]]:
+    """Return the primary key of the mapper's own table in the order of ``row_key``."""
     value_by_column: dict[sa.ColumnElement[t.Any], t.Any] = {}
     for base_column, value in zip(mapper.primary_key, identity, strict=True):
         value_by_column[base_column] = value
@@ -1396,7 +1379,7 @@ def _row_key_expression(
         (column for column in mapper.local_table.c if column.primary_key),
         key=lambda column: _stored_name(column.name),
     )
-    key_parts = []
+    values = []
     for column in local_pk_columns:
         if column not in value_by_column:
             table_name = getattr(mapper.local_table, "name", mapper.local_table)
@@ -1405,12 +1388,110 @@ def _row_key_expression(
                 f"{table_name!r} does not correspond to an "
                 "inherited primary key column"
             )
-        value = sa.cast(
-            sa.literal(value_by_column[column], type_=column.type), column.type
+        values.append((column, value_by_column[column]))
+    return values
+
+
+def _bound_key_value(
+    column: sa.ColumnElement[t.Any], value: t.Any
+) -> sa.ColumnElement[t.Any]:
+    type_: sa.types.TypeEngine[t.Any] = column.type
+    if (
+        isinstance(value, timedelta)
+        and isinstance(type_, (sa.Interval, postgresql.INTERVAL))
+        and isinstance(_postgresql_type(type_), postgresql.INTERVAL)
+    ):
+        # With IntervalStyle = 'sql_standard', a sign that is only at the beginning
+        # applies to all fields. This is how psycopg2 sends them.
+        text = f"{value.days:+} days {value.seconds:+}.{value.microseconds:06} seconds"
+        return sa.cast(sa.literal(text, sa.Text), type_)
+    return sa.cast(sa.literal(value, type_=type_), type_)
+
+
+def _row_key_expression(
+    mapper: orm.Mapper[t.Any], identity: tuple[t.Any, ...]
+) -> sa.ColumnElement[t.Any]:
+    return sa.func.jsonb_build_array(
+        *(
+            _json_text(_bound_key_value(column, value))
+            for column, value in _row_key_values(mapper, identity)
+        ),
+        type_=JSONB,
+    )
+
+
+def _select_row_keys(
+    mapper: orm.Mapper[t.Any], identities: t.Sequence[tuple[t.Any, ...]]
+) -> sa.Select[t.Any]:
+    """Select the keys that objects may have been recorded with.
+
+    Before 1.4.0, keys depended on the settings of the session that wrote them. These
+    are not known, so assume that they are the ones of the session that reads them.
+    """
+    rows = [
+        [
+            _bound_key_value(column, value).label(f"value_{number}")
+            for number, (column, value) in enumerate(_row_key_values(mapper, identity))
+        ]
+        for identity in identities
+    ]
+    values: sa.FromClause
+    if len(rows) == 1:
+        # SQLAlchemy does not cache statements with VALUES.
+        values = sa.select(*rows[0]).subquery("key_values")
+    else:
+        columns = [sa.column(value.name, value.type) for value in rows[0]]
+        values = sa.values(*columns, name="key_values").data(
+            [tuple(value.element for value in row) for row in rows]
         )
-        text = _recorded_text(value) if as_recorded else None
-        key_parts.append(_json_text(value) if text is None else text)
-    return sa.func.jsonb_build_array(*key_parts, type_=JSONB)
+    with_session_settings = [_json_text(column) for column in values.c]
+    as_recorded = [
+        _json_text(column) if text is None else text
+        for column, text in ((column, _recorded_text(column)) for column in values.c)
+    ]
+    keys = postgresql.array(
+        [
+            sa.func.jsonb_build_array(*parts, type_=JSONB)
+            for parts in (as_recorded, with_session_settings)
+        ]
+    )
+    return sa.select(sa.func.unnest(keys, type_=JSONB).label("row_key"))
+
+
+def _has_row_key(
+    row_key: sa.ColumnElement[t.Any],
+    mapper: orm.Mapper[t.Any],
+    identities: t.Sequence[tuple[t.Any, ...]],
+) -> sa.ColumnElement[bool]:
+    """Return whether a recorded key is the one of an object.
+
+    Compare the hash as well, for the index: see activity_model_factory().
+    """
+    if all(
+        _recorded_text(column) is None
+        for column in mapper.local_table.c
+        if column.primary_key
+    ):
+        row_keys = [_row_key_expression(mapper, identity) for identity in identities]
+        return sa.and_(
+            _row_key_hash(row_key).in_([_row_key_hash(key) for key in row_keys]),
+            row_key.in_(row_keys),
+        )
+    # These expressions are expensive. In a subquery, PostgreSQL calculates them only
+    # once, instead of once per activity.
+    keys = _select_row_keys(mapper, identities).subquery("keys")
+
+    def any_of(key: sa.ColumnElement[t.Any]) -> sa.ColumnElement[t.Any]:
+        return sa.any_(
+            sa.func.array(
+                sa.select(key).scalar_subquery(), type_=postgresql.ARRAY(key.type)
+            )
+        )
+
+    return sa.and_(
+        _row_key_hash(row_key) == any_of(_row_key_hash(keys.c.row_key)),
+        row_key == any_of(keys.c.row_key),
+    )
 
 
 def _row_key_hash(row_key: sa.ColumnElement[t.Any]) -> sa.ColumnElement[int]:
@@ -2825,21 +2906,14 @@ class PostgreSQLAudit:
                     continue
                 for chain_mapper in _mapper_inheritance_chain(mapper):
                     table = t.cast(sa.Table, chain_mapper.local_table)
-                    row_keys = [
-                        row_key
-                        for identity in identities
-                        for row_key in _row_key_expressions(chain_mapper, identity)
-                    ]
                     conditions.append(
                         sa.and_(
                             self.Activity.table_name == table.name,
                             self.Activity.schema_name
                             == self._resolve_table_schema(table),
-                            # For the index, see activity_model_factory().
-                            _row_key_hash(self.Activity.row_key).in_(
-                                [_row_key_hash(row_key) for row_key in row_keys]
+                            _has_row_key(
+                                self.Activity.row_key, chain_mapper, identities
                             ),
-                            self.Activity.row_key.in_(row_keys),
                         )
                     )
 
