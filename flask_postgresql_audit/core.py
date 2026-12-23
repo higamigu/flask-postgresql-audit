@@ -1956,7 +1956,10 @@ class PostgreSQLAudit:
                     and _sqlstate(exc) != _IN_FAILED_TRANSACTION
                 ):
                     # This has made the transaction fail, so the caller must know.
-                    error = error or exc
+                    if error is None:
+                        error = exc
+                    else:
+                        logger.warning("Another transaction has failed: %s", exc)
         if error is not None:
             raise error
 
