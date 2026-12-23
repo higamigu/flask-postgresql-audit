@@ -16,6 +16,7 @@ release.
 -   Support models that use SQLAlchemy's `AbstractConcreteBase`. The tables of its subclasses are audited, not the union to which the base is mapped. Before, `init_app()` raised `UnmappedClassError` if there was such a model, even if it was not audited, or the generated migration failed with `relation "public.pjoin" does not exist` (#156).
 -   Document that a write to an audited table fails if a value is too large for `jsonb`, which is about 134 MB for `bytea`, even if its column is excluded (#192).
 -   Keep the actor, and keep auditing off in a `disable()` block, after `RESET ALL`, `RESET flask_pga.*` or `DISCARD ALL`. Before, later writes in the transaction could lose their actor, and were recorded inside the block (#195).
+-   Do not send the actor before a statement such as `SET TRANSACTION` or `LOCK TABLE` because of a word or semicolon in one of its comments or strings, which some tracing tools add. Since 1.4.0, `SET TRANSACTION ISOLATION LEVEL` could fail with `must be called before any query` (#196).
 
 ## 1.4.0 (2026-12-23)
 
