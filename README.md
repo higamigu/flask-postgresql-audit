@@ -455,6 +455,9 @@ attribute names. An update that changes only excluded columns creates no
 `update` activity. Changing the list changes the generated triggers, so run
 `flask db migrate` and `flask db upgrade` after changing it.
 
+The trigger converts the whole row before it removes the excluded columns, so excluding a
+column does not avoid the [size limit](#how-values-are-recorded) of a value.
+
 `__audit_args__` is validated when audit triggers are registered and after
 mapper configuration, as well as before autogenerate and audited object
 modification checks. Validation fails closed: unsupported keys, string or
@@ -470,7 +473,8 @@ the table:
     class must use `Audit` itself. If only a subclass does, `ImproperlyConfigured` is
     raised since 1.4.0. Before, nothing was recorded for it.
 -   Concrete-table inheritance: every class owns its table. It inherits the parent's
-    `__audit_args__` unless it sets its own.
+    `__audit_args__` unless it sets its own. An `AbstractConcreteBase` has no table, so
+    only its subclasses are audited.
 
 A subclass that excludes a column which the owning class still audits raises
 `ImproperlyConfigured` since 1.3.1. Before, the `exclude` had no effect and the column
@@ -502,6 +506,12 @@ Values are recorded as PostgreSQL converts them to `jsonb`. Since 1.4.0:
 -   Virtual generated columns, which PostgreSQL 18 added, are left out, because triggers do
     not see their values. Before, they were recorded as `null`. Calculate them from the
     recorded columns instead. `STORED` generated columns are recorded.
+
+A write to an audited table fails with `string too long to represent as jsonb string` if a
+value is too large for `jsonb`, which limits a string to 268,435,455 bytes. `bytea` values
+are recorded as hexadecimal text, so their limit is about 134 MB. This also applies to
+excluded columns. Store larger values in a table that is not audited or outside the
+database, or [disable auditing](#disabling-auditing) for the write.
 
 ### Cost of auditing bulk writes
 
