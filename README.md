@@ -309,8 +309,9 @@ installed, and `NULL` otherwise. Pass `actor_id_getter` to change it.
 The getter is called once for every flush of a `Session`, and before every other statement
 of a `Session` that may write, whether or not the table is audited. This includes writes
 made outside a request, such as in CLI commands and background jobs. An exception raised by
-the getter makes the write fail, so return `None` when there is no user. The getter may read
-from the database with the same `Session`.
+the getter makes the write fail, so return `None` when there is no user. An empty string
+means the same. The getter may read from the database with the same `Session`; pending
+objects are not flushed for these queries.
 
 This example uses `flask_jwt_extended`, whose `current_user` requires a
 `user_lookup_loader`:
@@ -381,6 +382,9 @@ it or select it explicitly.
 -   If a `Session` joins a transaction in which its connection has already changed audited
     tables, the row of these activities receives the Session's actor when the `Session`
     changes an audited table as well.
+-   If you pass a connection to a `Session` and use its transaction after the `Session` has
+    ended, later writes in that transaction keep the actor that the `Session` has sent, if
+    any.
 -   Statements that you execute with a cursor of the driver, such as `COPY` with psycopg, do
     not pass through SQLAlchemy. Call `audit.insert_transaction(session)` before them to
     send the actor.
@@ -555,9 +559,9 @@ audited.
 
 You can also set `audit.pg_audit_enabled = False` to disable auditing in the current
 context, and back to `True` to enable it again. A transaction that is already open
-follows from the session's next flush or DML through `session.execute()`. Prefer
-`disable(session)`, which also covers other writes on the connections that the session
-has open.
+follows from the session's next write. Statements that you execute with a cursor of the
+driver do not count. Prefer `disable(session)`, which takes effect at once on the
+connections that the session has open.
 
 On a connection in `AUTOCOMMIT` mode, both switch auditing off with a setting that
 belongs to the connection instead of the transaction. It is reset when the block, or the
@@ -568,9 +572,8 @@ next user of the pool never gets a connection that is not audited.
 If auditing is switched off this way during a transaction that you began by sending
 `BEGIN` yourself, `commit()` and `rollback()` of the session end that transaction, also
 with psycopg2, which otherwise ignores it. If you sent `BEGIN` inside the block and send
-`ROLLBACK` yourself after it, that also undoes the reset, so statements that you execute
-directly on the connection are not audited until the session's next flush, DML, commit or
-rollback.
+`ROLLBACK` yourself after it, that also undoes the reset. The session's next write, commit
+or rollback repeats it.
 
 An external pooler that shares one server connection between clients after each
 transaction, such as PgBouncer with `pool_mode = transaction`, breaks this: the setting
