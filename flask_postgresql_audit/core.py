@@ -479,6 +479,16 @@ def _validate_audit_args(
         return columns
     mapper = mapper or sa.inspect(cls)
     owners = _table_owners(mapper)
+    table_owner = owners[mapper.local_table]
+    if not issubclass(table_owner, Audit):
+        owner_name = table_owner.__name__
+        table_name = getattr(mapper.local_table, "name", mapper.local_table)
+        raise ImproperlyConfigured(
+            f"{model_name} uses Audit, but its rows are in table {table_name!r} of "
+            f"{owner_name}, which does not. The table has no triggers, so nothing "
+            f"would be recorded. Add Audit to {owner_name} and generate a migration, "
+            f"which audits all rows of the table, or remove Audit from {model_name}."
+        )
     table_columns = {column.name for table in owners for column in table.c}
     missing = [column for column in columns if column not in table_columns]
     concrete = next((m for m in mapper.iterate_to_root() if m.concrete), None)
