@@ -531,13 +531,18 @@ has open.
 On a connection in `AUTOCOMMIT` mode, both switch auditing off with a setting that
 belongs to the connection instead of the transaction. It is reset when the block, or the
 session's transaction, ends, and at the latest when the connection returns to its pool.
-If the reset fails there, a warning is logged and the connection is discarded, so the next
-user of the pool never gets a connection that is not audited. If you send `BEGIN` yourself
-on such a connection, `commit()` and `rollback()` of the session end that transaction, also
-with psycopg2, which otherwise ignores it. An external pooler that
-shares one server connection between clients after each transaction, such as PgBouncer
-with `pool_mode = transaction`, breaks this: the setting can reach another client. Do not
-disable auditing in `AUTOCOMMIT` mode there.
+If the reset fails there, a warning is logged and the connection is discarded, so the
+next user of the pool never gets a connection that is not audited.
+
+If auditing is switched off this way during a transaction that you began by sending
+`BEGIN` yourself, `commit()` and `rollback()` of the session end that transaction, also
+with psycopg2, which otherwise ignores it. If you send `ROLLBACK` yourself after the
+block instead, it also undoes the reset, so statements that you execute directly on the
+connection are not audited until the session's next flush, DML or commit.
+
+An external pooler that shares one server connection between clients after each
+transaction, such as PgBouncer with `pool_mode = transaction`, breaks this: the setting
+can reach another client. Do not disable auditing in `AUTOCOMMIT` mode there.
 
 ## Enable Alembic Logger
 To see `pg_audit` messages while generating migrations, edit `alembic.ini`
