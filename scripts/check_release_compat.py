@@ -55,6 +55,12 @@ KNOWN_INCOMPATIBLE: dict[str, dict[str, tuple[str, str]]] = {
             'constraint "pga_transaction_unique_native_tx_id"',
         ),
     },
+    "1.3.3": {
+        PREVIOUS_AFTER: (
+            "1.4.0 records timestamptz keys in UTC, not in the session's TimeZone",
+            "fetch_activity(compat_reading) found 0 of 2 rows",
+        ),
+    },
 }
 
 

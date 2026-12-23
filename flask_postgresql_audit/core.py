@@ -14,6 +14,7 @@ from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event, orm
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.dialects.postgresql import JSONB, TSTZRANGE
 from sqlalchemy.exc import (
     DBAPIError,
     InternalError,
@@ -37,7 +38,7 @@ from .alembic.setup import (
     unregister_entities,
 )
 from .models import activity_model_factory, transaction_model_factory
-from .utils import load_template, quote_identifier, quote_sql_literal
+from .utils import load_template, quote_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -270,6 +271,11 @@ def _stored_name(name: str) -> str:
     return name.encode()[:63].decode(errors="ignore")
 
 
+def _key_argument(column: sa.Column[t.Any]) -> sa.ColumnElement[t.Any]:
+    utc_text = _utc_key_text(column)
+    return column if utc_text is None else utc_text
+
+
 def _audit_properties_for(
     mapper: orm.Mapper[t.Any], class_: type[t.Any]
 ) -> dict[str, orm.ColumnProperty[t.Any]]:
@@ -287,7 +293,7 @@ def _audit_properties_for(
             for column in key_columns
             for argument in (
                 sa.cast(sa.literal(_stored_name(column.name)), sa.Text),
-                column,
+                _key_argument(column),
             )
         )
     )
@@ -1089,8 +1095,76 @@ def _normalize_client_addr(addr: t.Any) -> str | None:
     return text
 
 
-def _row_key_expression(
+_postgresql_dialect = postgresql.dialect()
+
+
+def _json_text(value: sa.ColumnElement[t.Any]) -> sa.ColumnElement[str]:
+    """Return the text of a value in JSON, which is how keys are recorded."""
+    return sa.func.to_jsonb(value, type_=JSONB).op("#>>", return_type=sa.Text())(
+        sa.literal_column("'{}'::text[]")
+    )
+
+
+def _utc_key_text(value: sa.ColumnElement[t.Any]) -> sa.ColumnElement[str] | None:
+    """Return the text that a value has in JSON if the session's TimeZone is UTC.
+
+    The triggers record keys in UTC, but the session that reads them may use another
+    time zone. Return None if it does not matter for the type of the value.
+    """
+    type_ = value.type
+    while isinstance(type_, sa.types.TypeDecorator):
+        type_ = type_.load_dialect_impl(_postgresql_dialect)
+    type_ = type_.dialect_impl(_postgresql_dialect)
+
+    if isinstance(type_, sa.DateTime) and type_.timezone:
+        text = _json_text(sa.func.timezone("UTC", value))
+        return sa.case(
+            (
+                sa.func.isfinite(value),
+                sa.func.regexp_replace(text, "( BC)?$", r"+00:00\1"),
+            ),
+            else_=text,
+        )
+    if isinstance(type_, TSTZRANGE):
+        bounds = sa.func.concat(
+            sa.case((sa.func.lower_inc(value), "["), else_="("),
+            sa.case((sa.func.upper_inc(value), "]"), else_=")"),
+        )
+        text = _json_text(
+            sa.func.tsrange(
+                sa.func.timezone("UTC", sa.func.lower(value)),
+                sa.func.timezone("UTC", sa.func.upper(value)),
+                bounds,
+            )
+        )
+        return sa.case(
+            (sa.func.isempty(value), "empty"),
+            else_=sa.func.regexp_replace(text, r"(:\d\d:\d\d(\.\d+)?)", r"\1+00", "g"),
+        )
+    return None
+
+
+def _row_key_expressions(
     mapper: orm.Mapper[t.Any], identity: tuple[t.Any, ...]
+) -> list[sa.ColumnElement[t.Any]]:
+    """Return the keys that an object may have been recorded with."""
+    recorded_in_session_time_zone = _row_key_expression(mapper, identity)
+    if all(
+        _utc_key_text(column) is None
+        for column in mapper.local_table.c
+        if column.primary_key
+    ):
+        return [recorded_in_session_time_zone]
+    # Before 1.4.0, keys had the TimeZone of the session that wrote them. It is not known,
+    # so assume that it is the one of the session that reads them.
+    return [
+        _row_key_expression(mapper, identity, in_utc=True),
+        recorded_in_session_time_zone,
+    ]
+
+
+def _row_key_expression(
+    mapper: orm.Mapper[t.Any], identity: tuple[t.Any, ...], *, in_utc: bool = False
 ) -> sa.ColumnElement[t.Any]:
     value_by_column: dict[sa.ColumnElement[t.Any], t.Any] = {}
     for base_column, value in zip(mapper.primary_key, identity, strict=True):
@@ -1120,15 +1194,12 @@ def _row_key_expression(
                 f"{table_name!r} does not correspond to an "
                 "inherited primary key column"
             )
-        key_parts.append(
-            sa.func.to_jsonb(
-                sa.cast(
-                    sa.literal(value_by_column[column], type_=column.type),
-                    column.type,
-                )
-            ).op("#>>")(sa.literal_column("'{}'::text[]"))
+        value = sa.cast(
+            sa.literal(value_by_column[column], type_=column.type), column.type
         )
-    return sa.func.jsonb_build_array(*key_parts)
+        utc_text = _utc_key_text(value) if in_utc else None
+        key_parts.append(_json_text(value) if utc_text is None else utc_text)
+    return sa.func.jsonb_build_array(*key_parts, type_=JSONB)
 
 
 def _mapper_inheritance_chain(
@@ -1485,9 +1556,6 @@ class PostgreSQLAudit:
         ctx = {
             "schema_name": schema_name,
             "schema_prefix": schema_prefix,
-            "activity_id_seq_literal": quote_sql_literal(
-                f"{schema_prefix}pga_activity_id_seq"
-            ),
             "revoke_cmd": f"REVOKE ALL ON {schema_prefix}pga_activity FROM public;",
         }
         if self.options.get("jsonb_subtract_verbose"):
@@ -2338,8 +2406,9 @@ class PostgreSQLAudit:
                 for chain_mapper in _mapper_inheritance_chain(mapper):
                     table = t.cast(sa.Table, chain_mapper.local_table)
                     row_keys = [
-                        _row_key_expression(chain_mapper, identity)
+                        row_key
                         for identity in identities
+                        for row_key in _row_key_expressions(chain_mapper, identity)
                     ]
                     conditions.append(
                         sa.and_(
