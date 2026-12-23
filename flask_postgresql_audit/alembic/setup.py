@@ -291,7 +291,21 @@ def _operation_bucket(op: ops.MigrateOperation) -> int:
 
 
 def _reorder_ops(operation_list: list[ops.MigrateOperation]):
-    return sorted(operation_list, key=_operation_bucket)
+    operations = sorted(operation_list, key=_operation_bucket)
+    # Writes lock pga_transaction before pga_activity, so locking them in the other
+    # order can deadlock with the application.
+    changes = {
+        op.table_name: op
+        for op in reversed(operations)
+        if isinstance(op, ops.ModifyTableOps)
+        and op.table_name in ("pga_activity", "pga_transaction")
+    }
+    if len(changes) == 2:
+        operations.remove(changes["pga_transaction"])
+        operations.insert(
+            operations.index(changes["pga_activity"]), changes["pga_transaction"]
+        )
+    return operations
 
 
 def _sanitize_entity_variable_names(container: ops.OpContainer) -> None:
@@ -361,7 +375,8 @@ def reorder_migration_ops(context, revision, directives: list[MigrationScript]):
     Alembic directive listener that reorders operations into dependency order:
     1. Schema creation
     2. Trigger drops, before their tables are dropped
-    3. Table, index, constraint and unrelated entity operations
+    3. Table, index, constraint and unrelated entity operations, with those on
+       ``pga_transaction`` before those on ``pga_activity``
     4. Audit functions, create_activity() privilege revocation, then audit
        triggers
     5. ``row_key`` reordering, together with the function it belongs to
