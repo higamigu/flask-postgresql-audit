@@ -486,6 +486,22 @@ class TestWritesWithAnActor:
             rename_directly(session, row_id, "d")
         assert actors(row_id) == ["test_actor"] * 2
 
+    @pytest.mark.parametrize("how", ["rollback", "close"])
+    def test_other_session_that_ends_on_the_connection(self, row_id, how):
+        """The savepoint of its whole transaction is rolled back."""
+        with (
+            db.engine.begin() as connection,
+            Session(connection) as session,
+            Session(connection, join_transaction_mode="create_savepoint") as other,
+        ):
+            insert_directly(session, row_id)
+            other.execute(sa.text("SELECT 1"))
+            with audit.disable(session):
+                getattr(other, how)()
+                self.write_with_the_driver(connection, row_id)
+            rename_directly(session, row_id, "d")
+        assert actors(row_id) == ["test_actor"] * 2
+
     def test_block_that_begins_in_a_failed_transaction(self, row_id):
         """Auditing can only be switched off after the rollback."""
         with (
@@ -1564,6 +1580,21 @@ class TestTwoDatabases:
                 )
             session.commit()
         assert self.recorded(project) == ["own", "own"]
+
+    def test_flush_after_a_plain_session(self, project, monkeypatch, global_first):
+        """The other audit object then knows the database, but is still not asked."""
+        with Session(project.db.engine) as session:
+            session.add(project.model(id=1))
+            session.commit()
+
+        def fail():
+            raise AssertionError("called for the session of another audit object")
+
+        monkeypatch.setattr(audit, "get_actor_id", fail)
+        project.db.session.add(project.model(id=2))
+        project.db.session.commit()
+        first = "global" if global_first else "own"
+        assert self.recorded(project) == [first, "own"]
 
     def test_sessions_that_share_a_connection(self, project, global_first):
         """A plain session has the actor of the audit that listens first."""
