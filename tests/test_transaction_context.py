@@ -421,6 +421,77 @@ class TestWritesWithAnActor:
                 connection.commit()
         assert actors(row_id) == ["test_actor"]
 
+    @staticmethod
+    def write_with_the_driver(connection, row_id):
+        """Such a write does not switch auditing off again."""
+        with contextlib.closing(connection.connection.cursor()) as cursor:
+            cursor.execute(f"UPDATE article SET name = 'c' WHERE id = {row_id}")
+
+    def test_overlapping_blocks_on_one_connection(self, row_id):
+        with (
+            db.engine.begin() as connection,
+            Session(connection) as session,
+            Session(connection) as other,
+        ):
+            insert_directly(session, row_id)
+            other.execute(sa.text("SELECT 1"))
+            with audit.disable(session):
+                with audit.disable(other):
+                    pass
+                self.write_with_the_driver(connection, row_id)
+            rename_directly(session, row_id, "d")
+        assert actors(row_id) == ["test_actor"] * 2
+
+    def test_session_that_begins_on_the_connection_of_a_disabled_one(self, row_id):
+        with (
+            db.engine.connect() as connection,
+            Session(connection) as session,
+            Session(connection) as other,
+        ):
+            insert_directly(session, row_id)
+            with audit.disable(session):
+                connection.commit()
+                other.execute(sa.text("SELECT 1"))
+                self.write_with_the_driver(connection, row_id)
+                connection.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    @pytest.mark.parametrize("how", ["direct", "bulk", "flush"])
+    def test_driver_that_rolls_back_an_explicit_transaction(self, row_id, how):
+        engine = db.engine.execution_options(isolation_level="AUTOCOMMIT")
+        with Session(engine) as session:
+            connection = session.connection()
+            insert_directly(session, row_id)
+            connection.exec_driver_sql("BEGIN")
+            with audit.disable(session):
+                dbapi_connection: Any = connection.connection
+                dbapi_connection.rollback()
+                if connection.dialect.driver == "psycopg2":
+                    # It ignores a transaction that it did not begin.
+                    with contextlib.closing(dbapi_connection.cursor()) as cursor:
+                        cursor.execute("ROLLBACK")
+                self.write(session, row_id, how)
+        assert actors(row_id) == [None]
+
+    @pytest.mark.parametrize("how", ["invalidate", "close"])
+    def test_other_connection_that_cannot_be_used(self, row_id, how):
+        """Switching auditing off must not fail for a connection that is lost."""
+        other = sa.create_engine(db.engine.url)
+        with Session(binds={Article: db.engine, User: other}) as session:
+            lost = session.connection(bind_arguments={"mapper": User})
+            session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            getattr(lost, how)()
+            try:
+                audit.pg_audit_enabled = False
+                session.execute(
+                    sa.update(Article).where(Article.id == row_id).values(name="b")
+                )
+            finally:
+                audit.pg_audit_enabled = True
+            session.connection(bind_arguments={"mapper": Article}).commit()
+        other.dispose()
+        assert actors(row_id) == ["test_actor"]
+
     @pytest.mark.parametrize("how", ["direct", "bulk", "flush"])
     def test_driver_that_ends_the_transaction_while_disabled(self, row_id, how):
         with Session(db.engine) as session:
