@@ -1,0 +1,17 @@
+schema_version = 1
+
+[project]
+# How deployed skill folders are handled in Git:
+#   local_exclude = hidden only on your machine via .git/info/exclude (default)
+#   gitignore     = added to .gitignore for everyone
+#   vendored      = real copies committed to the repository
+git_mode = "local_exclude"
+# Where project skills are deployed:
+#   isolated    = each agent's own skills folder (default)
+#   shared_root = shared .agents/skills folder for agents that support it
+link_mode = "shared_root"
+
+[skills.delivering-milestone-prs]
+path = "./.agents/skills/delivering-milestone-prs"
+link_mode = "direct"
+agents = "all"
