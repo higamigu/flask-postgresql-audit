@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from flask_sqlalchemy.session import Session as FlaskSession
 from sqlalchemy import event
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.exc import DataError
@@ -24,6 +25,7 @@ from tests.app import (
     Folder,
     Tagged,
     User,
+    app,
     audit,
     db,
 )
@@ -1404,6 +1406,105 @@ def test_first_audit_provides_the_actor(row_id):
     finally:
         other.remove_listeners()
     assert actors(row_id) == ["test_actor"]
+
+
+class TestTwoDatabases:
+    """Each has its own SQLAlchemy and PostgreSQLAudit object, in one process."""
+
+    @pytest.fixture(params=[True, False], ids=["global_first", "own_first"])
+    def global_first(self, request) -> bool:
+        """Whether the global audit object listens to sessions before the other one."""
+        return request.param
+
+    @staticmethod
+    @contextlib.contextmanager
+    def second_app(directory, global_first: bool, schema_name: str | None):
+        own = PostgreSQLAudit(actor_id_getter=lambda: "own", schema_name=schema_name)
+        with migration_project(directory, own) as project:
+
+            class Note(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "note"
+                id = mapped_column(sa.Integer, primary_key=True)
+
+            project.model = Note
+            if global_first:
+                audit.attach_listeners()
+            project.init_audit()
+            audit.attach_listeners()
+            yield project
+
+    @pytest.fixture
+    def project(self, tmp_path, login, global_first, row_id):
+        login("global")
+        schema_name = audit.schema_name
+        with self.second_app(tmp_path / "m", global_first, schema_name) as project:
+            project.revision("1")
+            project.upgrade()
+            yield project
+
+    @staticmethod
+    def recorded(project) -> list[str | None]:
+        activity = project.audit.Activity.__table__
+        transaction = project.audit.Transaction.__table__
+        statement = (
+            sa.select(transaction.c.actor_id)
+            .select_from(activity.outerjoin(transaction))
+            .order_by(activity.c.id)
+        )
+        with project.db.engine.connect() as connection:
+            return list(connection.scalars(statement))
+
+    @pytest.mark.parametrize("how", ["flush", "direct"])
+    def test_each_session_has_the_actor_of_its_audit(
+        self, project, monkeypatch, row_id, how
+    ):
+        with app.app_context():
+            with FlaskSession(db) as session:
+                insert_directly(session, row_id)
+                session.commit()
+            assert actors(row_id) == ["global"]
+
+        def fail():
+            raise AssertionError("called for another database")
+
+        monkeypatch.setattr(audit, "get_actor_id", fail)
+        session = project.db.session
+        for id in (1, 2):
+            if how == "flush":
+                session.add(project.model(id=id))
+            else:
+                session.connection().execute(
+                    sa.insert(project.model.__table__).values(id=id)
+                )
+            session.commit()
+        assert self.recorded(project) == ["own", "own"]
+
+    def test_sessions_that_share_a_connection(self, project, global_first):
+        """A plain session has the actor of the audit that listens first."""
+        statement = sa.insert(project.model.__table__)
+        with (
+            project.db.engine.begin() as connection,
+            Session(connection) as plain,
+            project.db.session() as own,
+        ):
+            for id in range(4):
+                session = plain if id % 2 else own
+                bind = {"bind": connection}
+                session.execute(statement, {"id": id}, bind_arguments=bind)
+        first = "global" if global_first else "own"
+        assert self.recorded(project) == ["own", first] * 2
+
+    def test_database_that_only_the_other_audit_knows(
+        self, tmp_path, row_id, login, global_first
+    ):
+        login("global")
+        engine = db.engine
+        with self.second_app(tmp_path / "m", global_first, "pga_missing") as project:
+            session = project.db.session
+            connection = session.connection(bind_arguments={"bind": engine})
+            connection.execute(sa.insert(Article.__table__).values(id=row_id, name="a"))
+            session.commit()
+        assert actors(row_id) == ["global"]
 
 
 # What matters here about the trigger function of 1.3.x: it uses the newest row of the
