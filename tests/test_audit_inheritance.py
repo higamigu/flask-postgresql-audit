@@ -130,6 +130,92 @@ class TestExclude:
             core._registry_audits.pop(sa.inspect(Parent).registry, None)
 
 
+class TestSingleTableOfAnUnauditedClass:
+    """The class that owns a table decides whether it has triggers."""
+
+    @staticmethod
+    def base():
+        class Base(DeclarativeBase):
+            pass
+
+        class Plain(Base):
+            __tablename__ = "plain"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            kind: Mapped[str]
+            __mapper_args__ = {  # noqa: RUF012
+                "polymorphic_on": "kind",
+                "polymorphic_identity": "plain",
+            }
+
+        return Plain
+
+    def test_audited_subclass_is_rejected(self):
+        class Sub(self.base(), Audit):
+            __mapper_args__ = {"polymorphic_identity": "sub"}  # noqa: RUF012
+
+        with pytest.raises(
+            ImproperlyConfigured, match=r"Sub .*'plain'.*Plain.*Add Audit to Plain"
+        ):
+            core._validate_audit_args(Sub)
+
+    def test_audited_subclass_of_an_unaudited_subclass_names_the_owner(self):
+        class Middle(self.base()):
+            __mapper_args__ = {"polymorphic_identity": "middle"}  # noqa: RUF012
+
+        class Sub(Middle, Audit):
+            __mapper_args__ = {"polymorphic_identity": "sub"}  # noqa: RUF012
+
+        with pytest.raises(ImproperlyConfigured, match="Add Audit to Plain"):
+            core._validate_audit_args(Sub)
+
+    def test_audited_joined_subclass_is_accepted(self):
+        Plain = self.base()
+
+        class Child(Plain, Audit):
+            __tablename__ = "child"
+            id: Mapped[int] = mapped_column(sa.ForeignKey(Plain.id), primary_key=True)
+            __mapper_args__ = {"polymorphic_identity": "child"}  # noqa: RUF012
+
+        assert core._validate_audit_args(Child) == []
+
+    @pytest.mark.parametrize("late", [False, True], ids=["before", "after"])
+    def test_startup_reports_it(self, late):
+        """Also for a class that is defined after ``init_app()``."""
+        app = Flask(__name__)
+        app.config["SQLALCHEMY_DATABASE_URI"] = db.engine.url
+        local_db = SQLAlchemy()
+        local_db.init_app(app)
+
+        class Plain(local_db.Model):  # ty: ignore[unsupported-base]
+            __tablename__ = "unaudited_owner"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            kind: Mapped[str]
+            __mapper_args__ = {  # noqa: RUF012
+                "polymorphic_on": "kind",
+                "polymorphic_identity": "plain",
+            }
+
+        def define():
+            return type(
+                "Sub",
+                (Plain, Audit),
+                {"__mapper_args__": {"polymorphic_identity": "sub"}},
+            )
+
+        local_audit = PostgreSQLAudit(schema_name="public")
+        try:
+            with pytest.raises(ImproperlyConfigured, match="Add Audit to Plain"):
+                if not late:
+                    define()
+                local_audit.init_app(app, local_db)
+                if late:
+                    define()
+                orm.configure_mappers()
+        finally:
+            local_audit.remove_listeners()
+            core._registry_audits.pop(sa.inspect(Plain).registry, None)
+
+
 def _changed(model: type[Any], **changes: Any):
     """Return a clean persistent instance with the given changes."""
     obj = model(id=1)
