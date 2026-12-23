@@ -5,7 +5,7 @@ release.
 
 ## Unreleased
 
--   Do not fail Core and textual DML through a `ShardedSession` with an `AssertionError`, also for tables that are not audited. If the statement names no shard, SQLAlchemy may send it to several, so its activities have no actor. Name the shard to record one, for example with `bind_arguments={"shard_id": ...}`. This now also works for ORM DML (#173, contributed by @devoleve).
+-   Do not fail Core and textual DML through a `ShardedSession` with an `AssertionError`, also for tables that are not audited. Such writes now record the actor on every shard that they reach (#173, contributed by @devoleve).
 -   **Can stop an application from starting:** raise `ImproperlyConfigured` when a single-table subclass uses `Audit` but the class that owns the table does not. Before, nothing was recorded for such a model, without a warning. Add `Audit` to the class named in the error and generate a migration, which audits all rows of the table, or remove `Audit` from the subclass (#155).
 -   Stop recording writes on connections in `AUTOCOMMIT` mode when auditing is switched off with `pg_audit_enabled = False` or `disable()`. Before, both had no effect there. The README names a limitation with PgBouncer (#172).
 -   Raise the minimum `alembic` version to 1.18.3. With older versions, autogenerate stopped with `NoReferencedTableError` when a foreign key in the database referred to a table that was not reflected (#165).
@@ -15,6 +15,9 @@ release.
 -   Make bulk writes to audited tables about 3 to 4 times faster, by looking up the primary key once per statement instead of for every row, and comparing the rows of an `UPDATE` only once. Declare the volatility of the installed query functions, so that PostgreSQL can optimize calls to them. The README has a section about the cost of bulk writes (#43).
 -   Leave columns that a primary key only includes, as in `PRIMARY KEY (id) INCLUDE (name)`, out of `row_key`. Before, `fetch_activity(instance)` did not find the rows of such a table, and an update of an included column was recorded as a `delete` and an `insert`. Existing rows are not changed (#183).
 -   Add indexes to `pga_activity` for `fetch_activity()` and for `transaction_id`. Building them blocks writes to audited tables until the migration commits; the README explains how to build them before the migration instead (#36).
+-   Send the actor and client address to the audit trigger once per transaction, instead of writing `pga_transaction` around every `Session` write. The `bulk_*` methods, `session.connection().execute()`, database functions, deferred triggers, and flushes to several shards or databases now record the actor. Transactions that record no activity no longer add a row, transactions that only read send nothing, and a role that writes needs no privileges on `pga_transaction` any more. All this needs the migration; until then, 1.4.0 adds a row for every `Session` transaction that writes. `audit.insert_transaction()` still writes the row at once, and is now documented for `COPY` with a cursor of the driver. Other database clients can name an actor with `set_config()` (#119).
+-   **Behaviour change**: record each actor when the actor or client address changes within one transaction. Before, all activities of the transaction got the first actor. Such a transaction now has several `pga_transaction` rows with the same `native_transaction_id`, so join on `transaction_id` instead. A write without an actor, for example after a logout, keeps the previous one (#176).
+-   Add the column `source` to `pga_transaction`: `session` if a `Session` wrote the row, even without an actor, and `trigger` otherwise. It is `NULL` for existing rows, because their origin is not known (#98).
 
 ## 1.3.3 (2026-12-22)
 
