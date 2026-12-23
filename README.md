@@ -306,10 +306,11 @@ to create the triggers in the new schema and fails.
 By default, the actor is `flask_login.current_user.id` when Flask-Login is
 installed, and `NULL` otherwise. Pass `actor_id_getter` to change it.
 
-The getter is called for every `Session` write, whether or not the table is
-audited, and including writes made outside a request, such as in CLI commands and
-background jobs. An exception raised by the getter makes the write fail, so return
-`None` when there is no user.
+The getter is called once for every flush of a `Session`, and before every other statement
+of a `Session` that may write, whether or not the table is audited. This includes writes
+made outside a request, such as in CLI commands and background jobs. An exception raised by
+the getter makes the write fail, so return `None` when there is no user. The getter may read
+from the database with the same `Session`.
 
 This example uses `flask_jwt_extended`, whose `current_user` requires a
 `user_lookup_loader`:
@@ -351,72 +352,72 @@ audit = PostgreSQLAudit(client_address_getter=lambda: "192.0.2.1")
 
 ## How Transactions Are Attributed
 
-Which `pga_transaction` row an activity points to depends on how the write was
-made:
+A `Session` sends the actor and the client address to PostgreSQL before its first statement
+in a transaction that may write, and again when they change. The audit trigger adds a
+`pga_transaction` row with them when it records the first activity. Which row an activity
+points to depends on how the write was made:
 
-| Write | `actor_id` and `client_addr` |
-| ----- | ---------------------------- |
-| Core or textual DML through a `ShardedSession` that names no shard | `NULL` (placeholder row), see below |
-| Other `Session` flushes and DML through `session.execute()` | Set from the getters |
-| `session.bulk_save_objects()`, `session.bulk_insert_mappings()` and `session.bulk_update_mappings()` | `NULL` (placeholder row) |
-| `session.connection().execute()`, Core connections, other database clients, or statements the listener does not recognize as DML | `NULL` (placeholder row) |
-| Any write on a connection in `AUTOCOMMIT` mode, unless you send `BEGIN` yourself | `NULL` (placeholder row) |
+| Write | `actor_id` and `client_addr` | `source` |
+| ----- | ---------------------------- | -------- |
+| Everything that a `Session` executes: flushes, `session.execute()`, the `bulk_*` methods, `session.connection().execute()`, and database functions that these call | From the getters | `session` |
+| Changes that these writes cause through cascades and triggers | From the getters | `session` |
+| Core connections that no `Session` uses, and other database clients | `NULL`, unless they [name an actor](#other-database-clients) | `trigger` |
+| Any write on a connection in `AUTOCOMMIT` mode, unless you send `BEGIN` yourself | `NULL` | `trigger` |
 
-SQLAlchemy may send Core or textual DML through a `ShardedSession` to several shards, and
-decides this only after the listener has run. Such activities have no actor, unless the
-session has written to the same shard before in this transaction. To record the actor,
-name the shard, for example with
-`session.execute(statement, bind_arguments={"shard_id": "b"})` or
-`statement.options(set_shard_id("b"))`. A subclass whose `get_bind()` chooses a shard for
-statements without a mapper records the actor on that shard.
+`source` tells an anonymous `Session` write from one that did not come from a `Session`. It
+is `NULL` for rows that were written before 1.4.0. The column is loaded only when you access
+it or select it explicitly.
 
-For bulk writes that need an actor, use
-`session.execute(insert(Model), [...])` instead of the legacy `bulk_*` methods.
-
--   Activities always have a non-null `transaction_id`, because the audit trigger
-    creates the placeholder row when no transaction row exists.
--   If a `Session` also writes through a flush or `session.execute()` in the same
-    transaction, the placeholder row receives the Session's actor and client address,
-    and so do all activities in that transaction.
--   Database-level `ON DELETE CASCADE` and `SET NULL` changes on audited child
-    tables follow the same rules.
--   A `pga_transaction` row is created before a `Session` write that is expected to change
-    an audited table. It stays unused if no activity is recorded, for example because the
-    write matches no row, changes only excluded columns, or only adds a child to a
-    collection of an audited object. If another `Session` write reaches an audited table
-    through a trigger or cascade, the audit trigger creates the row, and it receives the
-    actor right after the write and again when the transaction commits. For
-    `session.execute()` with a custom `Session.get_bind()` that does not accept `**kw`,
-    this happens only when the transaction commits. If the current role cannot read or
-    update `pga_transaction` at that point, the commit succeeds and a warning is logged.
--   All activities of a transaction share one actor. If the actor changes before the
-    commit, for example in a job that acts for several users, it is usually that of the
-    first `Session` write to an audited model, even if this changes no row, or of the
-    first one that changes an audited table through a cascade or trigger. The same
-    applies to a login: activities written after it can still have no actor. Commit
+-   Activities always have a non-null `transaction_id`. A transaction that records no
+    activity adds no row.
+-   If the actor or the client address changes within a transaction, for example after a
+    login, or in a job that acts for several users, the next activity gets a new
+    `pga_transaction` row. Several rows can therefore have the same
+    `native_transaction_id`. Join on `transaction_id` to find the actor of an activity.
+-   ORM changes get the actor of the time when they are flushed. Call `session.flush()`
     before you switch to another actor.
--   A deferred constraint trigger runs during the commit, which is too late for this. If
-    only such a trigger changes an audited table, the activity has no actor.
--   In `AUTOCOMMIT` mode every statement is its own transaction, so a row written
-    before the statement would belong to another transaction. The listeners skip it
-    and log a warning once per engine.
--   Session listeners skip non-PostgreSQL binds and binds other than the one
-    containing `pga_transaction`. Writes on another PostgreSQL database get
-    placeholder rows from that database's audit trigger. So do writes through another
-    engine for the same database, including one made with `execution_options()`,
-    because they run in a separate transaction.
+-   A write without an actor, for example after a logout, keeps the previous actor of the
+    transaction.
+-   If a `Session` joins a transaction in which its connection has already changed audited
+    tables, the row of these activities receives the Session's actor when the `Session`
+    changes an audited table as well.
+-   Statements that you execute with a cursor of the driver, such as `COPY` with psycopg, do
+    not pass through SQLAlchemy. Call `audit.insert_transaction(session)` before them to
+    send the actor.
+-   A `SELECT` sends the actor if it calls a function that is not known to only read, because
+    the function may write. A write in a view or operator goes unnoticed, and has an actor
+    only if the transaction has sent one before.
+-   In `AUTOCOMMIT` mode every statement is its own transaction, so the settings would be
+    gone before the write. The listeners skip it and log a warning once per engine.
+-   This works for every PostgreSQL connection of a session, also with several binds or
+    shards. Other databases are left alone.
 -   If `pga_transaction` is missing on the PostgreSQL bind, Session writes log one
-    warning and skip the transaction row instead of failing on the missing table.
--   Writes of a Session that is bound to an engine with a `schema_translate_map` record
-    their transaction in the configured audit schema, not in the translated one. Tenant
+    warning and do not send the actor.
+-   Audit statements ignore a `schema_translate_map`. Tenant
     schemas are otherwise not supported: triggers are generated only for each model's
     own schema, so tables in the translated schemas are not audited unless you create
     their triggers yourself, and `audit.fetch_activity()` looks only at the model's own
     schema. Your own queries on `audit.Activity` and `audit.Transaction` are translated
     like any other, so set `schema_name` or run them without the map.
 
-Placeholder rows require the 1.3.0 version of `create_activity()`; see
-[Upgrading](#upgrading-to-120-or-later).
+All this requires the 1.4.0 version of `create_activity()`; see
+[From 1.3.x to 1.4.0](#from-13x-to-140).
+
+### Other database clients
+
+Any client can name an actor for the rest of its transaction, for example a job that
+connects with `psql`:
+
+``` sql
+BEGIN;
+SELECT set_config('flask_pga.actor_id', 'nightly-job', true);
+UPDATE article SET name = 'New name' WHERE id = 1;
+COMMIT;
+```
+
+`flask_pga.client_addr` works in the same way. The value must be valid for the type of the
+`actor_id` column, and an empty string means that there is no actor. This is not a security
+boundary: everyone who can execute SQL can name any actor.
 
 ## Options
 
@@ -702,6 +703,19 @@ Run the statements one at a time and outside a transaction. If you configured
 `schema_name`, prefix the table with your audit schema. If a statement fails, it leaves an
 invalid index behind: drop that index before you try again.
 
+The migration also adds the column `source` to `pga_transaction`, which needs a short
+exclusive lock, and a trigger function that takes the actor from the session. Until it has
+run:
+
+-   1.4.0 adds a `pga_transaction` row before the first write of every `Session`
+    transaction, even if it is not recorded, and needs `INSERT`, `UPDATE` and `SELECT` on
+    the table. Afterwards, writes need no privileges on the audit tables.
+-   Do not read `audit.Transaction.source`.
+
+After the upgrade, check reports that count `pga_transaction` rows, or that join on
+`native_transaction_id`: a transaction in which the actor changes now has several rows. The
+`bulk_*` methods and `session.connection().execute()` now record an actor.
+
 To roll back, downgrade the migration first, and then roll back the package. Keys that were
 recorded in UTC stay that way. If you downgrade below 1.3.0 in one go, stop writes to
 audited tables with composite primary keys first. Otherwise a write that is waiting for
@@ -785,11 +799,11 @@ new rows. It converts existing rows only if the migration contains
 `op.reorder_pga_row_keys()` calls, which 1.3.1 and later generate; otherwise see
 [Converting rows later](#converting-rows-later).
 
-### Unused transaction rows of 1.3.0 to 1.3.2
+### Unused transaction rows of 1.3.x
 
-These versions added a `pga_transaction` row for every `Session` transaction that wrote
-to any table. Later versions add far fewer unused rows, but can still leave one if a write
-that involves an audited model records no activity. Existing unused rows stay. They are
+1.3.0 to 1.3.2 added a `pga_transaction` row for every `Session` transaction that wrote
+to any table. 1.3.3 adds far fewer unused rows, and 1.4.0 adds none once its migration has
+run. Existing unused rows stay. They are
 harmless. To delete them, migrate to 1.4.0 first, which adds an index that this needs,
 because every deleted row is looked up in `pga_activity`:
 
