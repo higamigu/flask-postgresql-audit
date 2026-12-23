@@ -581,10 +581,11 @@ also with several binds. Statements that you execute directly on a connection ar
 covered only while the session has a transaction open on it, so not between a commit or
 rollback and the session's next statement. If the transaction of a shared connection ends
 inside the block, statements that you execute with a cursor of the driver are recorded until
-SQLAlchemy executes the next write there. The same applies after a `ROLLBACK`, `ROLLBACK TO
-SAVEPOINT` or `RESET` that you execute as text inside the block. In the cases where such a
-statement [loses the actor](#how-transactions-are-attributed), all writes in the block can
-be recorded, also if it came before the block in the same transaction.
+SQLAlchemy executes the next write there. The same applies after a `COMMIT`, `ROLLBACK`,
+`ROLLBACK TO SAVEPOINT` or `RESET` that you execute as text inside the block. In the cases
+where such a statement [loses the actor](#how-transactions-are-attributed), all writes in
+the block can be recorded, also if you executed it before the block and have not called
+`commit()` or `rollback()` of the session since.
 
 `audit.pg_audit_enabled` is a context-wide property and reports `False` while any
 `disable()` block is active in the current context; use
