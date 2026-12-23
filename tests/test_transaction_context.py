@@ -552,6 +552,33 @@ class TestWritesWithAnActor:
             rename_directly(session, row_id, "c")
         assert actors(row_id) == ["test_actor"] * 2
 
+    def test_error_that_makes_the_transaction_fail_is_not_hidden(
+        self, row_id, monkeypatch
+    ):
+        """The caller would otherwise lose its writes without an error."""
+        with (
+            db.engine.begin() as connection,
+            Session(connection) as session,
+            Session(connection) as other,
+        ):
+            other.execute(sa.text("SELECT 1"))
+            with audit.disable(session):
+                insert_directly(session, row_id)
+                with monkeypatch.context() as patch:
+                    # Like a query that is canceled.
+                    patch.setattr(audit, "set_local", lambda _: sa.text("SELECT 1 / 0"))
+                    with pytest.raises(DataError, match="division by zero"):
+                        other.close()
+
+    def test_block_that_ends_in_a_savepoint_that_has_ended(self, row_id):
+        """SQLAlchemy accepts no statement here either."""
+        with db.engine.begin() as connection, Session(connection) as session:
+            session.execute(sa.text("SELECT 1"))
+            with connection.begin_nested() as savepoint, audit.disable(session):
+                savepoint.rollback()
+            insert_directly(session, row_id)
+        assert actors(row_id) == ["test_actor"]
+
     def test_block_that_begins_in_a_failed_transaction(self, row_id):
         """Auditing can only be switched off after the rollback."""
         with (
