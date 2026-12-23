@@ -509,6 +509,10 @@ def _validate_audit_args(
                 "iterable, not an iterator"
             )
         columns = list(exclude)
+        if isinstance(exclude, (set, frozenset)):
+            # The order becomes part of the trigger definitions, and it differs between
+            # processes. Other iterables keep theirs, so that they need no migration.
+            columns.sort(key=str)
     except TypeError as exc:
         raise ImproperlyConfigured(
             f"{model_name}.__audit_args__['exclude'] must be an iterable of "

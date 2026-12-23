@@ -200,6 +200,7 @@ class TestAuditArgsValidation:
             ({"exclude": "password_hash"}, "exclude.*iterable"),
             ({"exclude": None}, "exclude.*iterable"),
             ({"exclude": [1]}, "exclude.*strings"),
+            ({"exclude": {1, "password_hash"}}, "exclude.*strings"),
             ({"exclude": ["passwrd"]}, "unknown.*passwrd"),
             ({"exclude": ["password"]}, "unknown.*password"),
         ],
@@ -226,6 +227,24 @@ class TestAuditArgsValidation:
         triggers = alembic_setup._trigger_entities_for_model(audit, model)
         assert len(triggers) == 3
         assert all("'{password_hash}'" in trigger.definition for trigger in triggers)
+
+    @pytest.mark.parametrize("type_", [set, frozenset])
+    def test_exclude_as_a_set_has_a_stable_order(self, type_):
+        """The order of a set of strings differs between Python processes."""
+        names = [f"column_{letter}" for letter in "abcdefghij"]
+
+        model = self._model({"exclude": type_(names)})
+
+        assert core._validate_audit_args(model, check_columns=False) == names
+
+    @pytest.mark.parametrize("type_", [list, tuple])
+    def test_exclude_as_a_sequence_keeps_its_order(self, type_):
+        """Another order would propose a migration."""
+        model = self._model({"exclude": type_(["password_hash", "id"])})
+
+        columns = core._validate_audit_args(model, check_columns=False)
+
+        assert columns == ["password_hash", "id"]
 
     def test_exclude_rejects_one_shot_iterator(self):
         model = self._model({"exclude": iter(["password_hash"])})
