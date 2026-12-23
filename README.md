@@ -551,7 +551,9 @@ Unknown `PostgreSQLAudit` keyword arguments raise `TypeError`.
 ### Disabling auditing
 
 Use `with audit.disable(session):` to disable auditing for one session. Other
-sessions remain audited. This covers every PostgreSQL connection the session uses,
+sessions remain audited, unless they share a connection with it, as in
+`Session(connection)`: PostgreSQL only knows the connection. `is_enabled_for()` still
+returns `True` for such a session. This covers every PostgreSQL connection the session uses,
 also with several binds. Statements that you execute directly on a connection are
 covered only while the session has a transaction open on it, so not between a commit or
 rollback and the session's next statement.
