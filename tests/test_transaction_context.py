@@ -46,6 +46,15 @@ _row_ids = itertools.count(990001)
 # SQLAlchemy cannot write with a server-side cursor either.
 NOT_STREAMED = {"stream_results": False, "yield_per": None}
 
+# The last ones only reset the settings of this extension.
+RESETS = [
+    "RESET ALL",
+    "reset /* a */ all;",
+    "RESET flask_pga.actor_id; RESET flask_pga.enable_audit",
+    'RESET "flask_pga"."enable_audit"; RESET "flask_pga"."actor_id"',
+    "SET flask_pga.actor_id TO DEFAULT; SET flask_pga.enable_audit = DEFAULT",
+]
+
 
 @pytest.fixture
 def row_id():
@@ -792,6 +801,44 @@ class TestWritesWithAnActor:
             connection.exec_driver_sql("COMMIT")
         engine.dispose()
         assert actors(row_id) == ["test_actor"] * 2
+
+
+class TestResetSettings:
+    """These statements also reset what was sent for the trigger."""
+
+    @pytest.mark.parametrize("statement", RESETS)
+    def test_actor_is_sent_again(self, row_id, statement):
+        """The first write is not audited, so no row exists for the transaction."""
+        with Session(db.engine) as session:
+            session.execute(sa.text("UPDATE article SET name = 'a' WHERE false"))
+            session.execute(sa.text(statement))
+            session.add(Article(id=row_id, name="a"))
+            session.commit()
+        assert transactions_of(row_id) == [("test_actor", "127.0.0.1", "session")]
+
+    @pytest.mark.parametrize("statement", RESETS)
+    def test_auditing_stays_off(self, row_id, statement):
+        with Session(db.engine) as session:
+            with audit.disable(session):
+                insert_directly(session, row_id)
+                session.execute(sa.text(statement))
+                rename_directly(session, row_id, "b")
+            rename_directly(session, row_id, "c")
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    @pytest.mark.parametrize("statement", [*RESETS, "DISCARD ALL"])
+    def test_auditing_stays_off_in_autocommit_mode(self, row_id, statement):
+        options = {"isolation_level": "AUTOCOMMIT"}
+        with Session(db.engine) as session:
+            connection = session.connection(execution_options=options)
+            with audit.disable(session):
+                insert_directly(session, row_id)
+                for part in statement.split(";"):
+                    if part:
+                        connection.exec_driver_sql(part)
+                rename_directly(session, row_id, "b")
+        assert actors(row_id) == []
 
 
 class TestSentStatements:
