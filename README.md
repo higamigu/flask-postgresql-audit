@@ -474,6 +474,36 @@ change are recorded as `delete`/`insert` activities. Tables without a primary
 key record each updated row as a `delete` and an `insert`, even when nothing
 changed or only excluded columns changed.
 
+### How values are recorded
+
+Values are recorded as PostgreSQL converts them to `jsonb`. Since 1.4.0:
+
+-   The settings `TimeZone`, `DateStyle`, `IntervalStyle`, `bytea_output` and
+    `extra_float_digits` of the session have no effect. A `timestamptz` value is always
+    recorded in UTC.
+-   A `json` column can contain values that `jsonb` rejects: the escape `\u0000`, unpaired
+    surrogates such as `\ud800`, and very large numbers such as `1e999999`. The value of
+    such a column is recorded as a string with its JSON text. Before, the write failed.
+-   Virtual generated columns, which PostgreSQL 18 added, are left out, because triggers do
+    not see their values. Before, they were recorded as `null`. Calculate them from the
+    recorded columns instead. `STORED` generated columns are recorded.
+
+### Cost of auditing bulk writes
+
+Every changed row adds a row to `pga_activity`, so auditing makes bulk writes several
+times slower. This is how long statements with 100,000 rows took on a table with 10
+columns, with PostgreSQL 18 on a developer machine:
+
+| | `INSERT` | `UPDATE` | `DELETE` |
+|---|---|---|---|
+| Not audited | 0.2 s | 0.3 s | 0.05 s |
+| Audited with 1.4.0 | 2.5 s | 4.4 s | 2.3 s |
+| Audited with 1.3.3 | 6.9 s | 18.8 s | 6.7 s |
+
+Rows of tables with a `json` column, or with a type that is not built into PostgreSQL such
+as an enum, a domain or `citext`, take about 1.4 times as long. To load data that does not
+need to be audited, see [Disabling auditing](#disabling-auditing).
+
 ### Comparing JSONB values
 
 `audit.func` calls the installed database functions in the configured audit
@@ -536,9 +566,10 @@ next user of the pool never gets a connection that is not audited.
 
 If auditing is switched off this way during a transaction that you began by sending
 `BEGIN` yourself, `commit()` and `rollback()` of the session end that transaction, also
-with psycopg2, which otherwise ignores it. If you send `ROLLBACK` yourself after the
-block instead, it also undoes the reset, so statements that you execute directly on the
-connection are not audited until the session's next flush, DML or commit.
+with psycopg2, which otherwise ignores it. If you sent `BEGIN` inside the block and send
+`ROLLBACK` yourself after it, that also undoes the reset, so statements that you execute
+directly on the connection are not audited until the session's next flush, DML, commit or
+rollback.
 
 An external pooler that shares one server connection between clients after each
 transaction, such as PgBouncer with `pool_mode = transaction`, breaks this: the setting
@@ -634,6 +665,38 @@ release. They require PostgreSQL 14 or newer, and the order of deployment and mi
 depends on the version you are upgrading **from**, so follow only the matching checklist.
 Both use `reorder_migration_ops` (see [Configure Alembic](#2-configure-alembic)).
 
+### From 1.3.x to 1.4.0
+
+**Deploy the package before you migrate if a primary key contains a `timestamptz` or
+`tstzrange` column.** The new triggers record such keys in UTC, whatever the `TimeZone` of
+the session is. Older code looks them up in the `TimeZone` of its own session, so it does
+not find new rows unless that is UTC. Without such keys, the order does not matter.
+
+1.4.0 finds keys in UTC, and keys in the `TimeZone` of the session that calls
+`fetch_activity()`. Existing rows are not changed: rows that were written in another time
+zone than the reader's are still not found.
+
+The migration adds two indexes to `pga_activity`. Building them blocks writes to **all**
+audited tables until the migration commits. If the table is large, build them before you
+apply the migration, which then skips them:
+
+``` sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_pga_activity_row
+ON pga_activity (schema_name, table_name, jsonb_hash_extended(row_key, 0), id);
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_pga_activity_transaction_id
+ON pga_activity (transaction_id);
+```
+
+Run the statements one at a time and outside a transaction. If you configured
+`schema_name`, prefix the table with your audit schema. If a statement fails, it leaves an
+invalid index behind: drop that index before you try again.
+
+To roll back, downgrade the migration first, and then roll back the package. Keys that were
+recorded in UTC stay that way. If you downgrade below 1.3.0 in one go, stop writes to
+audited tables with composite primary keys first. Otherwise a write that is waiting for
+the downgrade can still record its key in the new order.
+
 ### From 1.2.x to 1.3.0
 
 Deploy the package first, then migrate. 1.2.x code uses
@@ -717,20 +780,15 @@ new rows. It converts existing rows only if the migration contains
 These versions added a `pga_transaction` row for every `Session` transaction that wrote
 to any table. Later versions add far fewer unused rows, but can still leave one if a write
 that involves an audited model records no activity. Existing unused rows stay. They are
-harmless. To delete them, add a temporary index first, because every deleted row is
-looked up in `pga_activity`:
+harmless. To delete them, migrate to 1.4.0 first, which adds an index that this needs,
+because every deleted row is looked up in `pga_activity`:
 
 ``` sql
-CREATE INDEX CONCURRENTLY pga_activity_cleanup_idx ON pga_activity (transaction_id);
-
 DELETE FROM pga_transaction AS t
 WHERE NOT EXISTS (SELECT 1 FROM pga_activity AS a WHERE a.transaction_id = t.id);
-
-DROP INDEX CONCURRENTLY pga_activity_cleanup_idx;
 ```
 
-If you configured `schema_name`, prefix the tables and the index in `DROP INDEX` with
-your audit schema.
+If you configured `schema_name`, prefix the tables with your audit schema.
 
 ### Changes in 1.3.0
 
