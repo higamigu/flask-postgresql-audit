@@ -284,6 +284,25 @@ class TestStatements:
         assert len(recorded()) == 3 + 1500
         assert scans < 100
 
+    def test_columns_included_in_the_index_are_not_part_of_the_key(self):
+        """fetch_activity() cannot know them, and they are not unique."""
+        create_audited_table(
+            "b integer, a integer, extra text, PRIMARY KEY (b, a) INCLUDE (extra)"
+        )
+
+        execute(f"INSERT INTO {TABLE} VALUES (1, 2, 'x')")
+        execute(f"UPDATE {TABLE} SET extra = 'y'")
+
+        assert [(verb, key) for verb, key, *_ in recorded()] == [
+            ("insert", ["2", "1"]),
+            ("update", ["2", "1"]),
+        ]
+        prefix = audit.context["schema_prefix"]
+        assert execute(
+            f"SELECT {prefix}get_pk_values('{TABLE}'::regclass, to_jsonb(t)) "
+            f"FROM {TABLE} AS t"
+        ).scalar_one() == ["2", "1"]
+
     def test_column_names_cannot_clash_with_names_in_the_function(self):
         names = [
             *("excluded_columns", "key_columns", "virtual_columns", "may_contain_json"),
