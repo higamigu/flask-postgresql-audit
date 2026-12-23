@@ -11,6 +11,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from flask_postgresql_audit import Audit, PostgreSQLAudit, core
 from flask_postgresql_audit.core import ImproperlyConfigured
+from tests.app import DefaultConfig
 
 
 class TestAuditOptions:
@@ -71,7 +72,7 @@ class TestPostgreSQLVersionGuard:
         monkeypatch.setattr(core.logger, "disabled", False)
         app = Flask("probe-no-schema")
         connection = SimpleNamespace(
-            scalar=lambda statement: (
+            scalar=lambda statement, **options: (
                 "180000" if "server_version_num" in str(statement) else None
             ),
             detach=lambda: None,
@@ -106,7 +107,7 @@ class TestPostgreSQLVersionGuard:
         app = Flask("probe-unsupported")
         schema_name = 'bad"schema'
         connection = SimpleNamespace(
-            scalar=lambda statement: (
+            scalar=lambda statement, **options: (
                 "180000" if "server_version_num" in str(statement) else schema_name
             ),
             detach=lambda: None,
@@ -163,7 +164,7 @@ class TestTransactionColumnGuard:
                 self.engine = engine
                 self.executed = []
 
-            def execute(self, statement, params=None):
+            def execute(self, statement, params=None, **options):
                 sql = str(statement)
                 self.executed.append(sql)
                 if "SHOW server_version_num" in sql:
@@ -205,7 +206,7 @@ class TestTransactionColumnGuard:
         session.connection_obj.executed.clear()
         original_execute = session.connection_obj.execute
 
-        def execute(statement, params=None):
+        def execute(statement, params=None, **options):
             sql = str(statement)
             if "SHOW server_version_num" not in sql:
                 return original_execute(sa.text("SELECT 'bigint'"), params)
@@ -325,3 +326,18 @@ class TestPerSessionEnabledCheck:
         scoped = orm.scoped_session(orm.sessionmaker())
         assert audit.is_enabled_for(scoped) is True
         assert not scoped.registry.has()
+
+
+def test_database_check_on_an_engine_that_streams_results(caplog):
+    """A server-side cursor cannot execute SHOW, and needs a transaction."""
+    app = Flask("streaming")
+    app.config["SQLALCHEMY_DATABASE_URI"] = DefaultConfig.SQLALCHEMY_DATABASE_URI
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+        "execution_options": {"stream_results": True},
+        "isolation_level": "AUTOCOMMIT",
+    }
+    db = SQLAlchemy(app)
+    schema, version = PostgreSQLAudit()._probe_database(app, db)
+    assert schema == "public"
+    assert int(version) >= 140000
+    assert caplog.messages == []
