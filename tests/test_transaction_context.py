@@ -885,6 +885,21 @@ class TestSentStatements:
             session.commit()
         assert self.sent(statements) == []
 
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; -- before the update",
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE /* ; route='/update' */",
+        ],
+    )
+    def test_transaction_settings_with_comments_can_come_first(self, statement):
+        """Some tools for tracing add a comment to every statement."""
+        with Session(db.engine) as session:
+            session.execute(sa.text("SET LOCAL application_name = 'job; (update)'"))
+            session.execute(sa.text(statement))
+            level = session.scalar(sa.text("SHOW transaction_isolation"))
+        assert level == "serializable"
+
     def test_transaction_settings_can_come_first(self, row_id):
         """PostgreSQL rejects them after a query."""
         with Session(db.engine) as session:
@@ -1130,6 +1145,21 @@ class TestStreamedResults:
         ("SAVEPOINT sa_savepoint_1", False),
         ("ROLLBACK TO SAVEPOINT sa_savepoint_1", False),
         ("PREPARE TRANSACTION 'update'", False),
+        ("SET LOCAL x = 1; -- before the update", False),
+        ("SET LOCAL x = 1 /* ; update */", False),
+        ("SET LOCAL x = 1 -- ; update", False),
+        ("SET LOCAL x = 1 /* a /* b */ ; update */", False),
+        ("SET LOCAL x = 'a; (update)'; /* f(1) */ ", False),
+        ("SET LOCAL x = 'it''s; f(1)'", False),
+        (r"SET LOCAL x = E'it\'s; f(1)'", False),
+        ('SET LOCAL "a;b" = 1 /* f(1) */', False),
+        ("SET LOCAL x = 1; LOCK TABLE a IN SHARE UPDATE EXCLUSIVE MODE;", False),
+        ("SET LOCAL x = ';'; UPDATE a SET b = ';'", True),
+        ("SET LOCAL x = 1; /* a */ SELECT f(1) -- ;", True),
+        (r"SET LOCAL x = E'\''; UPDATE a SET b = 'c'", True),
+        (r"SET LOCAL x = '\'; UPDATE a SET b = 'c'", True),
+        ("SET LOCAL x = $$'$$; UPDATE a SET b = ''", True),
+        ("SET LOCAL x = $a$ /* $a$; UPDATE a SET b = '*/'", True),
     ],
 )
 def test_statements_that_may_write(sql, expected):
@@ -1142,8 +1172,10 @@ def test_statements_that_may_write(sql, expected):
         f"SELECT '{'a' * 200_000}'",
         "/* a */ " * 200 + "SELECT 1",
         " " * 9000 + "SELECT 1",
+        f"SET LOCAL a.b = '{'(' * 200_000}'",
+        "SET LOCAL a = 1; " * 10_000,
     ],
-    ids=["literal", "comments", "spaces"],
+    ids=["literal", "comments", "spaces", "setting", "settings"],
 )
 def test_long_statement_is_searched_quickly(sql):
     """Such as a file in hexadecimal digits. This took minutes or longer."""
