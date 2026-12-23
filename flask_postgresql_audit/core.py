@@ -1075,6 +1075,10 @@ def _on_pool_checkin(dbapi_connection: t.Any, connection_record: t.Any) -> None:
 event.listen(sa.pool.Pool, "checkin", _on_pool_checkin)
 
 
+# The transaction had failed before.
+_IN_FAILED_TRANSACTION = "25P02"
+
+
 def _sqlstate(error: DBAPIError) -> str | None:
     # psycopg and psycopg2 use different names.
     return getattr(error.orig, "sqlstate", None) or getattr(error.orig, "pgcode", None)
@@ -1914,8 +1918,10 @@ class PostgreSQLAudit:
         elif not self._is_enabled_for_session(session):
             self._disable_open_connections(session)
         else:
-            self._keep_disabled(session)
-            self._restore_connections(_open_connections(session))
+            try:
+                self._keep_disabled(session)
+            finally:
+                self._restore_connections(_open_connections(session))
 
     def receive_after_transaction_end(self, session: orm.Session, transaction):
         if transaction.parent is None:
@@ -1928,6 +1934,7 @@ class PostgreSQLAudit:
         a savepoint, also the one with which a session joins the transaction of the
         connection, restores the setting from before it.
         """
+        error = None
         for connection in self._held_connections():
             if (
                 session not in self._connection_sessions.get(connection, ())
@@ -1939,17 +1946,19 @@ class PostgreSQLAudit:
             try:
                 self._disable_connection(connection)
             except (DBAPIError, InvalidRequestError) as exc:
-                if (
-                    isinstance(exc, DBAPIError)
-                    and not isinstance(exc, InternalError)
-                    and not exc.connection_invalidated
-                ):
-                    # This has made the transaction fail, so the caller must know.
-                    raise
                 # The connection may be lost, and ending a session must not fail for
                 # that. If it can be used again, the next write repeats the setting.
                 if transaction is not None:
                     self._unsynced_transactions.add(transaction)
+                if (
+                    isinstance(exc, DBAPIError)
+                    and not exc.connection_invalidated
+                    and _sqlstate(exc) != _IN_FAILED_TRANSACTION
+                ):
+                    # This has made the transaction fail, so the caller must know.
+                    error = error or exc
+        if error is not None:
+            raise error
 
     def _follow_connections(self, session: orm.Session) -> None:
         for connection in _open_connections(session):
