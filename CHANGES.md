@@ -13,6 +13,7 @@ release.
 -   Find the activities of rows whose key is a range of dates or timestamps, an `interval`, `bytea`, or an array or multirange with `timestamptz`, with `fetch_activity(instance)` for any `TimeZone`, `DateStyle`, `IntervalStyle` and `bytea_output` of the session. Since 1.4.0, such rows were only found if the session used PostgreSQL's defaults and UTC (#184).
 -   Sort `__audit_args__["exclude"]` if it is a `set` or `frozenset`. Before, the order could change between processes, so `flask db check` could fail and `flask db migrate` could propose replacing the triggers again and again. Such a model may get one last migration that puts the names in order (#190).
 -   Accept a `client_address_getter` value with leading zeros in the prefix length of an IPv6 address, such as `2001:db8::1/064`. Before, the write failed (#191).
+-   Support models that use SQLAlchemy's `AbstractConcreteBase`. The tables of its subclasses are audited, not the union to which the base is mapped. Before, `init_app()` raised `UnmappedClassError` if there was such a model, even if it was not audited, or the generated migration failed with `relation "public.pjoin" does not exist` (#156).
 
 ## 1.4.0 (2026-12-23)
 
