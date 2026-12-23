@@ -595,7 +595,7 @@ class TestDisabledAutocommit:
         assert len(actors(row_id)) == 1
 
     def test_rolling_back_an_explicit_transaction_does_not_disable(self, row_id, pool):
-        """Rolling back restores the setting from before the transaction."""
+        """The rollback restores the setting, and the next commit resets it."""
         with pool.new_session() as session:
             with audit.disable(session):
                 session.add(Article(id=row_id, name="a"))
@@ -704,20 +704,27 @@ class TestDisabledAutocommit:
             session.commit()
         assert actors(row_id) == ["test_actor"]
 
-    def test_failed_commit_is_reported(self, pool):
-        with pool.new_session() as session:
-            with audit.disable(session):
-                session.execute(sa.text("SELECT 1"))
-                session.execute(sa.text("BEGIN"))
-                session.execute(
-                    sa.text(
-                        "CREATE TEMP TABLE deferred (id int UNIQUE DEFERRABLE "
-                        "INITIALLY DEFERRED) ON COMMIT DROP"
-                    )
+    def test_failed_commit_is_reported(self, row_id):
+        """It must also not leave auditing off on a given connection."""
+        engine = db.engine.execution_options(isolation_level="AUTOCOMMIT")
+        with engine.connect() as connection, Session(connection) as session:
+            audit.pg_audit_enabled = False
+            session.add(Article(id=row_id, name="a"))
+            session.flush()
+            session.execute(sa.text("BEGIN"))
+            session.execute(
+                sa.text(
+                    "CREATE TEMP TABLE deferred (id int UNIQUE DEFERRABLE "
+                    "INITIALLY DEFERRED) ON COMMIT DROP"
                 )
-                session.execute(sa.text("INSERT INTO deferred VALUES (1), (1)"))
+            )
+            session.execute(sa.text("INSERT INTO deferred VALUES (1), (1)"))
             with pytest.raises(IntegrityError):
                 session.commit()
+            session.rollback()
+            audit.pg_audit_enabled = True
+            self.rename_directly(connection, row_id, "b")
+        assert len(actors(row_id)) == 1
 
     def test_given_connection_is_audited_after_committing_a_failed_transaction(
         self, row_id
