@@ -99,11 +99,13 @@ _CONTROL_STATEMENT = re.compile(
     re.IGNORECASE,
 )
 _DDL_KEYWORD = re.compile(r"\b(?:create|alter|drop)\b", re.IGNORECASE)
-# The settings end with the transaction, or when a savepoint is rolled back.
+# The settings end with the transaction, or when a savepoint is rolled back or the
+# settings are reset. This may match by accident, which only sends them once more.
 _ENDS_SETTINGS = re.compile(
     r"(?:\A|;)"
     + _SQL_SPACE
-    + r"(?:begin|start|commit|end|rollback|abort|prepare\s+transaction)\b",
+    + r"(?:begin|start|commit|end|rollback|abort|prepare\s+transaction|reset|discard"
+    r"|set\b[^;]*\bdefault)\b",
     re.IGNORECASE,
 )
 
