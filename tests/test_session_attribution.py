@@ -1,5 +1,6 @@
 """Attribution and disabling for sessions with unusual binds or statements."""
 
+import contextlib
 import itertools
 import logging
 from types import SimpleNamespace
@@ -603,6 +604,86 @@ class TestDisabledAutocommit:
             session.execute(sa.text("ROLLBACK"))
             session.commit()
         with pool.engine.begin() as connection:
+            self.rename_directly(connection, row_id, "b")
+        assert len(actors(row_id)) == 1
+
+    @pytest.mark.parametrize("switch", ["disable", "flag"])
+    @pytest.mark.parametrize("end", ["session.rollback", "session.close", "rollback"])
+    def test_given_connection_is_audited_after_an_explicit_transaction(
+        self, row_id, switch, end
+    ):
+        """SQLAlchemy reports a rollback before the driver does it."""
+        engine = db.engine.execution_options(isolation_level="AUTOCOMMIT")
+        with engine.connect() as connection:
+            session = Session(connection)
+            if switch == "disable":
+                with audit.disable(session):
+                    session.add(Article(id=row_id, name="a"))
+                    session.flush()
+                    session.execute(sa.text("BEGIN"))
+            else:
+                audit.pg_audit_enabled = False
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+                session.execute(sa.text("BEGIN"))
+                audit.pg_audit_enabled = True
+            if end == "rollback":
+                connection.rollback()
+            else:
+                getattr(session, end.removeprefix("session."))()
+            if not core._is_idle(connection.connection.dbapi_connection):
+                # psycopg2 leaves an explicit transaction open.
+                connection.exec_driver_sql("ROLLBACK")
+                connection.commit()
+            self.rename_directly(connection, row_id, "b")
+            session.close()
+        assert len(actors(row_id)) == 1
+
+    @pytest.mark.parametrize("switch", ["disable", "flag"])
+    def test_pooled_connection_is_audited_after_an_explicit_transaction(
+        self, row_id, pool, switch
+    ):
+        with pool.new_session() as session:
+            with contextlib.ExitStack() as stack:
+                if switch == "disable":
+                    stack.enter_context(audit.disable(session))
+                else:
+                    audit.pg_audit_enabled = False
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+                session.execute(sa.text("BEGIN"))
+            audit.pg_audit_enabled = True
+            session.rollback()
+        with pool.engine.begin() as connection:
+            self.rename_directly(connection, row_id, "b")
+        assert len(actors(row_id)) == 1
+
+    def test_stays_disabled_after_an_explicit_commit(self, row_id, pool):
+        """``SET LOCAL`` ends with the transaction that was open before the block."""
+        with pool.new_session() as session:
+            session.execute(sa.text("BEGIN"))
+            with audit.disable(session):
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+                session.execute(sa.text("COMMIT"))
+                rename(session, row_id, "b")
+            assert actors(row_id) == []
+            rename(session, row_id, "c")
+            session.commit()
+        assert len(actors(row_id)) == 1
+
+    def test_pool_enables_a_connection_whose_reset_was_missed(
+        self, row_id, pool, monkeypatch
+    ):
+        audit.pg_audit_enabled = False
+        with monkeypatch.context() as patch, pool.new_session() as session:
+            patch.setattr(core, "_enable_in_autocommit", lambda connection: None)
+            session.add(Article(id=row_id, name="a"))
+            pid = session.scalar(sa.text("SELECT pg_backend_pid()"))
+            session.commit()
+        audit.pg_audit_enabled = True
+        with pool.engine.begin() as connection:
+            assert connection.scalar(sa.text("SELECT pg_backend_pid()")) == pid
             self.rename_directly(connection, row_id, "b")
         assert len(actors(row_id)) == 1
 
