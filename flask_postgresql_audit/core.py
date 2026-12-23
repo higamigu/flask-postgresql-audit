@@ -1124,7 +1124,9 @@ def _normalize_client_addr(addr: t.Any) -> str | None:
     except ValueError:
         logger.warning("Ignoring invalid client_addr value: %r", addr)
         return None
-    return text
+    # PostgreSQL does not accept leading zeros in the prefix length of an IPv6 address.
+    address, slash, prefix = text.partition("/")
+    return f"{address}/{int(prefix)}" if slash else text
 
 
 _postgresql_dialect = postgresql.dialect()
