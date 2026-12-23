@@ -578,10 +578,15 @@ class TestWritesWithAnActor:
                     with pytest.raises(DBAPIError, match="division by zero|failed"):
                         other.close()
 
-    def test_error_on_one_connection_does_not_affect_the_others(self, monkeypatch):
+    @pytest.mark.parametrize("errors", [1, 2])
+    def test_error_on_one_connection_does_not_affect_the_others(
+        self, monkeypatch, caplog, errors
+    ):
         """Ending the other session undoes the setting on both connections."""
         set_local = audit.set_local
-        statements = iter([sa.text("SELECT 1 / 0")])
+        # Alembic disables the loggers that exist when it configures its own.
+        monkeypatch.setattr(core.logger, "disabled", False)
+        statements = iter([sa.text("SELECT 1 / 0")] * errors)
         engine = sa.create_engine(db.engine.url)
         with db.engine.begin() as first, engine.begin() as second:
             binds: Any = {Article: first, CascadeParent: second}
@@ -610,8 +615,57 @@ class TestWritesWithAnActor:
                         )
                         != 3
                     ]
-                    assert settings == ["false"]
+                    assert settings == ["false"] * (2 - errors)
         engine.dispose()
+        # Only one error can be raised.
+        assert caplog.text.count("division by zero") == errors - 1
+
+    def test_error_does_not_keep_other_connections_disabled(self, monkeypatch):
+        """The savepoint restores the setting from a block that has ended."""
+        set_local = audit.set_local
+        statements = iter([sa.text("SELECT 1 / 0")])
+        engine = sa.create_engine(db.engine.url)
+        with db.engine.begin() as shared, engine.begin() as own:
+            binds: Any = {Article: shared, CascadeParent: own}
+            with (
+                Session(shared) as holder,
+                Session(binds=binds, join_transaction_mode="create_savepoint") as other,
+            ):
+                holder.execute(sa.text("SELECT 1"))
+                with audit.disable(other):
+                    savepoint = other.begin_nested()
+                    other.scalars(sa.select(Article.id).limit(1)).all()
+                    other.scalars(sa.select(CascadeParent.id).limit(1)).all()
+                with audit.disable(holder), monkeypatch.context() as patch:
+                    patch.setattr(
+                        audit,
+                        "set_local",
+                        lambda value: next(statements, set_local(value)),
+                    )
+                    with pytest.raises(DBAPIError, match="division by zero"):
+                        savepoint.rollback()
+                    setting = sa.text("SHOW flask_pga.enable_audit")
+                    assert own.scalar(setting) == "true"
+        engine.dispose()
+
+    def test_other_session_ends_in_a_failed_transaction(self, row_id):
+        """The setting is repeated when the transaction can be used again."""
+        with (
+            db.engine.begin() as connection,
+            Session(connection) as session,
+            Session(connection) as other,
+        ):
+            session.execute(sa.text("SELECT 1"))
+            other.execute(sa.text("SELECT 1"))
+            savepoint = connection.begin_nested()
+            with audit.disable(session):
+                with pytest.raises(DBAPIError, match="division by zero"):
+                    connection.execute(sa.text("SELECT 1 / 0"))
+                other.close()
+                savepoint.rollback()
+                insert_directly(session, row_id)
+            rename_directly(session, row_id, "b")
+        assert actors(row_id) == ["test_actor"]
 
     def test_block_that_ends_in_a_savepoint_that_has_ended(self, row_id):
         """SQLAlchemy accepts no statement here either."""
