@@ -338,11 +338,108 @@ class TestWritesWithAnActor:
             session.commit()
         assert actors(row_id) == ["test_actor"]
 
-    def test_write_after_the_driver_ended_the_transaction(self, row_id):
+    @pytest.mark.parametrize("how", ["direct", "bulk", "flush"])
+    @pytest.mark.parametrize("off", [True, False])
+    def test_statement_that_writes_and_rolls_back(self, row_id, how, off):
+        """The setting is only wrong after this statement."""
+        with Session(db.engine) as session:
+            insert_directly(session, row_id)
+            if off:
+                session.execute(sa.text("SAVEPOINT a"))
+                audit.pg_audit_enabled = False
+                rename_directly(session, row_id, "b")
+            else:
+                with audit.disable(session):
+                    session.execute(sa.text("SAVEPOINT a"))
+            try:
+                session.connection().exec_driver_sql(
+                    f"UPDATE article SET name = 'x' WHERE id = {row_id}; "
+                    "ROLLBACK TO SAVEPOINT a"
+                )
+                self.write(session, row_id, how)
+            finally:
+                audit.pg_audit_enabled = True
+            session.commit()
+        assert actors(row_id) == ["test_actor"] * (1 if off else 2)
+
+    @pytest.mark.parametrize("how", ["direct", "bulk"])
+    def test_statement_that_writes_and_ends_an_explicit_transaction(self, row_id, how):
+        engine = db.engine.execution_options(isolation_level="AUTOCOMMIT")
+        with Session(engine) as session:
+            connection = session.connection()
+            insert_directly(session, row_id)
+            connection.exec_driver_sql("BEGIN")
+            with audit.disable(session):
+                connection.exec_driver_sql(
+                    f"UPDATE article SET name = 'b' WHERE id = {row_id}; ROLLBACK"
+                )
+                self.write(session, row_id, how)
+        assert actors(row_id) == [None]
+
+    def test_connection_after_a_session_with_a_disable_block(self, row_id):
+        """Core writes are audited again as well, but have no new actor."""
+        table = Article.__table__
+        with db.engine.begin() as connection:
+            with Session(connection) as session:
+                insert_directly(session, row_id)
+                with audit.disable(session):
+                    session.execute(sa.text("SAVEPOINT a"))
+            connection.execute(sa.text("ROLLBACK TO SAVEPOINT a"))
+            connection.execute(
+                sa.update(table).where(table.c.id == row_id).values(name="b")
+            )
+        assert actors(row_id) == ["test_actor"] * 2
+
+    @pytest.mark.parametrize("how", ["direct", "bulk", "flush"])
+    def test_disabled_session_that_shares_its_connection(self, row_id, how):
+        with (
+            db.engine.begin() as connection,
+            Session(connection) as session,
+            Session(connection) as other,
+        ):
+            insert_directly(session, row_id)
+            connection.execute(sa.text("SAVEPOINT a"))
+            with audit.disable(session):
+                other.execute(sa.text("SELECT 1"))
+                session.execute(sa.text("ROLLBACK TO SAVEPOINT a"))
+                self.write(session, row_id, how)
+            rename_directly(session, row_id, "d")
+        assert actors(row_id) == ["test_actor"] * 2
+
+    @pytest.mark.parametrize("how", ["direct", "bulk", "flush"])
+    def test_session_that_joins_the_connection_of_a_disabled_one(self, row_id, how):
+        with (
+            db.engine.connect() as connection,
+            Session(connection) as session,
+            Session(connection) as other,
+        ):
+            insert_directly(session, row_id)
+            with audit.disable(session):
+                connection.commit()
+                other.execute(sa.text("SELECT 1"))
+                self.write(other, row_id, how)
+                connection.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    @pytest.mark.parametrize("how", ["direct", "bulk", "flush"])
+    def test_driver_that_ends_the_transaction_while_disabled(self, row_id, how):
+        with Session(db.engine) as session:
+            insert_directly(session, row_id)
+            with audit.disable(session):
+                dbapi_connection: Any = session.connection().connection
+                dbapi_connection.commit()
+                self.write(session, row_id, how)
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    @pytest.mark.parametrize("read", [True, False])
+    def test_write_after_the_driver_ended_the_transaction(self, row_id, read):
         with Session(db.engine) as session:
             insert_directly(session, row_id)
             dbapi_connection: Any = session.connection().connection
             dbapi_connection.commit()
+            if read:
+                session.execute(sa.text("SELECT 1"))
             rename_directly(session, row_id, "b")
             session.commit()
         assert actors(row_id) == ["test_actor"] * 2
