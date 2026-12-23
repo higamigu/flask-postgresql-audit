@@ -395,6 +395,10 @@ it or select it explicitly.
     gone before the write. The listeners skip it and log a warning once per engine.
 -   This works for every PostgreSQL connection of a session, also with several binds or
     shards. Other databases are left alone.
+-   If a process has several `SQLAlchemy` objects, each with its own `PostgreSQLAudit`, the
+    actor of a `db.session` comes from the `PostgreSQLAudit` of its `db`. A `Session` that
+    you create yourself does not belong to a `db`. It uses the first `PostgreSQLAudit` whose
+    tables exist in the database.
 -   If `pga_transaction` is missing on the PostgreSQL bind, Session writes log one
     warning and do not send the actor.
 -   Audit statements ignore a `schema_translate_map`. Tenant

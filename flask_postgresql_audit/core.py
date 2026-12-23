@@ -962,8 +962,8 @@ class _SessionTransaction:
         self.is_checked = False
 
 
-# Every PostgreSQLAudit object listens to all sessions. The first one that finds its
-# tables provides the actor for a transaction.
+# Every PostgreSQLAudit object listens to all sessions. If a session does not belong to
+# one of them, the first one that finds its tables provides the actor for a transaction.
 _transaction_owners: "WeakKeyDictionary[sa.Transaction, PostgreSQLAudit]" = (
     WeakKeyDictionary()
 )
@@ -1295,6 +1295,13 @@ class _DatabaseState:
 
 
 _database_states: WeakKeyDictionary[SQLAlchemy, _DatabaseState] = WeakKeyDictionary()
+
+
+def _audit_of(session: orm.Session) -> "PostgreSQLAudit | None":
+    """Return the audit object of the ``SQLAlchemy`` object that made a session."""
+    db = getattr(session, "_db", None)
+    state = _database_states.get(db) if isinstance(db, SQLAlchemy) else None
+    return None if state is None else state.audit
 
 
 class PostgreSQLAudit:
@@ -1872,6 +1879,7 @@ class PostgreSQLAudit:
             bind is not None
             and bind.engine in self._verified_engines
             and self._is_enabled_for_session(session)
+            and _audit_of(session) in (None, self)
         ):
             values = self._actor_values()
         self._flush_values[session] = ref(flush_context), values
@@ -1950,9 +1958,7 @@ class PostgreSQLAudit:
         transaction = connection.get_transaction()
         if transaction is None:
             return
-        current = self._session_transactions.get(transaction)
-        if current is None:
-            current = self._session_transactions[transaction] = _SessionTransaction()
+        current = self._session_transaction(transaction)
         if current.is_sending:
             return
         # The driver, or a textual COMMIT, may have ended the transaction. Any statement
@@ -1985,6 +1991,12 @@ class PostgreSQLAudit:
             current.is_checked = False
         if is_ended and transaction in self._disabled_transactions:
             self._unsynced_transactions.add(transaction)
+
+    def _session_transaction(self, transaction: sa.Transaction) -> _SessionTransaction:
+        current = self._session_transactions.get(transaction)
+        if current is None:
+            current = self._session_transactions[transaction] = _SessionTransaction()
+        return current
 
     def _prepare_write(
         self,
@@ -2035,14 +2047,23 @@ class PostgreSQLAudit:
             if is_dml or _is_dml_text(statement):
                 self._warn_autocommit(connection)
             return None
+        transaction = connection.get_transaction()
+        if transaction is None:
+            return None
+        owner = _audit_of(session)
+        if (
+            owner is not None
+            and owner is not self
+            and owner._finds_its_tables(connection, transaction, session, statement)
+        ):
+            return None
         if not self._check_transaction_table(
             connection, current, session=session, sql=statement
         ):
             return None
-        transaction = connection.get_transaction()
         if (
-            transaction is None
-            or _transaction_owners.setdefault(transaction, self) is not self
+            owner is not self
+            and _transaction_owners.setdefault(transaction, self) is not self
         ):
             return None
         values = self._session_values(session)
@@ -2055,6 +2076,24 @@ class PostgreSQLAudit:
             self._write_transaction(connection, values)
             return values
         return None
+
+    def _finds_its_tables(
+        self,
+        connection: sa.Connection,
+        transaction: sa.Transaction,
+        session: orm.Session,
+        statement: str,
+    ) -> bool:
+        """Do the check of ``_send_actor()`` for another audit object."""
+        current = self._session_transaction(transaction)
+        was_sending = current.is_sending
+        current.is_sending = True
+        try:
+            return self._check_transaction_table(
+                connection, current, session=session, sql=statement
+            )
+        finally:
+            current.is_sending = was_sending
 
     def _session_values(self, session: orm.Session) -> dict[str, t.Any]:
         """Return the actor for the next write of a session."""
@@ -2176,9 +2215,7 @@ class PostgreSQLAudit:
             # The caller has committed a connection that the session still uses.
             transaction = connection.begin()
         self._follow_connection(session, connection)
-        current = self._session_transactions.get(transaction)
-        if current is None:
-            current = self._session_transactions[transaction] = _SessionTransaction()
+        current = self._session_transaction(transaction)
         current.is_sending = True
         try:
             if self._check_transaction_table(connection, current, session=session):
