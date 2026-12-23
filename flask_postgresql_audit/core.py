@@ -14,7 +14,7 @@ from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event, orm
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.dialects.postgresql import JSONB, TSTZRANGE
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import (
     DBAPIError,
     InternalError,
@@ -314,8 +314,8 @@ def _stored_name(name: str) -> str:
 
 
 def _key_argument(column: sa.Column[t.Any]) -> sa.ColumnElement[t.Any]:
-    utc_text = _utc_key_text(column)
-    return column if utc_text is None else utc_text
+    text = _recorded_text(column)
+    return column if text is None else text
 
 
 def _audit_properties_for(
@@ -1133,17 +1133,26 @@ def _json_text(value: sa.ColumnElement[t.Any]) -> sa.ColumnElement[str]:
     )
 
 
-def _utc_key_text(value: sa.ColumnElement[t.Any]) -> sa.ColumnElement[str] | None:
-    """Return the text that a value has in JSON if the session's TimeZone is UTC.
+_RANGE_ITEMS: dict[type[t.Any], sa.types.TypeEngine[t.Any]] = {
+    postgresql.DATERANGE: sa.Date(),
+    postgresql.TSRANGE: sa.DateTime(),
+    postgresql.TSTZRANGE: sa.DateTime(timezone=True),
+}
+_MULTIRANGE_ITEMS: dict[type[t.Any], sa.types.TypeEngine[t.Any]] = {
+    postgresql.DATEMULTIRANGE: postgresql.DATERANGE(),
+    postgresql.TSMULTIRANGE: postgresql.TSRANGE(),
+    postgresql.TSTZMULTIRANGE: postgresql.TSTZRANGE(),
+}
 
-    The triggers record keys in UTC, but the session that reads them may use another
-    time zone. Return None if it does not matter for the type of the value.
+
+def _recorded_text(value: sa.ColumnElement[t.Any]) -> sa.ColumnElement[str] | None:
+    """Return the text that a trigger records for a value of a key.
+
+    The triggers use fixed settings, such as ``TimeZone = 'UTC'``, but the session that
+    reads the keys may use others. Return None if this does not matter for the type, and
+    for floating-point numbers: SQL cannot calculate their text for other settings.
     """
-    type_ = value.type.dialect_impl(_postgresql_dialect)
-    while isinstance(type_, sa.types.TypeDecorator):
-        type_ = type_.load_dialect_impl(_postgresql_dialect)
-        type_ = type_.dialect_impl(_postgresql_dialect)
-
+    type_ = _postgresql_type(value.type)
     if isinstance(type_, sa.DateTime) and type_.timezone:
         text = _json_text(sa.func.timezone("UTC", value))
         return sa.case(
@@ -1153,47 +1162,193 @@ def _utc_key_text(value: sa.ColumnElement[t.Any]) -> sa.ColumnElement[str] | Non
             ),
             else_=text,
         )
-    if isinstance(type_, TSTZRANGE):
-        bounds = sa.func.concat(
-            sa.case((sa.func.lower_inc(value), "["), else_="("),
-            sa.case((sa.func.upper_inc(value), "]"), else_=")"),
+    if isinstance(type_, (sa.Interval, postgresql.INTERVAL)):
+        return _interval_text(value)
+    if isinstance(type_, sa.LargeBinary):
+        return sa.literal(r"\x", sa.Text).concat(sa.func.encode(value, "hex"))
+    if isinstance(type_, sa.ARRAY):
+        return _array_text(value, type_.item_type)
+    for range_type, item_type in _RANGE_ITEMS.items():
+        if isinstance(type_, range_type):
+            return _range_text(value, item_type)
+    for multirange_type, item_type in _MULTIRANGE_ITEMS.items():
+        if isinstance(type_, multirange_type):
+            return _multirange_text(value, item_type)
+    return None
+
+
+def _postgresql_type(type_: sa.types.TypeEngine[t.Any]) -> sa.types.TypeEngine[t.Any]:
+    type_ = type_.dialect_impl(_postgresql_dialect)
+    while True:
+        if isinstance(type_, sa.types.TypeDecorator):
+            type_ = type_.load_dialect_impl(_postgresql_dialect)
+        elif isinstance(type_, postgresql.DOMAIN):
+            type_ = type_.data_type
+        else:
+            return type_
+        type_ = type_.dialect_impl(_postgresql_dialect)
+
+
+def _interval_text(value: sa.ColumnElement[t.Any]) -> sa.ColumnElement[str]:
+    """Return the text for ``IntervalStyle = 'postgres'``, such as ``-1 days +02:03:04``."""
+
+    def field(name: str) -> sa.ColumnElement[t.Any]:
+        return sa.cast(sa.extract(name, value), sa.Numeric)
+
+    def sign(names: tuple[str, ...]) -> sa.ColumnElement[t.Any]:
+        """Return the sign of the first of these fields that is not zero."""
+        return sa.func.sign(
+            sa.func.coalesce(
+                *(sa.func.nullif(field(name), 0) for name in names), 0, type_=sa.Numeric
+            ),
+            type_=sa.Numeric,
         )
-        text = _json_text(
-            sa.func.tsrange(
-                sa.func.timezone("UTC", sa.func.lower(value)),
-                sa.func.timezone("UTC", sa.func.upper(value)),
-                bounds,
+
+    def days_or_longer(name: str, unit: str, before: tuple[str, ...]) -> t.Any:
+        plus = sa.and_(field(name) > 0, sign(before) < 0) if before else sa.false()
+        return sa.case(
+            (
+                field(name) != 0,
+                sa.func.concat(
+                    sa.case((plus, "+"), else_=""),
+                    sa.cast(field(name), sa.Text),
+                    sa.case((field(name) == 1, f" {unit}"), else_=f" {unit}s"),
+                ),
+            ),
+            else_=None,
+        )
+
+    longer = ("day", "month", "year")
+    time = sign(("hour", "minute", "second"))
+    hours = sa.cast(sa.func.abs(field("hour")), sa.Text)
+    return sa.case(
+        (value.is_(None), sa.null()),
+        (sa.not_(sa.func.isfinite(value)), _json_text(value)),
+        else_=sa.func.concat_ws(
+            " ",
+            days_or_longer("year", "year", ()),
+            days_or_longer("month", "mon", ("year",)),
+            days_or_longer("day", "day", ("month", "year")),
+            sa.case(
+                (
+                    sa.or_(time != 0, sign(longer) == 0),
+                    sa.func.concat(
+                        sa.case((time < 0, "-"), (sign(longer) < 0, "+"), else_=""),
+                        sa.func.lpad(
+                            hours, sa.func.greatest(2, sa.func.length(hours)), "0"
+                        ),
+                        sa.func.to_char(sa.func.abs(field("minute")), 'FM":"00":"'),
+                        sa.func.regexp_replace(
+                            sa.func.to_char(
+                                sa.func.abs(field("second")), "FM00.000000"
+                            ),
+                            r"\.?0+$",
+                            "",
+                        ),
+                    ),
+                ),
+                else_=None,
+            ),
+        ),
+    )
+
+
+def _range_text(
+    value: sa.ColumnElement[t.Any], item_type: sa.types.TypeEngine[t.Any]
+) -> sa.ColumnElement[str]:
+    def bound(item: sa.ColumnElement[t.Any]) -> sa.ColumnElement[str]:
+        # Unlike the text of a JSON value, the one of a range is not in ISO 8601 format.
+        text = _recorded_text(item)
+        text = sa.func.replace(_json_text(item) if text is None else text, "T", " ")
+        text = sa.func.regexp_replace(text, r"\+00:00( BC)?$", r"+00\1")
+        return sa.case((text.like("% %"), sa.func.concat('"', text, '"')), else_=text)
+
+    return sa.case(
+        (value.is_(None), sa.null()),
+        (sa.func.isempty(value), "empty"),
+        else_=sa.func.concat(
+            sa.case((sa.func.lower_inc(value), "["), else_="("),
+            bound(sa.func.lower(value, type_=item_type)),
+            ",",
+            bound(sa.func.upper(value, type_=item_type)),
+            sa.case((sa.func.upper_inc(value), "]"), else_=")"),
+        ),
+    )
+
+
+def _multirange_text(
+    value: sa.ColumnElement[t.Any], item_type: sa.types.TypeEngine[t.Any]
+) -> sa.ColumnElement[str]:
+    items = (
+        sa.func.unnest(value)
+        .table_valued(sa.column("value", item_type), with_ordinality="position")
+        .render_derived()
+    )
+    text = _recorded_text(items.c.value)
+    joined = (
+        sa.select(
+            sa.func.string_agg(
+                text,
+                postgresql.aggregate_order_by(
+                    sa.literal(",", sa.Text), items.c.position
+                ),
             )
         )
-        return sa.case(
-            (value.is_(None), sa.null()),
-            (sa.func.isempty(value), "empty"),
-            else_=sa.func.regexp_replace(text, r"(:\d\d:\d\d(\.\d+)?)", r"\1+00", "g"),
+        .correlate_except(items)
+        .scalar_subquery()
+    )
+    return sa.case((value.is_not(None), sa.func.concat("{", joined, "}")), else_=None)
+
+
+def _array_text(
+    value: sa.ColumnElement[t.Any], item_type: sa.types.TypeEngine[t.Any]
+) -> sa.ColumnElement[str] | None:
+    if _recorded_text(sa.column("value", item_type)) is None:
+        return None
+    items = (
+        sa.func.unnest(value)
+        .table_valued(sa.column("value", item_type), with_ordinality="position")
+        .render_derived()
+    )
+    text = _recorded_text(items.c.value)
+    json = sa.func.to_jsonb(sa.cast(text, sa.Text), type_=JSONB)
+    joined = (
+        sa.select(
+            sa.func.jsonb_agg(
+                postgresql.aggregate_order_by(json, items.c.position), type_=JSONB
+            )
         )
-    return None
+        .correlate_except(items)
+        .scalar_subquery()
+    )
+    return sa.case(
+        # unnest() does not keep the structure of arrays with more dimensions.
+        (sa.func.array_ndims(value) == 1, sa.cast(joined, sa.Text)),
+        else_=_json_text(value),
+    )
 
 
 def _row_key_expressions(
     mapper: orm.Mapper[t.Any], identity: tuple[t.Any, ...]
 ) -> list[sa.ColumnElement[t.Any]]:
     """Return the keys that an object may have been recorded with."""
-    recorded_in_session_time_zone = _row_key_expression(mapper, identity)
+    with_session_settings = _row_key_expression(mapper, identity)
     if all(
-        _utc_key_text(column) is None
+        _recorded_text(column) is None
         for column in mapper.local_table.c
         if column.primary_key
     ):
-        return [recorded_in_session_time_zone]
-    # Before 1.4.0, keys had the TimeZone of the session that wrote them. It is not known,
-    # so assume that it is the one of the session that reads them.
+        return [with_session_settings]
+    # Before 1.4.0, keys depended on the settings of the session that wrote them. These
+    # are not known, so assume that they are the ones of the session that reads them.
     return [
-        _row_key_expression(mapper, identity, in_utc=True),
-        recorded_in_session_time_zone,
+        _row_key_expression(mapper, identity, as_recorded=True),
+        with_session_settings,
     ]
 
 
 def _row_key_expression(
-    mapper: orm.Mapper[t.Any], identity: tuple[t.Any, ...], *, in_utc: bool = False
+    mapper: orm.Mapper[t.Any], identity: tuple[t.Any, ...], *, as_recorded: bool = False
 ) -> sa.ColumnElement[t.Any]:
     value_by_column: dict[sa.ColumnElement[t.Any], t.Any] = {}
     for base_column, value in zip(mapper.primary_key, identity, strict=True):
@@ -1226,8 +1381,8 @@ def _row_key_expression(
         value = sa.cast(
             sa.literal(value_by_column[column], type_=column.type), column.type
         )
-        utc_text = _utc_key_text(value) if in_utc else None
-        key_parts.append(_json_text(value) if utc_text is None else utc_text)
+        text = _recorded_text(value) if as_recorded else None
+        key_parts.append(_json_text(value) if text is None else text)
     return sa.func.jsonb_build_array(*key_parts, type_=JSONB)
 
 

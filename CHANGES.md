@@ -10,6 +10,7 @@ release.
 -   Document that `disable(session)` also stops auditing for other sessions that share a connection with this one, as in `Session(connection)`. Keep it off there in two more cases: when another session rolls back a savepoint inside the block, also the one with which it has joined the transaction of the connection, and when the block begins in a failed transaction (#181).
 -   Document that `insert_transaction()` raises an error in a read-only transaction and on a hot standby. Reads work there, also if they call functions (#99).
 -   Document which function calls in a `SELECT` are not noticed as a possible write. Writes in `EXPLAIN ANALYZE`, `EXECUTE` and lambda statements have recorded the actor since 1.4.0, and are now tested (#100).
+-   Find the activities of rows whose key is a range of dates or timestamps, an `interval`, `bytea`, or an array or multirange with `timestamptz`, with `fetch_activity(instance)` for any `TimeZone`, `DateStyle`, `IntervalStyle` and `bytea_output` of the session. Since 1.4.0, such rows were only found if the session used PostgreSQL's defaults and UTC (#184).
 
 ## 1.4.0 (2026-12-23)
 

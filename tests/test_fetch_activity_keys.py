@@ -1,21 +1,114 @@
 """How fetch_activity() finds the activities of an instance."""
 
-from datetime import UTC, datetime, timedelta
+import typing as t
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import orm
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import Range
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
-from flask_postgresql_audit import core
+from flask_postgresql_audit import Audit, core
 
 from .app import Booking, Reading, StringKeyArticle, audit, db
+from .migration_project import migration_project
 
 NOON = datetime(2026, 3, 29, 12, tzinfo=UTC)
 
 pytestmark = pytest.mark.usefixtures("test_client")
+
+TIMESTAMPS = [
+    "2026-03-29 12:00:00",
+    "2026-12-03 01:02:03.456",
+    "0044-03-15 12:00:00.5 BC",
+    "20260-01-01 00:00",
+    "infinity",
+]
+DATES = ["2026-03-29", "0044-03-15 BC", "20260-01-02", "infinity", "-infinity"]
+
+
+def ranges(lowers: list[str], upper: str) -> list[str]:
+    return [
+        *(f'["{lower}",)' for lower in lowers),
+        f'("{lowers[0]}","{upper}"]',
+        f'(,"{upper}")',
+        "(,)",
+        "empty",
+    ]
+
+
+DATE_RANGES = ranges(DATES, "2026-04-30")
+TIMESTAMP_RANGES = ranges(TIMESTAMPS, "2026-04-30 12:30")
+INTERVALS = [
+    "0",
+    "1 year",
+    "1 year 2 mons 3 days 04:05:06.789",
+    "-1 year -2 mons +3 days -04:05:06.789",
+    "-1 days +02:03:04",
+    "1 day -00:00:00.000001",
+    "-2 mons 1 day",
+    "-1 year 00:01",
+    "-1 mon",
+    "1 mon -1 day",
+    "100 days 123:45:10",
+    "00:00:10.5",
+    "-1000000:00:00",
+    "-178000000 years",
+]
+BYTEA = ["", r"\x00ff", r"\x61625c27"]
+
+
+def arrays(values: list[str]) -> list[str]:
+    quoted = [
+        '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"' for value in values
+    ]
+    return ["{}", "{NULL}", "{" + ",".join([*quoted, "NULL"]) + "}"]
+
+
+# Text input of values by type.
+RECORDED_WITH_FIXED_SETTINGS: dict[sa.types.TypeEngine, list[str]] = {
+    postgresql.TIMESTAMP(timezone=True): TIMESTAMPS,
+    postgresql.DATERANGE(): DATE_RANGES,
+    postgresql.TSRANGE(): TIMESTAMP_RANGES,
+    postgresql.TSTZRANGE(): TIMESTAMP_RANGES,
+    postgresql.DATEMULTIRANGE(): ["{}", *(f"{{{range_}}}" for range_ in DATE_RANGES)],
+    postgresql.TSMULTIRANGE(): [
+        "{}",
+        "{[2026-03-01,2026-03-02),[2025-03-01,2025-03-02),(2027-01-01,)}",
+    ],
+    postgresql.TSTZMULTIRANGE(): [
+        "{}",
+        "{[2026-03-01,2026-03-02),[2025-03-01,2025-03-02),(2027-01-01,)}",
+    ],
+    postgresql.INTERVAL(): INTERVALS,
+    postgresql.BYTEA(): BYTEA,
+    postgresql.ARRAY(postgresql.TIMESTAMP(timezone=True)): arrays(TIMESTAMPS),
+    postgresql.ARRAY(postgresql.DATERANGE()): arrays(DATE_RANGES),
+    postgresql.ARRAY(postgresql.TSTZRANGE()): arrays(TIMESTAMP_RANGES),
+    postgresql.ARRAY(postgresql.INTERVAL()): arrays(INTERVALS),
+    postgresql.ARRAY(postgresql.BYTEA()): arrays(BYTEA),
+}
+SETTINGS_OF_THE_TRIGGERS = {
+    "TimeZone": "UTC",
+    "DateStyle": "ISO, MDY",
+    "IntervalStyle": "postgres",
+    "bytea_output": "hex",
+}
+OTHER_SETTINGS = [
+    {
+        "TimeZone": "America/St_Johns",
+        "DateStyle": style,
+        "IntervalStyle": interval_style,
+        "bytea_output": "escape",
+    }
+    for style, interval_style in [
+        ("German", "sql_standard"),
+        ("SQL, DMY", "iso_8601"),
+        ("Postgres, MDY", "postgres_verbose"),
+    ]
+]
 
 
 def set_time_zone(name: str) -> None:
@@ -104,7 +197,7 @@ class TestTimeZone:
             "timestamptz": postgresql.TIMESTAMP(timezone=True),
             "tstzrange": postgresql.TSTZRANGE(),
         }[type_]
-        expression = core._utc_key_text(
+        expression = core._recorded_text(
             sa.literal_column(f"CAST('{literal}' AS {type_})", column)
         )
         assert expression is not None
@@ -117,12 +210,10 @@ class TestTimeZone:
 
         assert db.session.scalar(sa.select(expression)) == expected
 
-    @pytest.mark.parametrize(
-        "type_", [postgresql.TIMESTAMP(timezone=True), postgresql.TSTZRANGE()], ids=str
-    )
+    @pytest.mark.parametrize("type_", RECORDED_WITH_FIXED_SETTINGS, ids=str)
     def test_null_stays_null(self, type_):
         """An outer join returns null for the key of a row that does not exist."""
-        expression = core._utc_key_text(sa.cast(sa.null(), type_))
+        expression = core._recorded_text(sa.cast(sa.null(), type_))
         assert expression is not None
 
         assert db.session.scalar(sa.select(expression)) is None
@@ -134,7 +225,7 @@ class TestTimeZone:
 
         type_ = sa.String().with_variant(Timestamp(), "postgresql")
 
-        assert core._utc_key_text(sa.column("at", type_)) is not None
+        assert core._recorded_text(sa.column("at", type_)) is not None
 
     def test_type_decorator(self):
         class Timestamp(sa.TypeDecorator):
@@ -172,6 +263,123 @@ class TestTimeZone:
             ).one()
             (row,) = db.session.execute(audit.fetch_activity(obj))
             assert obj.__audit_rowkey__ == row.row_key
+
+
+class TestOtherSettings:
+    """The triggers record all values with the same settings."""
+
+    @staticmethod
+    def set(settings: dict[str, str], session: t.Any = None) -> None:
+        for name, value in settings.items():
+            (session or db.session).execute(
+                sa.select(sa.func.set_config(name, value, True))
+            )
+
+    @pytest.mark.parametrize(
+        ("type_", "values"),
+        list(RECORDED_WITH_FIXED_SETTINGS.items()),
+        ids=map(str, RECORDED_WITH_FIXED_SETTINGS),
+    )
+    def test_text_is_the_one_that_is_recorded(self, type_, values):
+        table = sa.Table(
+            "pga_test_values",
+            sa.MetaData(),
+            sa.Column("id", sa.Integer),
+            sa.Column("value", type_),
+            prefixes=["TEMPORARY"],
+        )
+        expression = core._recorded_text(table.c.value)
+        assert expression is not None
+        # Text input depends on the settings as well.
+        self.set(SETTINGS_OF_THE_TRIGGERS)
+        db.session.execute(sa.schema.CreateTable(table))
+        for id, value in enumerate(values):
+            literal = sa.cast(sa.literal(value, sa.Text), type_)
+            db.session.execute(
+                sa.insert(table).from_select(
+                    ["id", "value"], sa.select(sa.literal(id), literal)
+                )
+            )
+
+        def texts(text: sa.ColumnElement[str] | None) -> list[str]:
+            assert text is not None
+            query = sa.select(text).select_from(table).order_by(table.c.id)
+            return list(db.session.scalars(query))
+
+        recorded = texts(core._json_text(table.c.value))
+        for settings in [SETTINGS_OF_THE_TRIGGERS, *OTHER_SETTINGS]:
+            self.set(settings)
+            assert texts(expression) == recorded
+
+    def test_domain(self):
+        db.session.execute(sa.text("CREATE DOMAIN pga_test_at AS timestamptz"))
+        type_ = postgresql.DOMAIN("pga_test_at", sa.DateTime(timezone=True))
+        text = core._recorded_text(sa.cast(sa.literal(NOON), type_))
+        assert text is not None
+        for settings in OTHER_SETTINGS:
+            self.set(settings)
+            assert db.session.scalar(sa.select(text)) == "2026-03-29T12:00:00+00:00"
+
+    @pytest.mark.parametrize("reader", OTHER_SETTINGS, ids=lambda s: s["DateStyle"])
+    def test_activities_are_found(self, tmp_path, reader):
+        """The writer has other settings than the triggers and the reader."""
+        writer = OTHER_SETTINGS[0]
+        if db.engine.dialect.driver == "psycopg2":
+            # It cannot read dates in another style.
+            writer, reader = ({**s, "DateStyle": "ISO"} for s in (writer, reader))
+        with migration_project(tmp_path / "m") as project:
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "item"
+                days: Mapped[Range[date]] = mapped_column(
+                    postgresql.DATERANGE, primary_key=True
+                )
+                every: Mapped[timedelta] = mapped_column(primary_key=True)
+                data: Mapped[bytes] = mapped_column(primary_key=True)
+                at: Mapped[tuple[datetime, ...]] = mapped_column(
+                    postgresql.ARRAY(sa.DateTime(timezone=True), as_tuple=True),
+                    primary_key=True,
+                )
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            with Session(project.db.engine, expire_on_commit=False) as session:
+                self.set(writer, session)
+                items = [
+                    Item(
+                        days=Range(date(2026, 3, day), None),
+                        every=timedelta(days=day, hours=2),
+                        data=b"\\x\0",
+                        at=(NOON, NOON + timedelta(days=day)),
+                    )
+                    for day in (1, 2, 3)
+                ]
+                session.add_all(items)
+                session.commit()
+                self.set(reader, session)
+
+                fetch = project.audit.fetch_activity
+                (row,) = session.execute(fetch(items[0]))
+                assert len(session.execute(fetch(items[:2])).all()) == 2
+
+                alias = orm.aliased(Item)
+                keys = session.scalars(
+                    sa.select(alias.__audit_rowkey__).order_by(alias.days)
+                ).all()
+                assert keys[0] == row.row_key
+                # In the order of the column names.
+                assert row.row_key == [
+                    '["2026-03-29T12:00:00+00:00", "2026-03-30T12:00:00+00:00"]',
+                    "\\x5c7800",
+                    "[2026-03-01,)",
+                    "1 day 02:00:00",
+                ]
+
+    @pytest.mark.parametrize("type_", [sa.Integer(), sa.Text(), sa.Date(), sa.Uuid()])
+    def test_types_that_do_not_depend_on_settings(self, type_):
+        assert core._recorded_text(sa.column("id", type_)) is None
+        assert core._recorded_text(sa.column("id", sa.ARRAY(type_))) is None
 
 
 class TestIndexes:
