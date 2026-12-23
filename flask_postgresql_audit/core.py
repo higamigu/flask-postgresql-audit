@@ -1111,10 +1111,10 @@ def _utc_key_text(value: sa.ColumnElement[t.Any]) -> sa.ColumnElement[str] | Non
     The triggers record keys in UTC, but the session that reads them may use another
     time zone. Return None if it does not matter for the type of the value.
     """
-    type_ = value.type
+    type_ = value.type.dialect_impl(_postgresql_dialect)
     while isinstance(type_, sa.types.TypeDecorator):
         type_ = type_.load_dialect_impl(_postgresql_dialect)
-    type_ = type_.dialect_impl(_postgresql_dialect)
+        type_ = type_.dialect_impl(_postgresql_dialect)
 
     if isinstance(type_, sa.DateTime) and type_.timezone:
         text = _json_text(sa.func.timezone("UTC", value))
@@ -1138,6 +1138,7 @@ def _utc_key_text(value: sa.ColumnElement[t.Any]) -> sa.ColumnElement[str] | Non
             )
         )
         return sa.case(
+            (value.is_(None), sa.null()),
             (sa.func.isempty(value), "empty"),
             else_=sa.func.regexp_replace(text, r"(:\d\d:\d\d(\.\d+)?)", r"\1+00", "g"),
         )

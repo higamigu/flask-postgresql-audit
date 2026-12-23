@@ -75,9 +75,10 @@ def skip_existing_activity_indexes(upgrade_ops: ops.OpContainer) -> None:
     for op in upgrade_ops.ops:
         if isinstance(op, ops.OpContainer):
             skip_existing_activity_indexes(op)
-        elif isinstance(op, ops.CreateIndexOp) and op.index_name in (
-            ACTIVITY_ROW_INDEX,
-            ACTIVITY_TRANSACTION_INDEX,
+        elif (
+            isinstance(op, ops.CreateIndexOp)
+            and op.table_name == "pga_activity"
+            and op.index_name in (ACTIVITY_ROW_INDEX, ACTIVITY_TRANSACTION_INDEX)
         ):
             op.if_not_exists = True
 
