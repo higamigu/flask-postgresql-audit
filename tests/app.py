@@ -1,11 +1,12 @@
 import os
 import uuid
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import ForeignKey, PrimaryKeyConstraint, Table, Uuid
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import DateTime, ForeignKey, PrimaryKeyConstraint, Table, Uuid
+from sqlalchemy.dialects.postgresql import JSONB, TSTZRANGE, Range
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from flask_postgresql_audit import Audit, PostgreSQLAudit
@@ -86,6 +87,19 @@ class CompositeKeyArticle(BaseModel, Audit):
     b: Mapped[str]
     name: Mapped[str | None]
     __table_args__ = (PrimaryKeyConstraint("b", "a"),)
+
+
+class Reading(BaseModel, Audit):
+    __tablename__ = "reading"
+    sensor: Mapped[int] = mapped_column(primary_key=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    value: Mapped[int | None]
+
+
+class Booking(BaseModel, Audit):
+    __tablename__ = "booking"
+    during: Mapped[Range[datetime]] = mapped_column(TSTZRANGE, primary_key=True)
+    guest: Mapped[str | None]
 
 
 class JtiParent(BaseModel, Audit):
