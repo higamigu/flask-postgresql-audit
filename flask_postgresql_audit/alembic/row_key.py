@@ -141,7 +141,7 @@ BEGIN
     INTO source, wanted
     FROM pg_catalog.pg_index AS i
     JOIN pg_catalog.pg_attribute AS a
-      ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+      ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey[0:i.indnkeyatts - 1])
     WHERE i.indrelid = target AND i.indisprimary;
     IF source IS NULL{skip_same_order} THEN
         RETURN;
