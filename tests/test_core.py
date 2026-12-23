@@ -107,6 +107,10 @@ class TestClientAddr:
             (" 192.0.2.10 ", "192.0.2.10"),
             ("2001:db8::1", "2001:db8::1"),
             ("10.0.0.1/24", "10.0.0.1/24"),
+            # PostgreSQL does not accept such a prefix length for IPv6.
+            ("2001:db8::1/064", "2001:db8::1/64"),
+            ("::1/0128", "::1"),
+            ("10.0.0.1/024", "10.0.0.1/24"),
         ],
     )
     def test_client_addr_is_normalized_and_validated(
