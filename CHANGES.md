@@ -15,6 +15,7 @@ release.
 -   Accept a `client_address_getter` value with leading zeros in the prefix length of an IPv6 address, such as `2001:db8::1/064`. Before, the write failed (#191).
 -   Support models that use SQLAlchemy's `AbstractConcreteBase`. The tables of its subclasses are audited, not the union to which the base is mapped. Before, `init_app()` raised `UnmappedClassError` if there was such a model, even if it was not audited, or the generated migration failed with `relation "public.pjoin" does not exist` (#156).
 -   Document that a write to an audited table fails if a value is too large for `jsonb`, which is about 134 MB for `bytea`, even if its column is excluded (#192).
+-   Keep the actor, and keep auditing off in a `disable()` block, after `RESET ALL`, `RESET flask_pga.*` or `DISCARD ALL`. Before, later writes in the transaction could lose their actor, and were recorded inside the block (#195).
 
 ## 1.4.0 (2026-12-23)
 
