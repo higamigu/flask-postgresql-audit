@@ -1743,9 +1743,10 @@ class PostgreSQLAudit:
                     connection.execute(
                         self.set_local("'true'"), execution_options=_NOT_STREAMED
                     )
-                except (DBAPIError, PendingRollbackError):
+                except (DBAPIError, InvalidRequestError):
                     # A failed transaction must be rolled back, which also undoes
                     # SET LOCAL false; do not block restoring the other connections.
+                    # In a savepoint that has ended, the next write does this instead.
                     continue
             transaction = connection.get_transaction()
             # Rolling back an explicit transaction can still undo the reset.
@@ -1937,7 +1938,14 @@ class PostgreSQLAudit:
             transaction = connection.get_transaction()
             try:
                 self._disable_connection(connection)
-            except (DBAPIError, InvalidRequestError):
+            except (DBAPIError, InvalidRequestError) as exc:
+                if (
+                    isinstance(exc, DBAPIError)
+                    and not isinstance(exc, InternalError)
+                    and not exc.connection_invalidated
+                ):
+                    # This has made the transaction fail, so the caller must know.
+                    raise
                 # The connection may be lost, and ending a session must not fail for
                 # that. If it can be used again, the next write repeats the setting.
                 if transaction is not None:
