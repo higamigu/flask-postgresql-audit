@@ -14,6 +14,10 @@ if t.TYPE_CHECKING:
     TBase = t.TypeVar("TBase", bound=type[DeclarativeBase])
 
 
+ACTIVITY_ROW_INDEX = "ix_pga_activity_row"
+ACTIVITY_TRANSACTION_INDEX = "ix_pga_activity_transaction_id"
+
+
 class PGAuditFactoryError(Exception):
     pass
 
@@ -27,7 +31,19 @@ def activity_model_factory(
 ):
     class PGAuditActivity(base_cls, activity_base):  # ty: ignore[unsupported-base]
         __tablename__ = "pga_activity"
-        __table_args__: t.ClassVar[dict[str, t.Any]] = {"schema": schema_name}
+        __table_args__: t.ClassVar[tuple[t.Any, ...]] = (
+            # A hash, because an entry of a B-tree index has at most 2704 bytes, and
+            # row_key can be longer than that.
+            sa.Index(
+                ACTIVITY_ROW_INDEX,
+                "schema_name",
+                "table_name",
+                sa.text("jsonb_hash_extended(row_key, 0)"),
+                "id",
+            ),
+            sa.Index(ACTIVITY_TRANSACTION_INDEX, "transaction_id"),
+            {"schema": schema_name},
+        )
 
         transaction_id = mapped_column(sa.BigInteger, sa.ForeignKey(transaction_cls.id))
         transaction = relationship(transaction_cls, backref="activities")

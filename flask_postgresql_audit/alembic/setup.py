@@ -31,7 +31,11 @@ from .entities import AUDIT_ENTITY_MARKER, AUDIT_FUNCTION_SIGNATURES
 from .privileges import RevokeCreateActivityExecuteOp, public_execute_revoke_op
 from .row_key import RowKeyFunctionOp, add_row_key_reordering
 from .schema import SchemaCreate, SchemaDrop
-from .tables import discard_audit_table_drops, discard_unchanged_foreign_keys
+from .tables import (
+    discard_audit_table_drops,
+    discard_unchanged_foreign_keys,
+    skip_existing_activity_indexes,
+)
 from .trigger import discard_unquoted_trigger_drops
 from .xid8 import (
     XID8AlterColumnOp,
@@ -232,6 +236,7 @@ def finalize_audit_operations(
             _audited_tables(audit),
         )
     # Alembic derives the downgrade from these operations.
+    skip_existing_activity_indexes(upgrade_ops)
     add_xid8_using_clauses(upgrade_ops)
     discard_unquoted_trigger_drops(upgrade_ops)
     add_docstatus_enum_op(upgrade_ops)

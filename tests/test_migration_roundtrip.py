@@ -25,6 +25,7 @@ from flask_postgresql_audit.extensions.document_staging import (
 )
 from tests.app import audit as app_audit
 from tests.migration_project import MigrationProject, migration_project
+from tests.test_readme import readme_blocks
 
 pytestmark = pytest.mark.usefixtures("test_client")
 
@@ -399,6 +400,37 @@ class TestAlembicCheck:
                 "fallback text) RETURNS text AS $$ SELECT fallback $$ LANGUAGE SQL"
             )
             assert_reported("get_setting")
+
+
+class TestActivityIndexes:
+    @pytest.mark.parametrize("schema_name", [None, "Audit-Log"])
+    def test_can_be_built_before_the_migration(self, tmp_path, schema_name):
+        """Follow "From 1.3.x to 1.4.0" in the README."""
+        audit = PostgreSQLAudit(schema_name=schema_name)
+        with migration_project(tmp_path / "migrations", audit) as project:
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            prefix = audit.context["schema_prefix"]
+            names = ("ix_pga_activity_row", "ix_pga_activity_transaction_id")
+            for name in names:
+                project.execute(f"DROP INDEX {prefix}{name}")
+            source = project.revision("2")
+            assert source.count("op.create_index(") == len(names)
+
+            (block,) = [sql for sql in readme_blocks("sql") if names[0] in sql]
+            engine = project.db.engine.execution_options(isolation_level="AUTOCOMMIT")
+            with engine.connect() as connection:
+                for statement in filter(str.strip, block.split(";")):
+                    connection.execute(
+                        sa.text(statement.replace("ON pga", f"ON {prefix}pga"))
+                    )
+
+            project.upgrade()
+            project.check()
+            project.downgrade("1")
+            project.upgrade()
+            project.check()
 
 
 @pytest.mark.filterwarnings(
