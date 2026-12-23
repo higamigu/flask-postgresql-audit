@@ -111,7 +111,7 @@ class TestDisable:
                 session.flush()
             rename(session, row_id, "b")
             session.commit()
-        assert actors(row_id) == ["test_actor" if bind_transaction else None]
+        assert actors(row_id) == ["test_actor"]
 
     def test_savepoint_rollback_with_only_mapped_binds(self, row_id):
         binds: dict[Any, Any] = {Article: db.engine, audit.Transaction: db.engine}
@@ -299,7 +299,7 @@ class TestEnabledFlag:
             audit.pg_audit_enabled = True
             rename(session, row_id, "b")
             session.commit()
-        assert actors(row_id) == [None]
+        assert actors(row_id) == ["test_actor"]
 
     def test_savepoint_after_the_flag_was_restored(self, row_id):
         with Session(db.engine) as session:
@@ -883,7 +883,7 @@ class TestRoutingByClause:
                 return follower
 
         if not verified:
-            audit._verified_binds.clear()
+            audit._verified_engines.clear()
         with RoutingSession() as session:
             session.add(Article(id=row_id, name="a"))
             session.commit()
@@ -896,7 +896,7 @@ class TestRoutingByClause:
                 session.commit()
         writes = 4 if Insert in routed else 3
         assert actors(row_id) == ["test_actor"] * writes
-        assert follower not in audit._verified_binds
+        assert follower not in audit._verified_engines
 
     def test_bulk_dml_uses_the_bind_of_the_mapper(self, row_id):
         """SQLAlchemy ignores the clause for these, so they go to the other engine."""
@@ -933,7 +933,7 @@ class TestRoutingByClause:
 
     @pytest.mark.parametrize("use_connection", [True, False])
     def test_bulk_dml_written_to_another_bind(self, row_id, use_connection):
-        """Only the bind of the statement is the one with the transaction table."""
+        """The actor is sent to the connection that the write uses."""
         other = sa.create_engine(db.engine.url)
 
         class RoutingSession(Session):
@@ -949,8 +949,7 @@ class TestRoutingByClause:
                 session.execute(sa.insert(Article), [{"id": row_id, "name": "a"}])
                 session.commit()
         other.dispose()
-        # The trigger writes the only row, in the transaction of the other engine.
-        assert actors(row_id) == [None]
+        assert actors(row_id) == ["test_actor"]
         assert len(transaction_ids() - before) == 1
 
     def test_bulk_dml_with_a_connection_as_bind_argument(self, row_id):
@@ -986,7 +985,7 @@ class TestRoutingByClause:
         with Session(db.engine, binds=binds) as session:
             session.execute(sa.insert(Article).values(id=row_id, name="a"))
             session.commit()
-        assert actors(row_id) == [None]
+        assert actors(row_id) == ["test_actor"]
 
 
 class TestExplicitBind:
@@ -998,7 +997,7 @@ class TestExplicitBind:
                 def get_bind(self, mapper=None, clause=None):  # ty: ignore[incompatible-method-override]
                     return connection if use_connection else db.engine
 
-            audit._verified_binds.clear()
+            audit._verified_engines.clear()
             with RoutingSession() as session:
                 session.add(Article(id=row_id, name="a"))
                 session.commit()
@@ -1027,7 +1026,7 @@ class TestExplicitBind:
                     return route(mapper)
 
             if not verified:
-                audit._verified_binds.clear()
+                audit._verified_engines.clear()
             session_class = (
                 RoutingSessionWithExtraArguments if extra_arguments else RoutingSession
             )
@@ -1055,11 +1054,8 @@ class TestExplicitBind:
             connection.commit()
         recorded = actors(row_id), actors(row_id, "user")
         cleanup_audited_row(User, row_id)
-        # The other engine is a separate transaction, which gets no row.
-        assert recorded == (
-            ["test_actor" if bind == "connection" else None],
-            ["test_actor"],
-        )
+        # The other engine is a separate transaction, which gets its own row.
+        assert recorded == (["test_actor"], ["test_actor"])
 
     def test_unchanged_object_on_a_read_only_engine(self, row_id):
         with db.engine.begin() as connection:
@@ -1229,6 +1225,10 @@ class TestSchemaTranslateMap:
                 session.add(Article(id=1, name="a"))
                 session.flush()
                 session.execute(sa.update(Article).values(name="b"))
+                # The tenant's table has no trigger that would write the row.
+                actor = sa.text("SELECT current_setting('flask_pga.actor_id', true)")
+                assert session.scalar(actor) == "test_actor"
+                audit.insert_transaction(session)
                 rows = session.execute(
                     sa.text(
                         f"SELECT actor_id FROM {transactions} "

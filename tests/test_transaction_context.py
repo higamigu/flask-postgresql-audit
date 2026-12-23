@@ -1,0 +1,1066 @@
+"""The actor of a session reaches the audit trigger through transaction settings."""
+
+import contextlib
+import itertools
+import uuid
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy import event
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.exc import DataError
+from sqlalchemy.ext.horizontal_shard import ShardedSession
+from sqlalchemy.orm import Session, mapped_column
+
+from flask_postgresql_audit import Audit, PostgreSQLAudit, core
+from flask_postgresql_audit.core import _may_write
+from tests.app import (
+    Article,
+    CascadeChild,
+    CascadeParent,
+    File,
+    Folder,
+    Tagged,
+    User,
+    audit,
+    db,
+)
+from tests.migration_project import migration_project
+from tests.test_core import audit_getters, cleanup_audited_row  # noqa: F401
+from tests.test_session_attribution import actors, rename, transaction_ids
+
+pytestmark = pytest.mark.usefixtures("test_client", "audit_getters")
+
+_row_ids = itertools.count(990001)
+
+
+@pytest.fixture
+def row_id():
+    """A new ID. Rows of these tests that use it are deleted afterwards."""
+    row_id = next(_row_ids)
+    yield row_id
+    for model in (Article, CascadeChild, Tagged, User):
+        cleanup_audited_row(model, row_id)
+    with db.engine.begin() as connection:
+        connection.execute(
+            sa.delete(CascadeParent.__table__).where(CascadeParent.id == row_id)
+        )
+
+
+@pytest.fixture
+def login(monkeypatch):
+    """Change the current actor."""
+    return lambda actor: monkeypatch.setattr(audit, "get_actor_id", lambda: actor)
+
+
+@pytest.fixture
+def statements():
+    """Every statement that is executed on the engine of the application."""
+    executed: list[str] = []
+
+    def record(conn, cursor, statement, *_):
+        executed.append(statement)
+
+    event.listen(db.engine, "before_cursor_execute", record)
+    yield executed
+    event.remove(db.engine, "before_cursor_execute", record)
+
+
+def insert_directly(session: Session, row_id: int, name: str = "a") -> None:
+    session.connection().execute(
+        sa.insert(Article.__table__).values(id=row_id, name=name)
+    )
+
+
+def rename_directly(session: Session, row_id: int, name: str) -> None:
+    table = Article.__table__
+    session.connection().execute(
+        sa.update(table).where(table.c.id == row_id).values(name=name)
+    )
+
+
+def transactions_of(row_id: int, table_name: str = "article") -> list[tuple]:
+    """Return the actor, address and source of every activity of a row."""
+    activity = audit.Activity.__table__
+    transaction = audit.Transaction.__table__
+    with db.engine.connect() as connection:
+        return [
+            tuple(row)
+            for row in connection.execute(
+                sa.select(
+                    transaction.c.actor_id,
+                    sa.func.host(transaction.c.client_addr),
+                    transaction.c.source,
+                )
+                .select_from(activity.outerjoin(transaction))
+                .where(
+                    activity.c.table_name == table_name,
+                    activity.c.row_key == [str(row_id)],
+                )
+                .order_by(activity.c.id)
+            )
+        ]
+
+
+class TestWritesWithAnActor:
+    def test_direct_write(self, row_id):
+        with Session(db.engine) as session:
+            insert_directly(session, row_id)
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_driver_statement(self, row_id):
+        with Session(db.engine) as session:
+            session.connection().exec_driver_sql(
+                f"INSERT INTO article (id, name) VALUES ({row_id}, 'a')"
+            )
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_legacy_bulk_methods(self, row_id):
+        with Session(db.engine) as session:
+            session.bulk_save_objects([Article(id=row_id, name="a")])
+            session.commit()
+            session.bulk_update_mappings(
+                sa.inspect(Article), [{"id": row_id, "name": "b"}]
+            )
+            session.commit()
+        assert actors(row_id) == ["test_actor"] * 2
+
+    @pytest.mark.parametrize("textual", [True, False])
+    def test_function_that_writes(self, row_id, textual):
+        name = f"pga_test_write_{row_id}"
+        with Session(db.engine) as session:
+            session.execute(
+                sa.text(
+                    f"CREATE FUNCTION {name}(int) RETURNS void LANGUAGE sql AS "
+                    "'INSERT INTO article (id, name) VALUES ($1, ''a'')'"
+                )
+            )
+            if textual:
+                session.execute(sa.text(f"SELECT {name}(:id)"), {"id": row_id})
+            else:
+                session.execute(sa.select(getattr(sa.func, name)(row_id)))
+            session.execute(sa.text(f"DROP FUNCTION {name}"))
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_deferred_trigger_that_writes_at_the_commit(self, row_id):
+        """The trigger only runs when the transaction is committed."""
+        name = f"pga_test_deferred_{row_id}"
+        with db.engine.begin() as connection:
+            connection.execute(sa.text(f"CREATE TABLE {name} (id int)"))
+            connection.exec_driver_sql(
+                f"CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS "
+                "$$BEGIN INSERT INTO article (id, name) VALUES (new.id, 'a'); "
+                "RETURN NULL; END$$"
+            )
+            connection.exec_driver_sql(
+                f"CREATE CONSTRAINT TRIGGER deferred AFTER INSERT ON {name} "
+                "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+                f"EXECUTE FUNCTION {name}()"
+            )
+        try:
+            with Session(db.engine) as session:
+                session.execute(sa.text(f"INSERT INTO {name} VALUES ({row_id})"))
+                session.commit()
+        finally:
+            with db.engine.begin() as connection:
+                connection.execute(sa.text(f"DROP TABLE {name}"))
+                connection.execute(sa.text(f"DROP FUNCTION {name}"))
+        assert actors(row_id) == ["test_actor"]
+
+    def test_flush_to_a_shard_that_the_chooser_does_not_name(self, row_id):
+        """The shard of an instance can differ from the one of a bare mapper."""
+
+        def choose(mapper, instance, clause=None):
+            return "a" if instance is None else "b"
+
+        other = sa.create_engine(db.engine.url)
+        with ShardedSession(
+            shards={"a": db.engine, "b": other},
+            shard_chooser=choose,
+            identity_chooser=lambda *args, **kwargs: ["a", "b"],
+            execute_chooser=lambda context: ["b"],
+        ) as session:
+            before = transaction_ids()
+            session.add(Article(id=row_id, name="a"))
+            session.commit()
+            session.execute(
+                sa.text("UPDATE article SET name = 'b' WHERE id = :id"), {"id": row_id}
+            )
+            session.commit()
+        other.dispose()
+        assert actors(row_id) == ["test_actor"] * 2
+        assert len(transaction_ids() - before) == 2
+
+    @pytest.mark.parametrize("end", ["COMMIT", "ROLLBACK"])
+    def test_write_after_a_textual_end_of_the_transaction(self, row_id, end):
+        """SQLAlchemy does not know that this ends the transaction."""
+        if db.engine.dialect.driver == "psycopg2":
+            pytest.skip("psycopg2 then sends no BEGIN before the next statements")
+        with Session(db.engine) as session:
+            insert_directly(session, row_id)
+            session.execute(sa.text(end))
+            session.execute(
+                sa.text(
+                    "INSERT INTO article (id, name) VALUES (:id, 'b') "
+                    "ON CONFLICT (id) DO UPDATE SET name = excluded.name"
+                ),
+                {"id": row_id},
+            )
+            session.commit()
+        assert actors(row_id) == ["test_actor"] * (2 if end == "COMMIT" else 1)
+
+    def test_write_after_the_driver_ended_the_transaction(self, row_id):
+        with Session(db.engine) as session:
+            insert_directly(session, row_id)
+            dbapi_connection: Any = session.connection().connection
+            dbapi_connection.commit()
+            rename_directly(session, row_id, "b")
+            session.commit()
+        assert actors(row_id) == ["test_actor"] * 2
+
+    @pytest.mark.parametrize("announced", [True, False])
+    def test_cursor_of_the_driver(self, row_id, announced):
+        """SQLAlchemy does not see these statements, for example COPY."""
+        with Session(db.engine) as session:
+            if announced:
+                audit.insert_transaction(session)
+            with contextlib.closing(session.connection().connection.cursor()) as cursor:
+                cursor.execute(f"INSERT INTO article (id, name) VALUES ({row_id}, 'a')")
+            session.commit()
+        assert actors(row_id) == ["test_actor" if announced else None]
+
+    def test_statement_that_ends_a_transaction_and_writes(self, row_id):
+        engine = sa.create_engine(db.engine.url, isolation_level="AUTOCOMMIT")
+        with Session(engine) as session:
+            connection = session.connection()
+            connection.exec_driver_sql("BEGIN")
+            insert_directly(session, row_id)
+            connection.exec_driver_sql("COMMIT")
+            connection.exec_driver_sql("BEGIN")
+            rename_directly(session, row_id, "b")
+            connection.exec_driver_sql("COMMIT")
+        engine.dispose()
+        assert actors(row_id) == ["test_actor"] * 2
+
+
+class TestSentStatements:
+    @staticmethod
+    def sent(statements: list[str]) -> list[str]:
+        return [
+            statement
+            for statement in statements
+            if "set_config" in statement or "pga_transaction" in statement
+        ]
+
+    def test_one_per_transaction(self, row_id, statements):
+        with Session(db.engine) as session:
+            for name in ("a", "b", "c"):
+                session.merge(Article(id=row_id, name=name))
+                session.flush()
+                rename(session, row_id, f"{name}{name}")
+                rename_directly(session, row_id, f"{name}{name}{name}")
+            session.commit()
+        assert len(self.sent(statements)) == 1
+        assert len(actors(row_id)) == 9
+
+    def test_none_for_reads(self, row_id, statements, monkeypatch):
+        """The getter may be expensive, or fail where nothing is written."""
+
+        def fail():
+            raise AssertionError("called for a read")
+
+        monkeypatch.setattr(audit, "get_actor_id", fail)
+        monkeypatch.setattr(audit, "get_client_addr", fail)
+        with Session(db.engine) as session:
+            session.get(Article, row_id)
+            session.scalars(sa.select(Article).where(Article.id.in_([1, 2]))).all()
+            session.scalar(sa.select(sa.func.count()).select_from(Article))
+            session.scalar(
+                sa.select(sa.func.coalesce(sa.func.max(Article.id), 0)).where(
+                    sa.exists().where(Article.name == "insert (")
+                )
+            )
+            session.execute(sa.text("SELECT id FROM article WHERE (id = 1)"))
+            session.execute(sa.text("SELECT pg_advisory_xact_lock(990001)"))
+            session.begin_nested()
+            session.execute(sa.text("LOCK TABLE article IN ROW EXCLUSIVE MODE"))
+            session.commit()
+        assert self.sent(statements) == []
+
+    def test_transaction_settings_can_come_first(self, row_id):
+        """PostgreSQL rejects them after a query."""
+        with Session(db.engine) as session:
+            session.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+            session.add(Article(id=row_id, name="a"))
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_retention_does_not_need_an_actor(self, monkeypatch):
+        def fail():
+            raise AssertionError("called for the audit tables")
+
+        monkeypatch.setattr(audit, "get_actor_id", fail)
+        with Session(db.engine) as session:
+            session.execute(sa.delete(audit.Activity).where(audit.Activity.id < 0))
+            session.execute(
+                sa.delete(audit.Transaction.__table__).where(audit.Transaction.id < 0)
+            )
+
+    def test_insert_transaction_sends_the_actor_once(self, row_id, statements):
+        with Session(db.engine) as session:
+            audit.insert_transaction(session)
+            insert_directly(session, row_id)
+            session.commit()
+        assert len([s for s in statements if "set_config" in s]) == 1
+
+    def test_database_without_the_audit_tables(self, monkeypatch):
+        """It is checked once per transaction, and does not need an actor."""
+
+        def fail():
+            raise AssertionError("called for another database")
+
+        monkeypatch.setattr(audit, "get_actor_id", fail)
+        monkeypatch.setattr(audit, "_verified_engines", core.WeakSet())
+        monkeypatch.setattr(audit.Transaction.__table__, "name", "pga_missing")
+        executed: list[str] = []
+        engine = sa.create_engine(db.engine.url)
+        event.listen(
+            engine, "before_cursor_execute", lambda c, k, sql, *_: executed.append(sql)
+        )
+        with Session(engine) as session:
+            session.execute(sa.text("CREATE TEMP TABLE other (id int)"))
+            for _ in range(3):
+                session.execute(sa.text("INSERT INTO other VALUES (1)"))
+        engine.dispose()
+        assert len([sql for sql in executed if "native_transaction_id" in sql]) == 1
+
+    def test_connection_after_the_session(self, row_id):
+        """A later transaction on the connection does not belong to the session."""
+        with db.engine.connect() as connection:
+            with Session(connection) as session:
+                insert_directly(session, row_id)
+                session.commit()
+            connection.commit()
+            table = Article.__table__
+            connection.execute(
+                sa.update(table).where(table.c.id == row_id).values(name="b")
+            )
+            connection.commit()
+        assert actors(row_id) == ["test_actor", None]
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("INSERT INTO a VALUES (1)", True),
+        ("  /* x */ update a set b = 1", True),
+        ("WITH d AS (DELETE FROM a RETURNING *) SELECT * FROM d", True),
+        ("MERGE INTO a USING b ON true WHEN MATCHED THEN DO NOTHING", True),
+        ("COPY a FROM STDIN", True),
+        ("CALL p()", True),
+        ("EXECUTE prepared", True),
+        ("SELECT f(1)", True),
+        ('SELECT "My Function" (1)', True),
+        ("SELECT s.f (1)", True),
+        ("SELECT * FROM f()", True),
+        ("SET LOCAL x = 1; SELECT f(1)", True),
+        ("SELECT a.b FROM a WHERE a.b IN (1) AND (a.c = 1 OR (a.d))", False),
+        ("SELECT count(*), max(a), now() FROM a", False),
+        ("SELECT a FROM b LEFT JOIN (SELECT 1) c ON (true)", False),
+        ("SELECT a FROM b WHERE c = %(c_1)s LIMIT %(param_1)s", False),
+        ("SELECT pg_advisory_lock(1)", False),
+        ("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", False),
+        ("-- app\nset local x = 'f(1)' ;", False),
+        ("LOCK TABLE a IN SHARE UPDATE EXCLUSIVE MODE", False),
+        ("SAVEPOINT sa_savepoint_1", False),
+        ("ROLLBACK TO SAVEPOINT sa_savepoint_1", False),
+        ("PREPARE TRANSACTION 'update'", False),
+    ],
+)
+def test_statements_that_may_write(sql, expected):
+    assert _may_write(sql) is expected
+
+
+class TestUnusedRows:
+    """Only the trigger knows whether a write records an activity."""
+
+    @pytest.fixture
+    def count(self):
+        """Return how many transaction rows were added."""
+        before = transaction_ids()
+        return lambda: len(transaction_ids() - before)
+
+    def test_write_that_matches_no_row(self, count):
+        with Session(db.engine) as session:
+            rename(session, 0, "a")
+            session.commit()
+        assert count() == 0
+
+    def test_same_values(self, row_id):
+        with Session(db.engine) as session:
+            session.add(Article(id=row_id, name="a"))
+            session.commit()
+            before = transaction_ids()
+            rename(session, row_id, "a")
+            session.commit()
+        assert transaction_ids() == before
+
+    def test_only_excluded_columns(self, row_id):
+        with Session(db.engine) as session:
+            tagged = Tagged(id=row_id, secret="a")
+            session.add(tagged)
+            session.commit()
+            before = transaction_ids()
+            tagged.secret = "b"
+            session.commit()
+        assert transaction_ids() == before
+
+    def test_parent_of_audited_objects(self, count):
+        with Session(db.engine) as session:
+            folder = Folder(name="unused-rows")
+            session.add(folder)
+            session.commit()
+            session.delete(folder)
+            session.commit()
+        assert count() == 0
+        assert File.__table__ is not None
+
+
+class TestChangedActor:
+    @pytest.mark.parametrize("how", ["flush", "orm", "direct", "bulk"])
+    def test_each_write_has_its_actor(self, row_id, login, how):
+        with Session(db.engine) as session:
+            login("alice")
+            session.add(Article(id=row_id, name="a"))
+            session.flush()
+            for actor in ("bob", "alice"):
+                login(actor)
+                if how == "flush":
+                    session.get_one(Article, row_id).name = actor
+                    session.flush()
+                elif how == "orm":
+                    rename(session, row_id, actor)
+                elif how == "direct":
+                    rename_directly(session, row_id, actor)
+                else:
+                    session.bulk_update_mappings(
+                        sa.inspect(Article), [{"id": row_id, "name": actor}]
+                    )
+            session.commit()
+        assert actors(row_id) == ["alice", "bob", "alice"]
+
+    def test_writes_of_one_actor_share_a_row(self, row_id, login):
+        before = transaction_ids()
+        with Session(db.engine) as session:
+            for actor in ("alice", "bob"):
+                login(actor)
+                session.merge(Article(id=row_id, name=actor))
+                session.flush()
+                rename(session, row_id, f"{actor}2")
+            session.commit()
+        assert actors(row_id) == ["alice", "alice", "bob", "bob"]
+        assert len(transaction_ids() - before) == 2
+
+    def test_login(self, row_id, login):
+        login(None)
+        with Session(db.engine) as session:
+            session.add(Article(id=row_id, name="a"))
+            session.flush()
+            login("alice")
+            rename(session, row_id, "b")
+            session.commit()
+        assert actors(row_id) == [None, "alice"]
+
+    @pytest.mark.parametrize("written", [True, False])
+    def test_logout_keeps_the_previous_actor(self, row_id, login, written, monkeypatch):
+        with Session(db.engine) as session:
+            login("alice")
+            if written:
+                session.add(User(id=row_id, name="u"))
+            else:
+                session.add(CascadeParent(id=row_id))
+            session.flush()
+            login(None)
+            monkeypatch.setattr(audit, "get_client_addr", lambda: None)
+            session.add(Article(id=row_id, name="a"))
+            session.flush()
+            rename_directly(session, row_id, "b")
+            login("bob")
+            rename(session, row_id, "c")
+            session.commit()
+        assert actors(row_id) == ["alice", "alice", "bob"]
+
+    def test_changed_client_address(self, row_id, monkeypatch):
+        with Session(db.engine) as session:
+            session.add(Article(id=row_id, name="a"))
+            session.flush()
+            monkeypatch.setattr(audit, "get_client_addr", lambda: "192.0.2.7")
+            rename(session, row_id, "b")
+            session.commit()
+        assert transactions_of(row_id) == [
+            ("test_actor", "127.0.0.1", "session"),
+            ("test_actor", "192.0.2.7", "session"),
+        ]
+
+    @pytest.mark.parametrize("how", ["orm", "direct"])
+    def test_savepoint_that_is_rolled_back(self, row_id, login, how):
+        write = rename if how == "orm" else rename_directly
+        with Session(db.engine) as session:
+            login("alice")
+            session.add(Article(id=row_id, name="a"))
+            session.flush()
+            savepoint = session.begin_nested()
+            login("bob")
+            write(session, row_id, "b")
+            savepoint.rollback()
+            write(session, row_id, "c")
+            login("alice")
+            write(session, row_id, "d")
+            session.commit()
+        assert actors(row_id) == ["alice", "bob", "alice"]
+
+    def test_savepoint_with_comments_added_to_each_statement(self, row_id, login):
+        """Tracing tools add them, and the listener may see them."""
+
+        def comment(conn, cursor, statement, parameters, *_):
+            return f"/* a; b */ -- c\n {statement}", parameters
+
+        with db.engine.connect() as connection:
+            event.listen(connection, "before_cursor_execute", comment, retval=True)
+            with Session(connection) as session:
+                login("alice")
+                session.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+                savepoint = session.begin_nested()
+                insert_directly(session, row_id)
+                savepoint.rollback()
+                insert_directly(session, row_id)
+                session.commit()
+            connection.commit()
+        assert actors(row_id) == ["alice"]
+
+    def test_first_write_in_a_savepoint_that_is_rolled_back(self, row_id):
+        with Session(db.engine) as session:
+            savepoint = session.begin_nested()
+            insert_directly(session, row_id)
+            savepoint.rollback()
+            insert_directly(session, row_id)
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_released_savepoint(self, row_id, login):
+        with Session(db.engine) as session:
+            login("alice")
+            session.add(Article(id=row_id, name="a"))
+            session.flush()
+            with session.begin_nested():
+                login("bob")
+                rename(session, row_id, "b")
+            rename_directly(session, row_id, "c")
+            session.commit()
+        assert actors(row_id) == ["alice", "bob", "bob"]
+
+
+class TestGetterThatUsesTheSession:
+    """Like the default getter with Flask-Login, whose user loader runs a query."""
+
+    @pytest.fixture
+    def user(self, row_id):
+        with db.engine.begin() as connection:
+            connection.execute(sa.insert(User.__table__).values(id=row_id, name="u"))
+        return row_id
+
+    @pytest.fixture
+    def session(self, user, monkeypatch):
+        """A session. The getter loads the user with it, but only once."""
+        loaded: list[User] = []
+        with Session(db.engine) as session:
+
+            def current_user_id():
+                if not loaded:
+                    loaded.append(session.get_one(User, user))
+                return str(loaded[0].id)
+
+            monkeypatch.setattr(audit, "get_actor_id", current_user_id)
+            session.info["load"] = current_user_id
+            yield session
+
+    @pytest.mark.parametrize("how", ["flush", "orm", "direct", "bulk"])
+    @pytest.mark.parametrize("loaded_first", [True, False])
+    def test_write(self, session, row_id, how, loaded_first):
+        if loaded_first:
+            session.info["load"]()
+        if how == "flush":
+            session.add(Article(id=row_id, name="a"))
+        elif how == "orm":
+            session.execute(sa.insert(Article).values(id=row_id, name="a"))
+        elif how == "direct":
+            insert_directly(session, row_id)
+        else:
+            session.bulk_save_objects([Article(id=row_id, name="a")])
+        session.commit()
+        assert actors(row_id) == [str(row_id)]
+
+    def test_is_called_once_per_flush(self, row_id, monkeypatch):
+        calls = []
+        monkeypatch.setattr(audit, "get_actor_id", lambda: calls.append(1) or "actor")
+        with Session(db.engine) as session:
+            parent = CascadeParent(id=row_id)
+            session.add_all([parent, Article(id=row_id, name="a")])
+            session.add(CascadeChild(id=row_id, parent_id=row_id))
+            session.commit()
+        assert len(calls) == 1
+        assert actors(row_id) == ["actor"]
+
+    def test_error_makes_the_write_fail(self, row_id, monkeypatch):
+        def fail():
+            raise LookupError("no user")
+
+        with Session(db.engine) as session:
+            with monkeypatch.context() as patch:
+                patch.setattr(audit, "get_actor_id", fail)
+                with pytest.raises(LookupError):
+                    insert_directly(session, row_id)
+            insert_directly(session, row_id)
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+
+class TestSource:
+    def test_session(self, row_id):
+        with Session(db.engine) as session:
+            session.add(Article(id=row_id, name="a"))
+            session.commit()
+        assert transactions_of(row_id) == [("test_actor", "127.0.0.1", "session")]
+
+    def test_anonymous_session(self, row_id, monkeypatch):
+        monkeypatch.setattr(audit, "get_actor_id", lambda: None)
+        monkeypatch.setattr(audit, "get_client_addr", lambda: None)
+        with Session(db.engine) as session:
+            session.add(Article(id=row_id, name="a"))
+            session.commit()
+        assert transactions_of(row_id) == [(None, None, "session")]
+
+    def test_other_connection(self, row_id):
+        with db.engine.begin() as connection:
+            connection.execute(sa.insert(Article.__table__).values(id=row_id, name="a"))
+        assert transactions_of(row_id) == [(None, None, "trigger")]
+
+    def test_other_client_that_names_an_actor(self, row_id):
+        """Follow "Other database clients" in the README."""
+        with db.engine.begin() as connection:
+            connection.execute(
+                sa.text("SELECT set_config('flask_pga.actor_id', 'nightly-job', true)")
+            )
+            connection.execute(sa.insert(Article.__table__).values(id=row_id, name="a"))
+        with db.engine.begin() as connection:
+            table = Article.__table__
+            connection.execute(
+                sa.update(table).where(table.c.id == row_id).values(name="b")
+            )
+        assert transactions_of(row_id) == [
+            ("nightly-job", None, "trigger"),
+            (None, None, "trigger"),
+        ]
+
+    @pytest.mark.parametrize("anonymous", [True, False])
+    def test_session_that_joins_a_transaction(self, row_id, monkeypatch, anonymous):
+        """The row of the trigger gets the actor, and so do its activities."""
+        if anonymous:
+            monkeypatch.setattr(audit, "get_actor_id", lambda: None)
+            monkeypatch.setattr(audit, "get_client_addr", lambda: None)
+        with db.engine.begin() as connection:
+            connection.execute(sa.insert(Article.__table__).values(id=row_id, name="a"))
+            with Session(connection) as session:
+                rename(session, row_id, "b")
+                session.commit()
+        row = (None, None) if anonymous else ("test_actor", "127.0.0.1")
+        assert transactions_of(row_id) == [(*row, "session")] * 2
+
+    def test_row_of_an_anonymous_session_is_kept(self, row_id, login, monkeypatch):
+        """Only a row of the trigger may get another actor."""
+        login(None)
+        monkeypatch.setattr(audit, "get_client_addr", lambda: None)
+        with Session(db.engine) as session:
+            session.add(Article(id=row_id, name="a"))
+            session.flush()
+            login("alice")
+            rename(session, row_id, "b")
+            session.commit()
+        assert transactions_of(row_id) == [
+            (None, None, "session"),
+            ("alice", None, "session"),
+        ]
+
+    def test_insert_transaction_writes_the_row(self, row_id):
+        with Session(db.engine) as session:
+            audit.insert_transaction(session)
+            audit.insert_transaction(session)
+            table = audit.Transaction.__table__
+            assert session.execute(
+                sa.select(table.c.actor_id, table.c.source).where(
+                    table.c.native_transaction_id == sa.func.pg_current_xact_id()
+                )
+            ).all() == [("test_actor", "session")]
+            before = transaction_ids()
+            insert_directly(session, row_id)
+            session.commit()
+        assert len(transaction_ids() - before) == 1
+
+    def test_insert_transaction_keeps_the_row_of_an_anonymous_session(
+        self, row_id, login, monkeypatch
+    ):
+        login(None)
+        monkeypatch.setattr(audit, "get_client_addr", lambda: None)
+        with Session(db.engine) as session:
+            insert_directly(session, row_id)
+            login("alice")
+            audit.insert_transaction(session)
+            rename_directly(session, row_id, "b")
+            session.commit()
+        assert actors(row_id) == [None, "alice"]
+
+    def test_is_not_loaded_with_the_other_columns(self):
+        """The column does not exist until the migration has run."""
+        assert "source" not in str(sa.select(audit.Transaction))
+
+
+class TestPrivileges:
+    def test_role_that_can_only_write_the_audited_table(self, row_id):
+        """The trigger function has the privileges of its owner."""
+        role = f"pga_writer_{uuid.uuid4().hex[:12]}"
+        schema = audit.context["schema_prefix"].rstrip(".")
+        with db.engine.begin() as connection:
+            for statement in (
+                f"CREATE ROLE {role}",
+                f"GRANT USAGE ON SCHEMA public, {schema} TO {role}",
+                f"GRANT SELECT, INSERT, UPDATE ON article TO {role}",
+            ):
+                connection.execute(sa.text(statement))
+        try:
+            with Session(db.engine) as session:
+                session.execute(sa.text(f"SET LOCAL ROLE {role}"))
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+                rename(session, row_id, "b")
+                session.commit()
+        finally:
+            with db.engine.begin() as connection:
+                connection.execute(sa.text(f"DROP OWNED BY {role}"))
+                connection.execute(sa.text(f"DROP ROLE {role}"))
+        assert actors(row_id) == ["test_actor"] * 2
+
+
+class TestActorTypes:
+    @pytest.mark.parametrize(
+        ("type_", "values"),
+        [
+            (sa.BigInteger(), [2**40, 7]),
+            (sa.String(8), ["alice", "bob's"]),
+            (sa.Enum("red", "blue", name="pga_colour"), ["red", "blue"]),
+            (UUID(as_uuid=True), [uuid.UUID(int=1), uuid.UUID(int=2)]),
+        ],
+        ids=["bigint", "varchar", "enum", "uuid"],
+    )
+    @pytest.mark.parametrize("schema_name", [None, "Audit-Log"])
+    def test_actor_model(self, tmp_path, type_, values, schema_name):
+        current: list[Any] = [None]
+        audit = PostgreSQLAudit(
+            schema_name=schema_name,
+            actor_cls="Person",
+            actor_id_getter=lambda: current[0],
+            client_address_getter=lambda: None,
+        )
+        with migration_project(tmp_path / "migrations", audit) as project:
+
+            class Person(project.db.Model):  # ty: ignore[unsupported-base]
+                __tablename__ = "person"
+                id = mapped_column(type_, primary_key=True)
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "item"
+                id = mapped_column(sa.Integer, primary_key=True)
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            with Session(project.db.engine) as session:
+                session.add_all([Person(id=value) for value in values])
+                session.flush()
+                for number, value in enumerate(values):
+                    current[0] = value
+                    session.add(Item(id=number))
+                    session.flush()
+                session.commit()
+                activity, transaction = audit.Activity, audit.Transaction
+                assert (
+                    session.scalars(
+                        sa.select(transaction.actor_id)
+                        .join(activity, activity.transaction_id == transaction.id)
+                        .order_by(activity.id)
+                    ).all()
+                    == values
+                )
+
+                if isinstance(type_, sa.String) and not isinstance(type_, sa.Enum):
+                    current[0] = "much too long"
+                    session.add(Item(id=100))
+                    with pytest.raises(DataError, match="too long"):
+                        session.flush()
+
+    def test_empty_actor_is_no_actor(self, row_id, login):
+        login("")
+        with Session(db.engine) as session:
+            session.add(Article(id=row_id, name="a"))
+            session.commit()
+        assert actors(row_id) == [None]
+
+    def test_number_in_a_text_column(self, row_id, login):
+        """The default getter returns the ID of the user as it is."""
+        login("12")
+        with Session(db.engine) as session:
+            session.add(Article(id=row_id, name="a"))
+            session.commit()
+        assert actors(row_id) == ["12"]
+
+
+def test_first_audit_provides_the_actor(row_id):
+    """Every PostgreSQLAudit object listens to all sessions of the process."""
+    other = PostgreSQLAudit(actor_id_getter=lambda: "other", schema_name="audit")
+    other.Transaction = audit.Transaction
+    other.Activity = audit.Activity
+    other.pg_audit_classes = set()
+    other.attach_listeners()
+    try:
+        with Session(db.engine) as session:
+            session.add(Article(id=row_id, name="a"))
+            session.commit()
+    finally:
+        other.remove_listeners()
+    assert actors(row_id) == ["test_actor"]
+
+
+# What matters here about the trigger function of 1.3.x: it uses the newest row of the
+# transaction, and does not know the settings.
+TRIGGER_FUNCTION_OF_1_3 = """
+CREATE OR REPLACE FUNCTION {prefix}create_activity() RETURNS trigger AS $$
+DECLARE
+    _transaction_id bigint;
+    _verb text := lower(TG_OP);
+BEGIN
+    _transaction_id := (
+        SELECT id
+        FROM {prefix}pga_transaction
+        WHERE native_transaction_id = pg_current_xact_id()
+            AND issued_at >= (now() AT TIME ZONE 'UTC')
+        ORDER BY issued_at DESC
+        LIMIT 1
+    );
+    IF _transaction_id IS NULL THEN
+        INSERT INTO {prefix}pga_transaction(native_transaction_id, issued_at)
+        VALUES (pg_current_xact_id(), statement_timestamp() AT TIME ZONE 'UTC')
+        RETURNING id INTO _transaction_id;
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        INSERT INTO {prefix}pga_activity(table_name, verb, row_key,
+            native_transaction_id, transaction_id)
+        SELECT TG_TABLE_NAME, _verb, jsonb_build_array(o.id::text),
+            pg_current_xact_id(), _transaction_id
+        FROM old_table AS o;
+    ELSE
+        INSERT INTO {prefix}pga_activity(table_name, verb, row_key,
+            native_transaction_id, transaction_id)
+        SELECT TG_TABLE_NAME, _verb, jsonb_build_array(n.id::text),
+            pg_current_xact_id(), _transaction_id
+        FROM new_table AS n;
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+"""
+
+
+class TestBeforeTheMigration:
+    """1.4.0 may be deployed before its migration is applied."""
+
+    @pytest.fixture
+    def connection(self):
+        """A connection to a database that has the tables and trigger of 1.3.x."""
+        prefix = audit.context["schema_prefix"]
+        with db.engine.connect() as connection:
+            transaction = connection.begin()
+            connection.execute(
+                sa.text(f"ALTER TABLE {prefix}pga_transaction DROP COLUMN source")
+            )
+            connection.exec_driver_sql(TRIGGER_FUNCTION_OF_1_3.format(prefix=prefix))
+            yield connection
+            transaction.rollback()
+
+    @staticmethod
+    def recorded(connection, table_name="article") -> list[tuple]:
+        activity, transaction = audit.Activity.__table__, audit.Transaction.__table__
+        return [
+            tuple(row)
+            for row in connection.execute(
+                sa.select(
+                    transaction.c.actor_id, sa.func.host(transaction.c.client_addr)
+                )
+                .select_from(activity.outerjoin(transaction))
+                .where(
+                    activity.c.native_transaction_id == sa.func.pg_current_xact_id(),
+                    activity.c.table_name == table_name,
+                )
+                .order_by(activity.c.id)
+            )
+        ]
+
+    @pytest.mark.parametrize("how", ["flush", "orm", "text", "direct", "bulk"])
+    def test_write_has_the_actor(self, connection, row_id, how):
+        with Session(connection) as session:
+            if how == "flush":
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+            elif how == "orm":
+                session.execute(sa.insert(Article).values(id=row_id, name="a"))
+            elif how == "text":
+                session.execute(
+                    sa.text(f"INSERT INTO article (id, name) VALUES ({row_id}, 'a')")
+                )
+            elif how == "direct":
+                insert_directly(session, row_id)
+            else:
+                session.bulk_save_objects([Article(id=row_id, name="a")])
+        assert self.recorded(connection) == [("test_actor", "127.0.0.1")]
+
+    def test_cascade_has_the_actor(self, connection, row_id):
+        with Session(connection) as session:
+            with audit.disable(session):
+                session.add(CascadeParent(id=row_id))
+                session.flush()
+                session.add(CascadeChild(id=row_id, parent_id=row_id))
+                session.flush()
+            session.execute(sa.delete(CascadeParent).where(CascadeParent.id == row_id))
+        assert self.recorded(connection, "cascade_child") == [
+            ("test_actor", "127.0.0.1")
+        ]
+
+    def test_changed_actor(self, connection, row_id, login):
+        with Session(connection) as session:
+            for actor in ("alice", "bob", "alice", None):
+                login(actor)
+                session.merge(
+                    Article(id=row_id, name=f"{len(self.recorded(connection))}")
+                )
+                session.flush()
+        assert [actor for actor, _ in self.recorded(connection)] == [
+            "alice",
+            "bob",
+            "alice",
+            "alice",
+        ]
+
+    def test_savepoint_that_is_rolled_back(self, connection, row_id, login):
+        with Session(connection, join_transaction_mode="create_savepoint") as session:
+            login("alice")
+            session.add(Article(id=row_id, name="a"))
+            session.flush()
+            savepoint = session.begin_nested()
+            login("bob")
+            rename(session, row_id, "b")
+            savepoint.rollback()
+            rename(session, row_id, "c")
+            assert [actor for actor, _ in self.recorded(connection)] == ["alice", "bob"]
+
+    def test_earlier_direct_write_gets_the_actor(self, connection, row_id):
+        connection.execute(sa.insert(Article.__table__).values(id=row_id, name="a"))
+        with Session(connection) as session:
+            rename(session, row_id, "b")
+        assert self.recorded(connection) == [("test_actor", "127.0.0.1")] * 2
+
+    def test_unique_constraint_of_1_2_keeps_the_first_actor(
+        self, connection, row_id, login
+    ):
+        prefix = audit.context["schema_prefix"]
+        connection.execute(
+            sa.text(
+                f"ALTER TABLE {prefix}pga_transaction ADD CONSTRAINT old_unique "
+                "UNIQUE (native_transaction_id)"
+            )
+        )
+        with Session(connection) as session:
+            for actor in ("alice", "bob"):
+                login(actor)
+                session.merge(Article(id=row_id, name=actor))
+                session.flush()
+        assert [actor for actor, _ in self.recorded(connection)] == ["alice"] * 2
+
+    def test_reads_do_not_write(self, connection):
+        with Session(connection) as session:
+            session.execute(sa.text("SET TRANSACTION READ ONLY"))
+            session.execute(sa.text("SELECT version(), 'insert into article'")).all()
+
+    def test_audit_rows_can_be_read(self, connection, row_id):
+        with Session(connection) as session:
+            session.add(Article(id=row_id, name="a"))
+            session.flush()
+            transaction = session.scalars(
+                sa.select(audit.Transaction).order_by(audit.Transaction.id.desc())
+            ).first()
+            assert transaction is not None
+            assert transaction.actor_id == "test_actor"
+            article = session.get_one(Article, row_id)
+            assert session.execute(audit.fetch_activity(article)) is not None
+
+    def test_retention_does_not_add_a_row(self, connection):
+        table = audit.Transaction.__table__
+        with Session(connection) as session:
+            session.execute(sa.delete(table).where(table.c.id < 0))
+            current = table.c.native_transaction_id == sa.func.pg_current_xact_id()
+            assert session.scalars(sa.select(table.c.id).where(current)).all() == []
+
+
+@contextlib.contextmanager
+def rows_of_1_3_code(connection: sa.Connection):
+    """Write the transaction row like 1.3.x, which does not send the settings."""
+    prefix = audit.context["schema_prefix"]
+    current = (
+        "native_transaction_id = pg_current_xact_id() "
+        "AND issued_at >= timezone('UTC', now())"
+    )
+    connection.execute(
+        sa.text(
+            f"UPDATE {prefix}pga_transaction SET actor_id = 'old_code' WHERE {current} "
+            "AND actor_id IS NULL AND client_addr IS NULL"
+        )
+    )
+    connection.execute(
+        sa.text(
+            f"INSERT INTO {prefix}pga_transaction "
+            "(native_transaction_id, issued_at, actor_id) "
+            "SELECT pg_current_xact_id(), timezone('UTC', now()), 'old_code' "
+            f"WHERE NOT EXISTS (SELECT FROM {prefix}pga_transaction WHERE {current}) "
+            "ON CONFLICT DO NOTHING"
+        )
+    )
+    yield
+
+
+@pytest.mark.parametrize("direct_write_first", [True, False])
+def test_code_of_the_previous_release_after_the_migration(row_id, direct_write_first):
+    before = transaction_ids()
+    table = Article.__table__
+    insert = sa.insert(table).values(id=row_id, name="a")
+    with db.engine.begin() as connection:
+        if direct_write_first:
+            connection.execute(insert)
+        with rows_of_1_3_code(connection):
+            if not direct_write_first:
+                connection.execute(insert)
+            connection.execute(
+                sa.update(table).where(table.c.id == row_id).values(name="b")
+            )
+    assert actors(row_id) == ["old_code"] * 2
+    assert len(transaction_ids() - before) == 1

@@ -583,6 +583,7 @@ class TestCommit:
             if release_inner:
                 inner.commit()
             savepoint.rollback()
+            monkeypatch.setattr(audit, "get_actor_id", lambda: None)
             insert_article_directly(session, row_id)
             session.commit()
         assert actors(row_id) == ["test_actor"]
@@ -669,7 +670,7 @@ class TestCommit:
     def test_inside_the_block_of_a_savepoint_that_was_rolled_back(
         self, row_id, messages
     ):
-        """No statement is possible there, so a direct write may stay anonymous."""
+        """No statement is possible there."""
         with db.engine.connect() as connection:
             outer = connection.begin()
             with Session(connection) as session:
@@ -679,8 +680,7 @@ class TestCommit:
                     outer.commit()
         with Session(db.engine) as session:
             assert session.get(CascadeParent, row_id) is not None
-        (message,) = messages()
-        assert "Could not check whether audited changes" in message
+        assert messages() == []
 
     def test_after_a_failed_direct_statement(self, row_id, messages):
         """PostgreSQL turns this commit into a rollback, without an error."""
@@ -710,8 +710,7 @@ class TestCommit:
             session.commit()
         with Session(db.engine) as session:
             assert session.get(CascadeParent, row_id) is not None
-        (message,) = messages()
-        assert "permission denied" in message
+        assert messages() == []
 
     def test_after_the_audit_tables_were_renamed(self, row_id, messages):
         """A migration can also drop them, see test_session_in_migrations.py."""
@@ -735,7 +734,6 @@ def unmigrated():
     """A connection to a database that still has the column type from before 1.2.0."""
     prefix = audit.context["schema_prefix"]
     with db.engine.connect() as connection:
-        transaction = connection.begin()
         connection.execute(
             sa.text(
                 f"ALTER TABLE {prefix}pga_transaction ALTER COLUMN "
@@ -743,15 +741,17 @@ def unmigrated():
                 "native_transaction_id::text::bigint"
             )
         )
-        verified = set(audit._verified_binds)
-        audit._verified_binds.clear()
+        verified = set(audit._verified_engines)
+        audit._verified_engines.clear()
+        audit._warned_unmigrated_engines.clear()
         yield connection
-        transaction.rollback()
-        audit._verified_binds.update(verified)
+        # A failed flush has already rolled it back.
+        connection.rollback()
+        audit._verified_engines.update(verified)
 
 
 class TestBeforeTheXid8Migration:
-    @pytest.mark.parametrize("how", ["flush", "orm", "bulk", "core"])
+    @pytest.mark.parametrize("how", ["flush", "orm", "bulk", "core", "text"])
     def test_unaudited_writes_succeed(self, unmigrated, row_id, how):
         with Session(unmigrated) as session:
             insert_parent(session, row_id, how)
@@ -763,7 +763,7 @@ class TestBeforeTheXid8Migration:
         with Session(unmigrated) as session:
             assert session.scalar(sa.select(insert.cte())) == row_id
 
-    def test_warns_once_per_bind(self, unmigrated, row_id, messages):
+    def test_warns_once_per_engine(self, unmigrated, row_id, messages):
         with Session(unmigrated) as session:
             insert_parent(session, row_id, "flush")
             session.execute(
@@ -789,7 +789,7 @@ class TestBeforeTheXid8Migration:
     @pytest.mark.parametrize(
         "statement",
         [
-            sa.text("INSERT INTO cascade_parent (id) VALUES (1)"),
+            sa.text("INSERT INTO article (id) VALUES (1)"),
             sa.insert(sa.table("article", sa.column("id"))).values(id=1),
             sa.insert(CascadeParent)
             .values(id=1)

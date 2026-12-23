@@ -79,12 +79,9 @@ def test_sharded_audited_insert(monkeypatch, targeted, textual):
                         activities.c.table_name == articles.name,
                     )
                 ).all()
-                if not targeted:
-                    assert rows == [(None, None)]
-                else:
-                    assert len(rows) == 1
-                    assert rows[0].actor_id == "test_actor"
-                    assert str(rows[0].client_addr) == "127.0.0.1"
+                assert len(rows) == 1
+                assert rows[0].actor_id == "test_actor"
+                assert str(rows[0].client_addr) == "127.0.0.1"
 
 
 @pytest.fixture

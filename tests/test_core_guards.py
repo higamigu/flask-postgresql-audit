@@ -145,7 +145,9 @@ class TestTransactionColumnGuard:
 
     def _session(self, type_name: str | None, version: str = "180000"):
         class Engine:
-            pass
+            @property
+            def engine(self):
+                return self
 
         engine = Engine()
 
@@ -158,6 +160,7 @@ class TestTransactionColumnGuard:
 
         class Connection:
             def __init__(self):
+                self.engine = engine
                 self.executed = []
 
             def execute(self, statement, params=None):
@@ -179,16 +182,23 @@ class TestTransactionColumnGuard:
 
         return FakeSession()
 
+    def _check(self, audit, session, connection=None) -> bool:
+        """Check the table for the first write of a session in a transaction."""
+        current = core._SessionTransaction(session)
+        return audit._check_transaction_table(
+            connection or session.connection(), current
+        )
+
     def test_bigint_native_transaction_id_raises_clear_error(self, monkeypatch):
         audit = self._audit(monkeypatch)
         session = self._session("bigint")
         with pytest.raises(ImproperlyConfigured, match="xid8 is required"):
-            audit._check_transaction_column_type(session)
+            audit._check_transaction_table(session.connection())
 
     def test_xid8_is_cached_per_engine(self, monkeypatch):
         audit = self._audit(monkeypatch)
         session = self._session("xid8")
-        audit._check_transaction_column_type(session)
+        audit._check_transaction_table(session.connection())
         executes = len(session.connection_obj.executed)
         assert executes == 2
 
@@ -202,7 +212,7 @@ class TestTransactionColumnGuard:
             return original_execute(statement, params)
 
         session.connection_obj.execute = execute
-        audit._check_transaction_column_type(session)
+        audit._check_transaction_table(session.connection())
         assert session.connection_obj.executed == []
 
     def test_missing_transaction_column_warns_once_and_does_not_cache(
@@ -212,12 +222,19 @@ class TestTransactionColumnGuard:
         audit = self._audit(monkeypatch)
         session = self._session(None)
         with caplog.at_level(logging.WARNING, logger="flask_postgresql_audit.core"):
-            assert audit._check_transaction_column_type(session) is False
-            assert audit._check_transaction_column_type(session) is False
+            for _ in range(2):
+                assert not self._check(audit, session)
         assert caplog.text.count("Could not find") == 1
-        assert len(audit._verified_binds) == 0
-        assert len(audit._warned_missing_binds) == 1
-        assert len(audit._non_postgres_binds) == 0
+        assert len(audit._verified_engines) == 0
+        assert len(audit._warned_missing_engines) == 1
+
+    def test_other_databases_do_not_need_the_table(self, monkeypatch, caplog):
+        monkeypatch.setattr(core.logger, "disabled", False)
+        audit = self._audit(monkeypatch)
+        connection = self._session(None).connection()
+        with caplog.at_level(logging.WARNING, logger="flask_postgresql_audit.core"):
+            assert not self._check(audit, self._session(None), connection)
+        assert caplog.text == ""
 
     @pytest.mark.parametrize(
         ("type_name", "expected"), [(None, False), ("bigint", False), ("xid8", True)]
@@ -230,17 +247,17 @@ class TestTransactionColumnGuard:
         audit = self._audit(monkeypatch)
         session = self._session(type_name, version="130000")
         with caplog.at_level(logging.WARNING, logger="flask_postgresql_audit.core"):
-            assert audit._check_transaction_column_type(session) is expected
+            assert audit._check_transaction_table(session.connection()) is expected
         assert caplog.text == ""
-        assert len(audit._verified_binds) == 0
+        assert len(audit._verified_engines) == 0
 
     def test_ignores_an_earlier_result_while_alembic_is_running(self, monkeypatch):
         audit = self._audit(monkeypatch)
         session = self._session(None)
-        audit._verified_binds.add(session.get_bind())
-        assert audit._check_transaction_column_type(session) is True
+        audit._verified_engines.add(session.connection().engine)
+        assert audit._check_transaction_table(session.connection()) is True
         monkeypatch.setattr(core, "_is_alembic_context_active", lambda: True)
-        assert audit._check_transaction_column_type(session) is False
+        assert audit._check_transaction_table(session.connection()) is False
 
     def test_alembic_context_detection_uses_active_proxy(self):
         from alembic.config import Config
@@ -267,12 +284,12 @@ class TestTransactionColumnGuard:
                         "native_transaction_id::text::bigint"
                     )
                 )
-                audit._verified_binds.clear()
+                audit._verified_engines.clear()
                 with (
                     orm.Session(bind=connection) as session,
                     pytest.raises(ImproperlyConfigured, match="xid8 is required"),
                 ):
-                    audit._check_transaction_column_type(session)
+                    audit._check_transaction_table(session.connection())
             finally:
                 transaction.rollback()
 

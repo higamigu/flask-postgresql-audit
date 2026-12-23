@@ -41,6 +41,10 @@ class TransactionBase:
     native_transaction_id: OMap[int] = mapped_column(XID8)
     issued_at: OMap[datetime]
     client_addr: OMap[str] = mapped_column(INET)
+    # "session" if a Session sent the actor, even if it had none, otherwise "trigger".
+    # NULL for rows from before 1.4.0, whose origin is not known. Deferred, because the
+    # column does not exist until the migration has run.
+    source: OMap[str] = mapped_column(Text, deferred=True)
 
     def __repr__(self):
         return (
