@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from flask_sqlalchemy.session import Session as FlaskSession
 from sqlalchemy import event
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.exc import DataError, ProgrammingError
+from sqlalchemy.exc import DataError, InternalError, ProgrammingError
 from sqlalchemy.ext.horizontal_shard import ShardedSession
 from sqlalchemy.orm import Session, mapped_column
 
@@ -730,6 +730,33 @@ class TestSentStatements:
             rename_directly(session, row_id, "b")
             connection.commit()
         assert actors(row_id) == ["test_actor"] * 2
+
+
+class TestReadOnlyTransaction:
+    """Like on a hot standby, nothing can be written."""
+
+    @pytest.fixture(params=["statement", "option"])
+    def session(self, request, monkeypatch):
+        monkeypatch.setattr(audit, "_verified_engines", core.WeakSet())
+        engine = db.engine
+        if request.param == "option":
+            engine = engine.execution_options(postgresql_readonly=True)
+        with Session(engine) as session:
+            if request.param == "statement":
+                session.execute(sa.text("SET TRANSACTION READ ONLY"))
+            yield session
+
+    def test_function_that_may_write(self, session):
+        """The actor is sent before it, which must not write a row."""
+        assert session.scalar(sa.text("SELECT abs(-1)")) == 1
+        assert session.scalar(sa.select(sa.func.abs(Article.id)).limit(1)) is None
+        actor = sa.text("SELECT current_setting('flask_pga.actor_id', true)")
+        assert session.scalar(actor) == "test_actor"
+
+    def test_insert_transaction(self, session):
+        """It is only needed before a write, which would fail as well."""
+        with pytest.raises(InternalError, match="in a read-only transaction"):
+            audit.insert_transaction(session)
 
 
 class TestStreamedResults:
