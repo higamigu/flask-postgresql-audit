@@ -6,6 +6,8 @@ DECLARE
     virtual_columns text[];
     key_columns text[];
     may_contain_json boolean;
+    context ${schema_prefix}pga_transaction;
+    newest ${schema_prefix}pga_transaction;
     audit_transaction_id bigint;
 BEGIN
     -- Once per statement, because it is slow for every row. fetch_activity() expects
@@ -35,15 +37,38 @@ BEGIN
         AND NOT a.attisdropped;
     excluded_columns := excluded_columns || virtual_columns;
 
-    -- If there is none yet, each statement below adds one for its activities.
-    audit_transaction_id := (
-        SELECT id
-        FROM ${schema_prefix}pga_transaction
-        WHERE native_transaction_id = pg_current_xact_id()
-            AND issued_at >= (now() AT TIME ZONE 'UTC')
-        ORDER BY issued_at DESC
-        LIMIT 1
-    );
+    -- Sessions send these settings. After the transaction they are empty, not NULL.
+    context.actor_id := nullif(current_setting('flask_pga.actor_id', true), '');
+    context.client_addr := nullif(current_setting('flask_pga.client_addr', true), '');
+    context.source := coalesce(
+        nullif(current_setting('flask_pga.source', true), ''), 'trigger');
+
+    SELECT * INTO newest
+    FROM ${schema_prefix}pga_transaction AS t
+    WHERE t.native_transaction_id = pg_current_xact_id()
+        AND t.issued_at >= (now() AT TIME ZONE 'UTC')
+    ORDER BY t.id DESC
+    LIMIT 1;
+
+    IF newest.source = 'trigger' AND context.source <> 'trigger'
+        AND newest.actor_id IS NULL AND newest.client_addr IS NULL
+    THEN
+        -- A session has joined a transaction with earlier direct writes.
+        UPDATE ${schema_prefix}pga_transaction AS t
+        SET actor_id = context.actor_id,
+            client_addr = context.client_addr,
+            source = context.source
+        WHERE t.id = newest.id;
+        audit_transaction_id := newest.id;
+    ELSIF (context.source = 'trigger'
+            AND context.actor_id IS NULL AND context.client_addr IS NULL)
+        -- As text, because the type may have no operator in the search_path.
+        OR (newest.actor_id::text IS NOT DISTINCT FROM context.actor_id::text
+            AND newest.client_addr IS NOT DISTINCT FROM context.client_addr)
+    THEN
+        audit_transaction_id := newest.id;
+    END IF;
+    -- If this is still NULL, each statement below adds a row for its activities.
 
     IF TG_OP = 'UPDATE' THEN
         WITH activities AS MATERIALIZED (
@@ -117,10 +142,15 @@ BEGIN
                 ELSE 1
             END
         ),
-        placeholder AS (
+        added AS (
             INSERT INTO ${schema_prefix}pga_transaction(
-                native_transaction_id, issued_at)
-            SELECT pg_current_xact_id(), statement_timestamp() AT TIME ZONE 'UTC'
+                native_transaction_id, issued_at, actor_id, client_addr, source)
+            SELECT
+                pg_current_xact_id(),
+                statement_timestamp() AT TIME ZONE 'UTC',
+                context.actor_id,
+                context.client_addr,
+                context.source
             WHERE audit_transaction_id IS NULL
                 AND EXISTS (SELECT FROM activities)
             RETURNING id
@@ -138,7 +168,7 @@ BEGIN
             activities.row_key,
             activities.old_data,
             activities.changed_data,
-            coalesce(audit_transaction_id, (SELECT id FROM placeholder))
+            coalesce(audit_transaction_id, (SELECT id FROM added))
         FROM activities;
     ELSIF TG_OP = 'INSERT' THEN
         WITH activities AS MATERIALIZED (
@@ -168,10 +198,15 @@ BEGIN
                 ) AS source
             ) AS changed_row
         ),
-        placeholder AS (
+        added AS (
             INSERT INTO ${schema_prefix}pga_transaction(
-                native_transaction_id, issued_at)
-            SELECT pg_current_xact_id(), statement_timestamp() AT TIME ZONE 'UTC'
+                native_transaction_id, issued_at, actor_id, client_addr, source)
+            SELECT
+                pg_current_xact_id(),
+                statement_timestamp() AT TIME ZONE 'UTC',
+                context.actor_id,
+                context.client_addr,
+                context.source
             WHERE audit_transaction_id IS NULL
                 AND EXISTS (SELECT FROM activities)
             RETURNING id
@@ -189,7 +224,7 @@ BEGIN
             activities.row_key,
             activities.old_data,
             activities.changed_data,
-            coalesce(audit_transaction_id, (SELECT id FROM placeholder))
+            coalesce(audit_transaction_id, (SELECT id FROM added))
         FROM activities;
     ELSIF TG_OP = 'DELETE' THEN
         WITH activities AS MATERIALIZED (
@@ -219,10 +254,15 @@ BEGIN
                 ) AS source
             ) AS changed_row
         ),
-        placeholder AS (
+        added AS (
             INSERT INTO ${schema_prefix}pga_transaction(
-                native_transaction_id, issued_at)
-            SELECT pg_current_xact_id(), statement_timestamp() AT TIME ZONE 'UTC'
+                native_transaction_id, issued_at, actor_id, client_addr, source)
+            SELECT
+                pg_current_xact_id(),
+                statement_timestamp() AT TIME ZONE 'UTC',
+                context.actor_id,
+                context.client_addr,
+                context.source
             WHERE audit_transaction_id IS NULL
                 AND EXISTS (SELECT FROM activities)
             RETURNING id
@@ -240,7 +280,7 @@ BEGIN
             activities.row_key,
             activities.old_data,
             activities.changed_data,
-            coalesce(audit_transaction_id, (SELECT id FROM placeholder))
+            coalesce(audit_transaction_id, (SELECT id FROM added))
         FROM activities;
     END IF;
     RETURN NULL;
