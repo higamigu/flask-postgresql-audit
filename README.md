@@ -674,7 +674,17 @@ not find new rows unless that is UTC. Without such keys, the order does not matt
 
 1.4.0 finds keys in UTC, and keys in the `TimeZone` of the session that calls
 `fetch_activity()`. Existing rows are not changed: rows that were written in another time
-zone than the reader's are still not found.
+zone than the reader's are still not found. The recorded text of a few other key types also
+no longer depends on the session that writes. `fetch_activity()` finds such keys only if the
+session that reads uses these settings. All except the first are PostgreSQL's defaults:
+
+| Key type | Setting |
+|---|---|
+| Arrays and multiranges of `timestamptz` | `TimeZone = 'UTC'` |
+| Ranges and multiranges of dates and timestamps | `DateStyle = 'ISO'` |
+| `interval` | `IntervalStyle = 'postgres'` |
+| `bytea` | `bytea_output = 'hex'` |
+| `real` and `double precision` | `extra_float_digits = 1` |
 
 The migration adds two indexes to `pga_activity`. Building them blocks writes to **all**
 audited tables until the migration commits. If the table is large, build them before you
