@@ -24,6 +24,8 @@ from sqlalchemy.exc import (
     UnboundExecutionError,
 )
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.ext.declarative import AbstractConcreteBase
+from sqlalchemy.orm.exc import UnmappedClassError
 from sqlalchemy.orm.interfaces import MANYTOMANY, ONETOMANY
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql.elements import ClauseElement, TextClause
@@ -292,10 +294,29 @@ def get_modified_columns(obj: orm.DeclarativeBase):
     return modified
 
 
+def _registry_mappers(registry: orm.registry) -> t.Collection[orm.Mapper[t.Any]]:
+    try:
+        return registry.mappers
+    except UnmappedClassError:
+        # An AbstractConcreteBase is only mapped when the mappers are configured.
+        return [m.mapper for m in list(registry._managers) if m.is_mapped]
+
+
+def _is_audited(mapper: orm.Mapper[t.Any]) -> bool:
+    """Return whether a class uses ``Audit`` and has a table that can have triggers.
+
+    An ``AbstractConcreteBase`` is mapped to a union of the tables of its subclasses.
+    """
+    return issubclass(mapper.class_, Audit) and not (
+        issubclass(mapper.class_, AbstractConcreteBase)
+        and not isinstance(mapper.local_table, sa.Table)
+    )
+
+
 def get_audit_models(registry: orm.registry):
     models: set[type[Audit]] = set()
-    for mapper in registry.mappers:
-        if issubclass(mapper.class_, Audit):
+    for mapper in _registry_mappers(registry):
+        if _is_audited(mapper):
             models.add(mapper.class_)
     return models
 
@@ -391,7 +412,7 @@ def _install_audit_properties_early(
 
 
 def _configure_audit_mapper(mapper: orm.Mapper[t.Any], class_: type[t.Any]) -> None:
-    if not issubclass(class_, Audit):
+    if not _is_audited(mapper):
         return
     if "__audit_configured__" in class_.__dict__:
         return
@@ -401,8 +422,8 @@ def _configure_audit_mapper(mapper: orm.Mapper[t.Any], class_: type[t.Any]) -> N
     registry = getattr(class_, "registry", None)
     models = {
         m.class_
-        for m in (registry.mappers if registry is not None else [mapper])
-        if issubclass(m.class_, Audit) and hasattr(m.class_, "__audit_schema__")
+        for m in (_registry_mappers(registry) if registry is not None else [mapper])
+        if _is_audited(m) and hasattr(m.class_, "__audit_schema__")
     }
     _install_audit_properties(models)
     for model in models:
@@ -431,7 +452,7 @@ event.listen(orm.Mapper, "after_configured", _validate_configured_audit_args)
 
 
 def _on_mapper_instrument_class(mapper: orm.Mapper[t.Any], class_: type[t.Any]) -> None:
-    if not issubclass(class_, Audit):
+    if not _is_audited(mapper):
         return
     _audit_args_validation_cache.clear()
 
@@ -535,7 +556,7 @@ def _validate_audit_args(
     if not issubclass(table_owner, Audit) and not any(
         # Another audited class may be mapped to the same table.
         issubclass(_table_owners(other)[other.local_table], Audit)
-        for other in mapper.registry.mappers
+        for other in _registry_mappers(mapper.registry)
         if other.local_table is mapper.local_table
     ):
         owner_name = table_owner.__name__
@@ -655,7 +676,7 @@ def _relationship_affects_audit(
     if prop.direction is MANYTOMANY and prop.secondary is not None:
         return any(
             m.local_table is prop.secondary and issubclass(m.class_, Audit)
-            for m in mapper.registry.mappers
+            for m in _registry_mappers(mapper.registry)
         )
     return False
 
@@ -2692,7 +2713,7 @@ class PostgreSQLAudit:
         _registry_audits[self.Base.registry] = self
         inject_model_metadata(self.pg_audit_classes, schema=self._audit_schema_name())
         for mapper in sorted(
-            self.Base.registry.mappers,
+            _registry_mappers(self.Base.registry),
             key=lambda m: len(list(m.iterate_to_root())),
         ):
             if mapper.configured:
@@ -2767,6 +2788,11 @@ class PostgreSQLAudit:
                     for chain_mapper in _mapper_inheritance_chain(mapper)
                 )
             ]
+            if not class_conditions:
+                raise TypeError(
+                    f"{obj.__name__} has no table of its own; pass one of its "
+                    "subclasses to fetch_activity()"
+                )
             if len(class_conditions) == 1:
                 stmt = stmt.filter(class_conditions[0])
             else:

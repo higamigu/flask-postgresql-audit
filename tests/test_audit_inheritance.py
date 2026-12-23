@@ -8,7 +8,7 @@ from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import orm
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.ext.declarative import ConcreteBase
+from sqlalchemy.ext.declarative import AbstractConcreteBase, ConcreteBase
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from flask_postgresql_audit import Audit, PostgreSQLAudit, core
@@ -321,6 +321,105 @@ class TestConcreteTables:
         )
         assert "'child'" in sql
         assert "'parent'" not in sql
+
+
+class TestAbstractConcreteBase:
+    """The base is mapped to a union of the tables, but only once all are known."""
+
+    @staticmethod
+    def shapes(base: Any, *mixins: type) -> tuple[Any, Any, Any]:
+        class Shape(AbstractConcreteBase, base, *mixins):  # ty: ignore[unsupported-base]
+            strict_attrs = True
+            name = mapped_column(sa.String)
+
+        class Circle(Shape):
+            __tablename__ = "circle"
+            __mapper_args__ = {"polymorphic_identity": "circle", "concrete": True}  # noqa: RUF012
+            id: Mapped[int] = mapped_column(primary_key=True)
+
+        class Square(Shape):
+            __tablename__ = "square"
+            __mapper_args__ = {"polymorphic_identity": "square", "concrete": True}  # noqa: RUF012
+            id: Mapped[int] = mapped_column(primary_key=True)
+
+        return Shape, Circle, Square
+
+    @pytest.mark.parametrize("configured", [True, False])
+    @pytest.mark.parametrize("late", [True, False])
+    def test_audits_the_tables_of_the_subclasses(self, tmp_path, late, configured):
+        own = PostgreSQLAudit(actor_id_getter=lambda: "actor")
+        with migration_project(tmp_path / "m", own) as project:
+            if late:
+                project.init_audit()
+            shape, circle, square = self.shapes(project.db.Model, Audit)
+            if configured:
+                orm.configure_mappers()
+            if not late:
+                project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            project.check()
+
+            assert project.audit.pg_audit_classes == {circle, square}
+            with orm.Session(project.db.engine) as session:
+                session.add_all([circle(id=1, name="a"), square(id=1, name="b")])
+                session.commit()
+                loaded = session.scalars(sa.select(shape).order_by(shape.name)).all()
+                assert [type(obj) for obj in loaded] == [circle, square]
+                loaded[1].name = "c"
+                session.commit()
+
+                fetch = project.audit.fetch_activity
+                rows = session.execute(fetch(loaded[1])).all()
+                assert [(row.table_name, row.verb) for row in rows] == [
+                    ("square", "update"),
+                    ("square", "insert"),
+                ]
+                assert {row.transaction_actor for row in rows} == {"actor"}
+                assert len(session.execute(fetch(circle)).all()) == 1
+                (key,) = session.scalars(sa.select(square.__audit_rowkey__))
+                assert key == ["1"]
+                with pytest.raises(TypeError, match="has no table of its own"):
+                    fetch(shape)
+
+    @pytest.mark.parametrize("late", [True, False])
+    def test_models_that_are_not_audited(self, tmp_path, late):
+        with migration_project(tmp_path / "m") as project:
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            if late:
+                project.init_audit()
+            _, circle, _ = self.shapes(project.db.Model)
+            if not late:
+                project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            assert project.audit.pg_audit_classes == {Item}
+            with orm.Session(project.db.engine) as session:
+                session.add_all([Item(id=1), circle(id=1)])
+                session.commit()
+                tables = session.scalars(sa.select(project.audit.Activity.table_name))
+                assert tables.all() == ["item"]
+
+    def test_only_one_subclass_is_audited(self, tmp_path):
+        with migration_project(tmp_path / "m") as project:
+            shape, _, _ = self.shapes(project.db.Model)
+
+            class Triangle(shape, Audit):
+                __tablename__ = "triangle"
+                __mapper_args__ = {  # noqa: RUF012
+                    "polymorphic_identity": "triangle",
+                    "concrete": True,
+                }
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            assert project.audit.pg_audit_classes == {Triangle}
 
 
 class TestExcludedProperties:
