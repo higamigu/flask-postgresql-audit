@@ -921,9 +921,13 @@ def _iterate_elements(statement: ClauseElement) -> t.Iterator[t.Any]:
             pending.extend(element.get_children())
 
 
+# PostgreSQL has no server-side cursors for SET and for writes, but the connection may
+# ask for them. These options must be given with the execution: those of a statement do
+# not override the ones of the connection.
+_NOT_STREAMED: t.Any = {"stream_results": False, "yield_per": None}
 # The trigger functions name the audit schema explicitly, so the audit tables must not
 # follow a schema_translate_map.
-_UNTRANSLATED: t.Any = {"schema_translate_map": {None: None}}
+_UNTRANSLATED: t.Any = {**_NOT_STREAMED, "schema_translate_map": {None: None}}
 
 
 def _may_write(sql: str) -> bool:
@@ -1414,8 +1418,12 @@ class PostgreSQLAudit:
     ) -> tuple[str | None, t.Any]:
         try:
             with app.app_context(), db.engine.connect() as connection:
-                version = connection.scalar(sa.text("SHOW server_version_num"))
-                schema = connection.scalar(sa.text("SELECT current_schema()"))
+                version = connection.scalar(
+                    sa.text("SHOW server_version_num"), execution_options=_NOT_STREAMED
+                )
+                schema = connection.scalar(
+                    sa.text("SELECT current_schema()"), execution_options=_NOT_STREAMED
+                )
                 # Do not return a startup-inspected connection to the pool;
                 # it could be inherited across fork by a preloaded worker.
                 connection.detach()
@@ -1488,6 +1496,7 @@ class PostgreSQLAudit:
                 """
             ),
             {"name": table.name, "schema": table.schema},
+            execution_options=_NOT_STREAMED,
         ).scalar()
 
     def _check_transaction_table(
@@ -1514,7 +1523,7 @@ class PostgreSQLAudit:
         else:
             if not is_migrating:
                 raw_version = connection.execute(
-                    sa.text("SHOW server_version_num")
+                    sa.text("SHOW server_version_num"), execution_options=_NOT_STREAMED
                 ).scalar()
                 self._validate_server_version(raw_version)
             type_name = self._fetch_transaction_column_type(connection)
@@ -1625,9 +1634,14 @@ class PostgreSQLAudit:
             ):
                 if not event.contains(connection, event_name, handler):
                     event.listen(connection, event_name, handler)
-            connection.execute(sa.text("SET flask_pga.enable_audit = 'false'"))
+            connection.execute(
+                sa.text("SET flask_pga.enable_audit = 'false'"),
+                execution_options=_NOT_STREAMED,
+            )
         else:
-            connection.execute(self.set_local("'false'"))
+            connection.execute(
+                self.set_local("'false'"), execution_options=_NOT_STREAMED
+            )
         transaction = connection.get_transaction()
         if transaction is not None:
             self._disabled_transactions.add(transaction)
@@ -1651,7 +1665,7 @@ class PostgreSQLAudit:
             # psycopg2 commits only a transaction that it began itself. An error must
             # reach the application, because its writes are lost then.
             try:
-                connection.exec_driver_sql("COMMIT")
+                connection.exec_driver_sql("COMMIT", execution_options=_NOT_STREAMED)
             finally:
                 # SQLAlchemy reports no rollback after a failed commit.
                 _enable_in_autocommit(connection)
@@ -1713,7 +1727,9 @@ class PostgreSQLAudit:
                 continue
             else:
                 try:
-                    connection.execute(self.set_local("'true'"))
+                    connection.execute(
+                        self.set_local("'true'"), execution_options=_NOT_STREAMED
+                    )
                 except (DBAPIError, PendingRollbackError):
                     # A failed transaction must be rolled back, which also undoes
                     # SET LOCAL false; do not block restoring the other connections.
