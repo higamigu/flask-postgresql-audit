@@ -176,7 +176,24 @@ class TestTimeZone:
 
 class TestIndexes:
     def plan(self, statement) -> str:
-        db.session.execute(sa.text("SET LOCAL enable_seqscan = off"))
+        """Return the plan for a table with some rows.
+
+        All indexes of an empty table cost the same once autovacuum has seen it.
+        """
+        table = audit.Activity.__table__
+        number = sa.func.generate_series(1, 2000).column_valued("number")
+        db.session.execute(
+            sa.insert(table).from_select(
+                ["schema_name", "table_name", "row_key", "transaction_id"],
+                sa.select(
+                    sa.literal("public"),
+                    sa.literal("string_key_article"),
+                    sa.func.jsonb_build_array(sa.cast(number, sa.Text)),
+                    sa.null(),
+                ),
+            )
+        )
+        db.session.execute(sa.text(f"ANALYZE {table.fullname}"))
         sql = statement.compile(db.engine, compile_kwargs={"render_postcompile": True})
         rows = db.session.connection().exec_driver_sql(f"EXPLAIN {sql}", sql.params)
         return "\n".join(rows.scalars())
