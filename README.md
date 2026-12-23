@@ -391,17 +391,20 @@ it or select it explicitly.
     because it writes a row. Everything else that only reads works there.
 -   A `SELECT` sends the actor if it calls a function that is not known to only read, because
     the function may write. A write in a view or operator goes unnoticed, and has an actor
-    only if the transaction has sent one before. The same applies to your own function if it
-    has the name of a common function that only reads, such as `rank()`, or if there is a
-    comment between its name and the parenthesis.
+    only if the transaction has sent one before. The same applies to your own function if you
+    call it without a schema and it has the name of a common function that only reads, such
+    as `rank()`, or if there is a comment between its name and the parenthesis.
 -   In `AUTOCOMMIT` mode every statement is its own transaction, so the settings would be
     gone before the write. The listeners skip it and log a warning once per engine.
 -   This works for every PostgreSQL connection of a session, also with several binds or
     shards. Other databases are left alone.
 -   If a process has several `SQLAlchemy` objects, each with its own `PostgreSQLAudit`, the
-    actor of a `db.session` comes from the `PostgreSQLAudit` of its `db`. A `Session` that
-    you create yourself does not belong to a `db`. It uses the first `PostgreSQLAudit` whose
-    tables exist in the database.
+    actor of a `db.session` comes from the `PostgreSQLAudit` of its `db`. The first
+    `PostgreSQLAudit` whose tables exist in the database is used if those of this one do not,
+    and for a `Session` that you create yourself, which does not belong to a `db`.
+-   If several sessions share a connection, a write with `session.connection().execute()`
+    gets the actor of the session that has last begun a transaction, flushed, or written
+    with `session.execute()` there.
 -   If `pga_transaction` is missing on the PostgreSQL bind, Session writes log one
     warning and do not send the actor.
 -   Audit statements ignore a `schema_translate_map`. Tenant
