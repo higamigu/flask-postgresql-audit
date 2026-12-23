@@ -17,6 +17,7 @@ release.
 -   Document that a write to an audited table fails if a value is too large for `jsonb`, which is about 134 MB for `bytea`, even if its column is excluded (#192).
 -   Keep the actor, and keep auditing off in a `disable()` block, after `RESET ALL`, `RESET flask_pga.*` or `DISCARD ALL`. Before, later writes in the transaction could lose their actor, and were recorded inside the block (#195).
 -   Do not send the actor before a statement such as `SET TRANSACTION` or `LOCK TABLE` because of a word or semicolon in one of its comments or strings, which some tracing tools add. Since 1.4.0, `SET TRANSACTION ISOLATION LEVEL` could fail with `must be called before any query` (#196).
+-   Document that `COMMIT`, `ROLLBACK` and similar statements that are executed as text can lose the actor, or end a `disable()` block early, if they share a string with a write, are sent with a cursor of the driver, or are used with psycopg2 (#198).
 
 ## 1.4.0 (2026-12-23)
 
