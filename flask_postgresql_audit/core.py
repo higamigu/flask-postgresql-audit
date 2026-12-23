@@ -920,6 +920,89 @@ def _active_savepoints(connection: sa.Connection) -> frozenset[str]:
     return frozenset(names)
 
 
+# Marks a connection in AUTOCOMMIT mode on which auditing is switched off. It is kept in
+# Connection.info, which lives as long as the connection of the driver.
+_DISABLED_IN_AUTOCOMMIT = "flask_pga.disabled_in_autocommit"
+_RESET_AUDIT = "RESET flask_pga.enable_audit"
+
+
+def _is_idle(dbapi_connection: t.Any) -> bool:
+    """Return whether the driver reports that no transaction is open.
+
+    The status is 0 then, in both psycopg and psycopg2. Other drivers may not have it.
+    """
+    info = getattr(dbapi_connection, "info", None)
+    return getattr(info, "transaction_status", None) == 0
+
+
+def _in_autocommit(connection: sa.Connection) -> bool:
+    """Return whether the next statement is a transaction of its own."""
+    # An explicit BEGIN opens a transaction on an AUTOCOMMIT connection as well.
+    return bool(getattr(connection.connection, "autocommit", False)) and _is_idle(
+        connection.connection.dbapi_connection
+    )
+
+
+def _is_disabled_in_autocommit(connection: sa.Connection) -> bool:
+    return (
+        not connection.closed
+        and not connection.invalidated
+        and _DISABLED_IN_AUTOCOMMIT in connection.info
+    )
+
+
+def _reset_audit_setting(dbapi_connection: t.Any, info: dict[t.Any, t.Any]) -> None:
+    # Executing this on the sa.Connection would begin a transaction on it.
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute(_RESET_AUDIT)
+    finally:
+        cursor.close()
+    # Rolling back an explicit transaction would undo this, so repeat it afterwards.
+    if _is_idle(dbapi_connection):
+        info.pop(_DISABLED_IN_AUTOCOMMIT, None)
+
+
+def _enable_in_autocommit(connection: sa.Connection) -> None:
+    """Switch auditing on again where ``SET LOCAL`` could not switch it off."""
+    if _is_disabled_in_autocommit(connection):
+        # If this fails, the connection is still marked, and _on_pool_checkin() tries
+        # again before anyone else can use it.
+        with suppress(Exception):
+            _reset_audit_setting(
+                connection.connection.dbapi_connection, connection.info
+            )
+
+
+def _on_pool_checkin(dbapi_connection: t.Any, connection_record: t.Any) -> None:
+    """Never return a connection to its pool while auditing is switched off on it."""
+    if (
+        dbapi_connection is None
+        or _DISABLED_IN_AUTOCOMMIT not in connection_record.info
+    ):
+        return
+    error: Exception | None = None
+    try:
+        # The connection may not be in AUTOCOMMIT mode any more.
+        dbapi_connection.rollback()
+        _reset_audit_setting(dbapi_connection, connection_record.info)
+        dbapi_connection.commit()
+    except Exception as exc:  # noqa: BLE001
+        error = exc
+    if error is None and _is_idle(dbapi_connection):
+        connection_record.info.pop(_DISABLED_IN_AUTOCOMMIT, None)
+        return
+    logger.warning(
+        "Auditing could not be switched on again on a connection in AUTOCOMMIT mode; "
+        "discarding the connection: %s",
+        error or "a transaction is still open",
+    )
+    connection_record.invalidate(error)
+
+
+event.listen(sa.pool.Pool, "checkin", _on_pool_checkin)
+
+
 def _sqlstate(error: DBAPIError) -> str | None:
     # psycopg and psycopg2 use different names.
     return getattr(error.orig, "sqlstate", None) or getattr(error.orig, "pgcode", None)
@@ -1381,7 +1464,16 @@ class PostgreSQLAudit:
     ) -> None:
         if connection.dialect.name != "postgresql":
             return
-        connection.execute(self.set_local("'false'"))
+        if _in_autocommit(connection):
+            # SET LOCAL would end with the statement. Undo this when the transaction of
+            # the sa.Connection ends, which is as long as SET LOCAL would last.
+            connection.info[_DISABLED_IN_AUTOCOMMIT] = True
+            for event_name in ("commit", "rollback"):
+                if not event.contains(connection, event_name, _enable_in_autocommit):
+                    event.listen(connection, event_name, _enable_in_autocommit)
+            connection.execute(sa.text("SET flask_pga.enable_audit = 'false'"))
+        else:
+            connection.execute(self.set_local("'false'"))
         transaction = connection.get_transaction()
         if transaction is not None:
             self._disabled_transactions.add(transaction)
@@ -1423,7 +1515,10 @@ class PostgreSQLAudit:
             [
                 connection
                 for connection in connections
-                if connection.get_transaction() in self._disabled_transactions
+                if (
+                    connection.get_transaction() in self._disabled_transactions
+                    or _is_disabled_in_autocommit(connection)
+                )
                 and connection not in in_use
             ]
         )
@@ -1439,7 +1534,10 @@ class PostgreSQLAudit:
                 # to re-enable; rolling back also undoes SET LOCAL false.
                 continue
             try:
-                connection.execute(self.set_local("'true'"))
+                if _is_disabled_in_autocommit(connection):
+                    _enable_in_autocommit(connection)
+                else:
+                    connection.execute(self.set_local("'true'"))
             except (DBAPIError, PendingRollbackError):
                 # A failed transaction must be rolled back, which also undoes
                 # SET LOCAL false; do not block restoring the other connections.
@@ -1914,13 +2012,8 @@ class PostgreSQLAudit:
 
         A transaction row would then belong to another transaction than the write.
         """
-        if not getattr(connection.connection, "autocommit", False):
-            return False
-        # An explicit BEGIN opens a transaction on such a connection as well. The
-        # status is 0 without one, in both psycopg and psycopg2. Other drivers may not
-        # have it, and an unused row is better than a lost actor.
-        info = getattr(connection.connection.dbapi_connection, "info", None)
-        if getattr(info, "transaction_status", None) != 0:
+        # If the driver does not tell, an unused row is better than a lost actor.
+        if not _in_autocommit(connection):
             return False
         # Engines made by execution_options() share the pool of their parent.
         pool = connection.engine.pool

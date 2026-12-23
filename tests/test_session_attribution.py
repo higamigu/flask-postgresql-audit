@@ -505,6 +505,126 @@ class TestAutocommit:
         assert "AUTOCOMMIT" not in messages.text
 
 
+class TestDisabledAutocommit:
+    """``SET LOCAL`` has no effect where every statement is its own transaction."""
+
+    @pytest.fixture(autouse=True)
+    def enabled_flag(self):
+        yield
+        audit.pg_audit_enabled = True
+
+    @pytest.fixture(params=["engine", "session"])
+    def pool(self, request):
+        """A pool with one connection, and a function that opens such a session."""
+        engine = sa.create_engine(db.engine.url, pool_size=1, max_overflow=0)
+        options = {"isolation_level": "AUTOCOMMIT"}
+
+        def new_session():
+            if request.param == "engine":
+                return Session(engine.execution_options(**options))
+            session = Session(engine)
+            session.connection(execution_options=options)
+            return session
+
+        yield SimpleNamespace(engine=engine, new_session=new_session)
+        engine.dispose()
+
+    @staticmethod
+    def rename_directly(connection: sa.Connection, row_id: int, name: str) -> None:
+        table = Article.__table__
+        connection.execute(
+            sa.update(table).where(table.c.id == row_id).values(name=name)
+        )
+
+    def test_flag_stops_auditing(self, row_id, pool):
+        audit.pg_audit_enabled = False
+        with pool.new_session() as session:
+            session.add(Article(id=row_id, name="a"))
+            session.commit()
+        with pool.new_session() as session:
+            rename(session, row_id, "b")
+            session.commit()
+        assert actors(row_id) == []
+
+    def test_flag_can_be_set_again_in_an_open_session(self, row_id, pool):
+        audit.pg_audit_enabled = False
+        with pool.new_session() as session:
+            session.add(Article(id=row_id, name="a"))
+            session.flush()
+            audit.pg_audit_enabled = True
+            rename(session, row_id, "b")
+            session.commit()
+        assert len(actors(row_id)) == 1
+
+    def test_disable_stops_auditing_for_the_block_only(self, row_id, pool):
+        with pool.new_session() as session:
+            with audit.disable(session):
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+                rename(session, row_id, "b")
+            assert actors(row_id) == []
+            rename(session, row_id, "c")
+            session.commit()
+        assert len(actors(row_id)) == 1
+
+    def test_next_user_of_the_pooled_connection_is_audited(self, row_id, pool):
+        audit.pg_audit_enabled = False
+        with pool.new_session() as session:
+            session.add(Article(id=row_id, name="a"))
+            pid = session.scalar(sa.text("SELECT pg_backend_pid()"))
+            session.commit()
+        audit.pg_audit_enabled = True
+        with pool.engine.begin() as connection:
+            assert connection.scalar(sa.text("SELECT pg_backend_pid()")) == pid
+            self.rename_directly(connection, row_id, "b")
+        assert len(actors(row_id)) == 1
+
+    @pytest.mark.parametrize("end", ["commit", "rollback", "close"])
+    def test_given_connection_is_audited_after_the_transaction(self, row_id, end):
+        engine = db.engine.execution_options(isolation_level="AUTOCOMMIT")
+        with engine.connect() as connection:
+            audit.pg_audit_enabled = False
+            with Session(connection) as session:
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+                getattr(session, end)()
+            audit.pg_audit_enabled = True
+            assert not connection.in_transaction()
+            self.rename_directly(connection, row_id, "b")
+        assert len(actors(row_id)) == 1
+
+    def test_rolling_back_an_explicit_transaction_does_not_disable(self, row_id, pool):
+        """Rolling back restores the setting from before the transaction."""
+        with pool.new_session() as session:
+            with audit.disable(session):
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+                session.execute(sa.text("BEGIN"))
+            session.execute(sa.text("ROLLBACK"))
+            session.commit()
+        with pool.engine.begin() as connection:
+            self.rename_directly(connection, row_id, "b")
+        assert len(actors(row_id)) == 1
+
+    def test_connection_is_discarded_if_it_cannot_be_enabled(
+        self, row_id, pool, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(core.logger, "disabled", False)
+        audit.pg_audit_enabled = False
+        with monkeypatch.context() as patch, pool.new_session() as session:
+            patch.setattr(core, "_RESET_AUDIT", "RESET not.a.setting.at.all.")
+            session.add(Article(id=row_id, name="a"))
+            pid = session.scalar(sa.text("SELECT pg_backend_pid()"))
+            session.commit()
+            session.close()
+        audit.pg_audit_enabled = True
+        assert "could not be switched on again" in caplog.text
+        with pool.engine.begin() as connection:
+            assert connection.scalar(sa.text("SELECT pg_backend_pid()")) != pid
+            self.rename_directly(connection, row_id, "b")
+        assert len(actors(row_id)) == 1
+
+
 class TestRoutingByClause:
     @pytest.fixture
     def follower(self):
