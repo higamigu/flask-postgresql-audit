@@ -3,7 +3,7 @@
 Here you can see the full list of changes between each Flask-PostgreSQL-Audit
 release.
 
-## Unreleased
+## 1.4.0 (2026-12-23)
 
 -   Do not fail Core and textual DML through a `ShardedSession` with an `AssertionError`, also for tables that are not audited. Such writes now record the actor on every shard that they reach (#173, contributed by @devoleve).
 -   **Can stop an application from starting:** raise `ImproperlyConfigured` when a single-table subclass uses `Audit` but the class that owns the table does not. Before, nothing was recorded for such a model, without a warning. Add `Audit` to the class named in the error and generate a migration, which audits all rows of the table, or remove `Audit` from the subclass (#155).
