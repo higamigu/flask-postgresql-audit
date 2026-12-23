@@ -1298,7 +1298,10 @@ _database_states: WeakKeyDictionary[SQLAlchemy, _DatabaseState] = WeakKeyDiction
 
 
 def _audit_of(session: orm.Session) -> "PostgreSQLAudit | None":
-    """Return the audit object of the ``SQLAlchemy`` object that made a session."""
+    """Return the audit object of the ``SQLAlchemy`` object that made a session.
+
+    Also if its listeners are removed: the actor of another one would be wrong.
+    """
     db = getattr(session, "_db", None)
     state = _database_states.get(db) if isinstance(db, SQLAlchemy) else None
     return None if state is None else state.audit
@@ -1915,6 +1918,25 @@ class PostgreSQLAudit:
             self._disable_connections([c for c in connections if c in held], None)
             self._restore_connections(connections)
 
+    def receive_after_transaction_end(self, session: orm.Session, transaction):
+        """Keep a connection switched off that another session still uses.
+
+        A session can join the transaction of a connection with a savepoint. Rolling that
+        back restores the setting from before the savepoint.
+        """
+        if transaction.parent is not None:
+            return
+        self._disable_connections(
+            [
+                connection
+                for connection in self._held_connections()
+                if session in self._connection_sessions.get(connection, ())
+                and not connection.closed
+                and connection.in_transaction()
+            ],
+            None,
+        )
+
     def _follow_connections(self, session: orm.Session) -> None:
         for connection in _open_connections(session):
             self._follow_connection(session, connection)
@@ -2375,6 +2397,7 @@ class PostgreSQLAudit:
             ("do_orm_execute", self.receive_do_orm_execute),
             ("after_begin", self.receive_after_begin),
             ("after_soft_rollback", self.receive_after_soft_rollback),
+            ("after_transaction_end", self.receive_after_transaction_end),
         )
 
     def attach_listeners(self):
