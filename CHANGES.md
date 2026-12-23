@@ -7,6 +7,7 @@ release.
 
 -   Support connections and engines with the execution option `stream_results` or `yield_per`. Since 1.4.0, a `SELECT` that calls a function could fail there with `syntax error at or near "SHOW"`. `disable()`, `pg_audit_enabled = False` and `insert_transaction()` failed there in earlier versions too (#188).
 -   Record the actor and client address of the right `PostgreSQLAudit` when a process has several `SQLAlchemy` objects, each with its own database and `PostgreSQLAudit`. Before, writes to one database could get the actor of another one's getter, or fail with its error. This covers `db.session`; a `Session` that you create yourself still uses the first `PostgreSQLAudit` whose tables exist in the database (#189).
+-   Document that `disable(session)` also stops auditing for other sessions that share a connection with this one, as in `Session(connection)`. Keep it off there in two more cases: when another session rolls back a savepoint from before the block, and when the block begins in a failed transaction (#181).
 
 ## 1.4.0 (2026-12-23)
 
