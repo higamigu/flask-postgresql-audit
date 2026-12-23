@@ -2206,6 +2206,9 @@ class PostgreSQLAudit:
 
         Only needed for writes that SQLAlchemy does not execute, such as a COPY with
         the cursor of the driver. The audit trigger writes the row otherwise.
+
+        This raises an error in a read-only transaction and on a hot standby, where the
+        write would fail as well.
         """
         session = _resolve_session(session)
         bind = self._transaction_bind(session)

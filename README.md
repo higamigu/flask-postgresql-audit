@@ -387,7 +387,8 @@ it or select it explicitly.
     any.
 -   Statements that you execute with a cursor of the driver, such as `COPY` with psycopg, do
     not pass through SQLAlchemy. Call `audit.insert_transaction(session)` before them to
-    send the actor.
+    send the actor. It raises an error in a read-only transaction and on a hot standby,
+    because it writes a row. Everything else that only reads works there.
 -   A `SELECT` sends the actor if it calls a function that is not known to only read, because
     the function may write. A write in a view or operator goes unnoticed, and has an actor
     only if the transaction has sent one before.
