@@ -9,6 +9,7 @@ release.
 -   Record the actor and client address of the right `PostgreSQLAudit` when a process has several `SQLAlchemy` objects, each with its own database and `PostgreSQLAudit`. Before, writes to one database could get the actor of another one's getter, or fail with its error. This covers `db.session`; a `Session` that you create yourself still uses the first `PostgreSQLAudit` whose tables exist in the database (#189).
 -   Document that `disable(session)` also stops auditing for other sessions that share a connection with this one, as in `Session(connection)`. Keep it off there in two more cases: when another session rolls back a savepoint from before the block, and when the block begins in a failed transaction (#181).
 -   Document that `insert_transaction()` raises an error in a read-only transaction and on a hot standby. Reads work there, also if they call functions (#99).
+-   Document which function calls in a `SELECT` are not noticed as a possible write. Writes in `EXPLAIN ANALYZE`, `EXECUTE` and lambda statements have recorded the actor since 1.4.0, and are now tested (#100).
 
 ## 1.4.0 (2026-12-23)
 

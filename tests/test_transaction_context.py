@@ -152,6 +152,29 @@ class TestWritesWithAnActor:
             session.commit()
         assert actors(row_id) == ["test_actor"]
 
+    @pytest.mark.parametrize("how", ["explain", "execute", "lambda"])
+    def test_write_inside_another_statement(self, row_id, how):
+        insert = f"INSERT INTO article (id, name) VALUES ({row_id}, 'a')"
+        with Session(db.engine) as session:
+            if how == "explain":
+                session.execute(sa.text(f"EXPLAIN ANALYZE {insert}"))
+            elif how == "execute":
+                name = f"pga_test_{row_id}"
+                # This already looks like a write, so do not let it send the actor.
+                with contextlib.closing(
+                    session.connection().connection.cursor()
+                ) as cursor:
+                    cursor.execute(f"PREPARE {name} AS {insert}")
+                session.execute(sa.text(f"EXECUTE {name}"))
+                session.execute(sa.text(f"DEALLOCATE {name}"))
+            else:
+                statement = sa.lambda_stmt(
+                    lambda: sa.text("INSERT INTO article (id, name) VALUES (:id, 'a')")
+                )
+                session.execute(statement, {"id": row_id})
+            session.commit()
+        assert transactions_of(row_id) == [("test_actor", "127.0.0.1", "session")]
+
     def test_deferred_trigger_that_writes_at_the_commit(self, row_id):
         """The trigger only runs when the transaction is committed."""
         name = f"pga_test_deferred_{row_id}"
