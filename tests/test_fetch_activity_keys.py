@@ -117,6 +117,25 @@ class TestTimeZone:
 
         assert db.session.scalar(sa.select(expression)) == expected
 
+    @pytest.mark.parametrize(
+        "type_", [postgresql.TIMESTAMP(timezone=True), postgresql.TSTZRANGE()], ids=str
+    )
+    def test_null_stays_null(self, type_):
+        """An outer join returns null for the key of a row that does not exist."""
+        expression = core._utc_key_text(sa.cast(sa.null(), type_))
+        assert expression is not None
+
+        assert db.session.scalar(sa.select(expression)) is None
+
+    def test_type_decorator_as_a_variant(self):
+        class Timestamp(sa.TypeDecorator):
+            impl = sa.DateTime(timezone=True)
+            cache_ok = True
+
+        type_ = sa.String().with_variant(Timestamp(), "postgresql")
+
+        assert core._utc_key_text(sa.column("at", type_)) is not None
+
     def test_type_decorator(self):
         class Timestamp(sa.TypeDecorator):
             impl = sa.Text
