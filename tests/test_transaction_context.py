@@ -13,6 +13,7 @@ from sqlalchemy import event
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.exc import (
     DataError,
+    DBAPIError,
     IntegrityError,
     InternalError,
     ProgrammingError,
@@ -552,8 +553,15 @@ class TestWritesWithAnActor:
             rename_directly(session, row_id, "c")
         assert actors(row_id) == ["test_actor"] * 2
 
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "SELECT 1 / 0",
+            "DO $$ BEGIN RAISE 'failed' USING ERRCODE = 'internal_error'; END $$",
+        ],
+    )
     def test_error_that_makes_the_transaction_fail_is_not_hidden(
-        self, row_id, monkeypatch
+        self, row_id, monkeypatch, statement
     ):
         """The caller would otherwise lose its writes without an error."""
         with (
@@ -566,9 +574,44 @@ class TestWritesWithAnActor:
                 insert_directly(session, row_id)
                 with monkeypatch.context() as patch:
                     # Like a query that is canceled.
-                    patch.setattr(audit, "set_local", lambda _: sa.text("SELECT 1 / 0"))
-                    with pytest.raises(DataError, match="division by zero"):
+                    patch.setattr(audit, "set_local", lambda _: sa.text(statement))
+                    with pytest.raises(DBAPIError, match="division by zero|failed"):
                         other.close()
+
+    def test_error_on_one_connection_does_not_affect_the_others(self, monkeypatch):
+        """Ending the other session undoes the setting on both connections."""
+        set_local = audit.set_local
+        statements = iter([sa.text("SELECT 1 / 0")])
+        engine = sa.create_engine(db.engine.url)
+        with db.engine.begin() as first, engine.begin() as second:
+            binds: Any = {Article: first, CascadeParent: second}
+            with (
+                Session(binds=binds) as session,
+                Session(binds=binds, join_transaction_mode="create_savepoint") as other,
+            ):
+                for user in (session, other):
+                    user.scalars(sa.select(Article.id).limit(1)).all()
+                    user.scalars(sa.select(CascadeParent.id).limit(1)).all()
+                with audit.disable(session), monkeypatch.context() as patch:
+                    patch.setattr(
+                        audit,
+                        "set_local",
+                        lambda value: next(statements, set_local(value)),
+                    )
+                    with pytest.raises(DBAPIError, match="division by zero"):
+                        other.close()
+                    setting = sa.text("SHOW flask_pga.enable_audit")
+                    # Either connection can be the first. 3 is a failed transaction.
+                    settings = [
+                        connection.scalar(setting)
+                        for connection in (first, second)
+                        if core._transaction_status(
+                            connection.connection.dbapi_connection
+                        )
+                        != 3
+                    ]
+                    assert settings == ["false"]
+        engine.dispose()
 
     def test_block_that_ends_in_a_savepoint_that_has_ended(self, row_id):
         """SQLAlchemy accepts no statement here either."""
