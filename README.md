@@ -710,6 +710,8 @@ run:
 -   1.4.0 adds a `pga_transaction` row before the first write of every `Session`
     transaction, even if it is not recorded, and needs `INSERT`, `UPDATE` and `SELECT` on
     the table. Afterwards, writes need no privileges on the audit tables.
+-   A database function that a `SELECT` calls has an actor only if the transaction has
+    written something else before.
 -   Do not read `audit.Transaction.source`.
 
 After the upgrade, check reports that count `pga_transaction` rows, or that join on
