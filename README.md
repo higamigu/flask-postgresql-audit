@@ -391,7 +391,9 @@ it or select it explicitly.
     because it writes a row. Everything else that only reads works there.
 -   A `SELECT` sends the actor if it calls a function that is not known to only read, because
     the function may write. A write in a view or operator goes unnoticed, and has an actor
-    only if the transaction has sent one before.
+    only if the transaction has sent one before. The same applies to your own function if it
+    has the name of a common function that only reads, such as `rank()`, or if there is a
+    comment between its name and the parenthesis.
 -   In `AUTOCOMMIT` mode every statement is its own transaction, so the settings would be
     gone before the write. The listeners skip it and log a warning once per engine.
 -   This works for every PostgreSQL connection of a session, also with several binds or
