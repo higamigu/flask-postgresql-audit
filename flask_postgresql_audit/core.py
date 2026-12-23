@@ -95,7 +95,7 @@ _SQL_SPACE = r"(?:\s|/\*[\s\S]*?\*/|--[^\n]*(?:\n|\Z))*+"
 _CONTROL_STATEMENT = re.compile(
     _SQL_SPACE
     + r"(?:set|reset|show|lock|savepoint|release|begin|start|commit|end|rollback"
-    r"|abort|prepare\s+transaction)\b[^;]*;?\s*\Z",
+    r"|abort|prepare\s+transaction)\b",
     re.IGNORECASE,
 )
 _DDL_KEYWORD = re.compile(r"\b(?:create|alter|drop)\b", re.IGNORECASE)
@@ -961,7 +961,11 @@ _UNTRANSLATED: t.Any = {**_NOT_STREAMED, "schema_translate_map": {None: None}}
 
 def _may_write(sql: str) -> bool:
     """Return whether a statement may change a table, directly or in a function."""
-    if _CONTROL_STATEMENT.match(sql):
+    # A comment or a string may contain a semicolon, or anything that looks like a write.
+    if _CONTROL_STATEMENT.match(sql) and all(
+        not part.strip() or _CONTROL_STATEMENT.match(part)
+        for part in _strip_sql_literals_and_comments(sql).split(";")
+    ):
         return False
     if _WRITE_KEYWORD.search(sql):
         return True
