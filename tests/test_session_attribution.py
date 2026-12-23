@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import Delete, Insert, Update, event
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from flask_postgresql_audit import core
@@ -677,6 +677,106 @@ class TestDisabledAutocommit:
                 sa.select(table.c.id).where(table.c.id == row_id)
             )
             assert stored.all() == []
+
+    def test_committed_writes_are_stored(self, row_id, pool):
+        """psycopg2 does not commit a transaction that it did not begin itself."""
+        with pool.new_session() as session:
+            with audit.disable(session):
+                session.execute(sa.text("SELECT 1"))
+                session.execute(sa.text("BEGIN"))
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+            session.commit()
+        with db.engine.begin() as connection:
+            self.rename_directly(connection, row_id, "b")
+        assert len(actors(row_id)) == 1
+
+    def test_direct_write_before_the_commit_keeps_the_actor(self, row_id, pool):
+        """The actor is added in the transaction that the commit ends."""
+        with pool.new_session() as session:
+            with audit.disable(session):
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+                session.execute(sa.text("BEGIN"))
+            session.execute(sa.text("SELECT set_config('app.x', '1', true)"))
+            session.execute(sa.text("UPDATE folder SET name = 'x' WHERE id = -1"))
+            self.rename_directly(session.connection(), row_id, "b")
+            session.commit()
+        assert actors(row_id) == ["test_actor"]
+
+    def test_failed_commit_is_reported(self, pool):
+        with pool.new_session() as session:
+            with audit.disable(session):
+                session.execute(sa.text("SELECT 1"))
+                session.execute(sa.text("BEGIN"))
+                session.execute(
+                    sa.text(
+                        "CREATE TEMP TABLE deferred (id int UNIQUE DEFERRABLE "
+                        "INITIALLY DEFERRED) ON COMMIT DROP"
+                    )
+                )
+                session.execute(sa.text("INSERT INTO deferred VALUES (1), (1)"))
+            with pytest.raises(IntegrityError):
+                session.commit()
+
+    def test_given_connection_is_audited_after_committing_a_failed_transaction(
+        self, row_id
+    ):
+        engine = db.engine.execution_options(isolation_level="AUTOCOMMIT")
+        with engine.connect() as connection, Session(connection) as session:
+            with audit.disable(session):
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+                session.execute(sa.text("BEGIN"))
+                with pytest.raises(DBAPIError):
+                    session.execute(sa.text("SELECT 1/0"))
+                session.commit()
+            self.rename_directly(connection, row_id, "b")
+        assert len(actors(row_id)) == 1
+
+    def test_stays_disabled_in_the_next_explicit_transaction(self, row_id, pool):
+        with pool.new_session() as session:
+            session.execute(sa.text("BEGIN"))
+            with audit.disable(session):
+                session.execute(sa.text("COMMIT"))
+                session.execute(sa.text("BEGIN"))
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+                session.execute(sa.text("COMMIT"))
+            assert actors(row_id) == []
+            rename(session, row_id, "b")
+            session.commit()
+        assert len(actors(row_id)) == 1
+
+    def test_failed_explicit_transaction_can_be_ended_while_disabled(self, row_id):
+        """psycopg2 keeps such a transaction open when the session rolls back."""
+        engine = db.engine.execution_options(isolation_level="AUTOCOMMIT")
+        with engine.connect() as connection, Session(connection) as session:
+            session.execute(sa.text("BEGIN"))
+            with pytest.raises(DBAPIError):
+                session.execute(sa.text("SELECT 1/0"))
+            session.rollback()
+            audit.pg_audit_enabled = False
+            session.execute(sa.text("ROLLBACK"))
+            session.add(Article(id=row_id, name="a"))
+            session.commit()
+            audit.pg_audit_enabled = True
+            self.rename_directly(connection, row_id, "b")
+        assert len(actors(row_id)) == 1
+
+    def test_can_be_disabled_again_in_the_same_transaction(self, row_id, pool):
+        with pool.new_session() as session:
+            with audit.disable(session):
+                session.add(Article(id=row_id, name="a"))
+                session.flush()
+                session.execute(sa.text("BEGIN"))
+            rename(session, row_id, "b")
+            audit.pg_audit_enabled = False
+            rename(session, row_id, "c")
+            session.execute(sa.text("COMMIT"))
+            rename(session, row_id, "d")
+            session.commit()
+        assert len(actors(row_id)) == 1
 
     def test_session_is_audited_after_a_textual_rollback(self, row_id, pool):
         with pool.new_session() as session:
