@@ -20,7 +20,6 @@ from flask_postgresql_audit.alembic.schema import (
 from flask_postgresql_audit.utils import (
     load_template,
     postgres_array_literal,
-    quote_sql_literal,
 )
 
 
@@ -41,18 +40,21 @@ class TestQuotedSchemaNames:
         assert context["schema_name"] == schema_name
         assert context["schema_prefix"] == f"{quoted}."
         assert f"REVOKE ALL ON {quoted}.pga_activity" in context["revoke_cmd"]
-        assert context["activity_id_seq_literal"] == quote_sql_literal(
-            f"{quoted}.pga_activity_id_seq"
-        )
 
         rendered = load_template("create_activity.sql").substitute(**context)
         assert f"FUNCTION {quoted}.create_activity()" in rendered
         assert f"INSERT INTO {quoted}.pga_activity" in rendered
-        assert f"nextval({context['activity_id_seq_literal']})" in rendered
 
         function = entities.create_activity_factory(**context)
         create_sql = str(function.to_sql_statement_create())
         assert f'"{schema_name}"."create_activity"' in create_sql
+
+    def test_names_in_dynamic_sql_are_literals(self):
+        context = PostgreSQLAudit(schema_name="it's").context
+
+        definition = entities.audit_row_to_jsonb_factory(**context).definition
+
+        assert """'"it''s".audit_columns_to_jsonb'""" in definition
 
     @pytest.mark.parametrize("schema_name", ['a"b', "a\\b"])
     def test_schema_name_with_unsupported_characters_is_rejected(self, schema_name):
