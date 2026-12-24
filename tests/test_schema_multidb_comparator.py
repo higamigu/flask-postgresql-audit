@@ -2,7 +2,7 @@ import logging
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 from urllib.parse import quote
 
 import pytest
@@ -1061,3 +1061,204 @@ class TestPR206ReviewRegressions:
             monkeypatch.setattr(core, "MIN_POSTGRES_SERVER_VERSION_NUM", 990000)
             with pytest.raises(ImproperlyConfigured, match="PostgreSQL 14 or newer"):
                 project.revision("1")
+
+    def test_default_schema_check_allows_plain_session_and_other_sqlalchemy(
+        self, tmp_path: Path
+    ):
+        from tests.app import audit as global_audit
+
+        main_db = f"pga_ds_main_{os.getpid()}"
+        other_db = f"pga_ds_other_{os.getpid()}"
+        admin1 = _create_temp_db(main_db)
+        admin2 = _create_temp_db(other_db)
+        original_entities = alembic_registry._entities.copy()
+        global_audit.remove_listeners()
+        audit = PostgreSQLAudit(default_schema="public")
+        other_engine: sa.Engine | None = None
+        try:
+            other_engine = sa.create_engine(
+                _database_url(other_db),
+                connect_args={"options": "-c search_path=app,public"},
+            )
+            with other_engine.begin() as conn:
+                conn.execute(sa.text("CREATE SCHEMA app"))
+                conn.execute(
+                    sa.text("CREATE TABLE app.other_note (id integer primary key)")
+                )
+
+            app1 = Flask("ds-main")
+            app1.config["SQLALCHEMY_DATABASE_URI"] = _database_url(main_db)
+            db1 = SQLAlchemy()
+
+            class MainRow(db1.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "ds_main_row"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            db1.init_app(app1)
+            audit.init_app(app1, db1)
+
+            # 1. Plain Session(other_engine) write to unaudited DB succeeds
+            with Session(other_engine) as sess:
+                sess.execute(sa.text("INSERT INTO app.other_note VALUES (1)"))
+                sess.commit()
+
+            # 2. Second unaudited SQLAlchemy object write succeeds
+            app2 = Flask("ds-other")
+            app2.config["SQLALCHEMY_DATABASE_URI"] = _database_url(other_db)
+            app2.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+                "connect_args": {"options": "-c search_path=app,public"}
+            }
+            db2 = SQLAlchemy()
+
+            class UnauditedNote(db2.Model):  # ty: ignore[unsupported-base]
+                __tablename__ = "other_note"
+                __table_args__: ClassVar[dict[str, str]] = {"schema": "app"}
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            db2.init_app(app2)
+            with app2.app_context():
+                db2.session.add(UnauditedNote(id=2))
+                db2.session.commit()
+                db2.session.remove()
+                db2.engine.dispose()
+
+            with app1.app_context():
+                db1.engine.dispose()
+        finally:
+            if other_engine is not None:
+                other_engine.dispose()
+            audit.remove_listeners()
+            global_audit.attach_listeners()
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+            _drop_temp_db(admin1, main_db)
+            _drop_temp_db(admin2, other_db)
+
+    def test_first_write_on_other_db_or_local_search_path_does_not_poison_schema(
+        self, tmp_path: Path
+    ):
+        from tests.app import audit as global_audit
+
+        main_db = f"pga_poison_main_{os.getpid()}"
+        other_db = f"pga_poison_other_{os.getpid()}"
+        admin1 = _create_temp_db(main_db)
+        admin2 = _create_temp_db(other_db)
+        original_entities = alembic_registry._entities.copy()
+        global_audit.remove_listeners()
+        audit = PostgreSQLAudit()
+        other_engine: sa.Engine | None = None
+        try:
+            tmp_eng = sa.create_engine(_database_url(main_db))
+            with tmp_eng.begin() as conn:
+                conn.execute(sa.text("CREATE SCHEMA app"))
+                conn.execute(sa.text("CREATE SCHEMA tenant_x"))
+            tmp_eng.dispose()
+
+            other_engine = sa.create_engine(_database_url(other_db))
+            with other_engine.begin() as conn:
+                conn.execute(
+                    sa.text("CREATE TABLE public.ext_item (id integer primary key)")
+                )
+
+            app = Flask("poison-main")
+            app.config["SQLALCHEMY_DATABASE_URI"] = _database_url(main_db)
+            app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+                "connect_args": {"options": "-c search_path=app,public"}
+            }
+            db = SQLAlchemy()
+
+            class AppRow(db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "app_row"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            db.init_app(app)
+            audit.init_app(app, db)
+
+            # First write goes to an unrelated DB whose current_schema() is 'public'
+            with Session(other_engine) as sess:
+                sess.execute(sa.text("INSERT INTO public.ext_item VALUES (1)"))
+                sess.commit()
+
+            # Second write runs SET LOCAL search_path TO tenant_x, public on main DB
+            with app.app_context():
+                db.session.execute(sa.text("SET LOCAL search_path TO tenant_x, public"))
+                db.session.execute(sa.text("CREATE TABLE tenant_x.tmp_w (id int)"))
+                db.session.execute(sa.text("INSERT INTO tenant_x.tmp_w VALUES (1)"))
+                db.session.commit()
+
+                # Neither write may poison the audited DB's real default schema ('app')
+                assert audit.context["schema_name"] == "app"
+                db.session.remove()
+                db.engine.dispose()
+        finally:
+            if other_engine is not None:
+                other_engine.dispose()
+            audit.remove_listeners()
+            global_audit.attach_listeners()
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+            _drop_temp_db(admin1, main_db)
+            _drop_temp_db(admin2, other_db)
+
+    def test_pool_exhausted_fallback_preserves_connect_event_listeners(
+        self, tmp_path: Path
+    ):
+        import time
+
+        from sqlalchemy import event
+
+        from tests.app import audit as global_audit
+
+        db_name = f"pga_pool_evt_{os.getpid()}"
+        admin = _create_temp_db(db_name)
+        original_entities = alembic_registry._entities.copy()
+        global_audit.remove_listeners()
+        audit = PostgreSQLAudit()
+        try:
+            tmp_eng = sa.create_engine(_database_url(db_name))
+            with tmp_eng.begin() as conn:
+                conn.execute(sa.text("CREATE SCHEMA listener_schema"))
+            tmp_eng.dispose()
+
+            app = Flask("pool-connect-event")
+            app.config["SQLALCHEMY_DATABASE_URI"] = _database_url(db_name)
+            app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+                "pool_size": 1,
+                "max_overflow": 0,
+                "pool_timeout": 3,
+            }
+            db = SQLAlchemy()
+
+            class EventItem(db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "event_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            db.init_app(app)
+            audit.init_app(app, db)
+
+            with app.app_context():
+                connect_events = 0
+
+                @event.listens_for(db.engine, "connect")
+                def _set_search_path(dbapi_conn, _record):
+                    nonlocal connect_events
+                    connect_events += 1
+                    with dbapi_conn.cursor() as cur:
+                        cur.execute("SET search_path TO listener_schema, public")
+                    dbapi_conn.commit()
+
+                start = time.monotonic()
+                with Session(db.engine) as holder:
+                    holder.execute(sa.text("SELECT 1"))
+                    # Pool is now full; NullPool fallback must fire the connect event
+                    assert audit.context["schema_name"] == "listener_schema"
+                    assert connect_events >= 2
+                elapsed = time.monotonic() - start
+                assert elapsed < 2.0, f"Pool fallback stalled ({elapsed:.2f}s)"
+                db.engine.dispose()
+        finally:
+            audit.remove_listeners()
+            global_audit.attach_listeners()
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+            _drop_temp_db(admin, db_name)
