@@ -1539,3 +1539,65 @@ class TestPR206ReviewRegressions:
             alembic_registry._entities.clear()
             alembic_registry._entities.update(original_entities)
             _drop_temp_db(admin, db_name)
+
+    def test_lazy_probe_supports_option_engine_and_avoids_engine_disposed(
+        self, monkeypatch
+    ):
+        from sqlalchemy import event
+
+        from tests.app import audit as global_audit
+
+        db_name = f"pga_opt_eng_{os.getpid()}"
+        admin = _create_temp_db(db_name)
+        original_entities = alembic_registry._entities.copy()
+        global_audit.remove_listeners()
+        audit = PostgreSQLAudit()
+        try:
+            tmp_eng = sa.create_engine(_database_url(db_name))
+            with tmp_eng.begin() as conn:
+                conn.execute(sa.text("CREATE SCHEMA opt_tenant"))
+            tmp_eng.dispose()
+
+            app = Flask("opt-engine")
+            app.config["SQLALCHEMY_DATABASE_URI"] = _database_url(db_name)
+
+            class OptionSQLAlchemy(SQLAlchemy):
+                @property
+                def engine(self):
+                    return super().engine.execution_options(tenant="opt_tenant")
+
+            db = OptionSQLAlchemy()
+
+            class OptItem(db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "opt_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            db.init_app(app)
+            audit.init_app(app, db)
+
+            with app.app_context():
+                base_engine = db.engines[None]
+                disposed_calls = 0
+
+                @event.listens_for(base_engine, "engine_connect")
+                def _on_connect(conn):
+                    tenant = conn.get_execution_options()["tenant"]
+                    conn.execute(sa.text(f'SET search_path TO "{tenant}", public'))
+                    conn.commit()
+
+                @event.listens_for(base_engine, "engine_disposed")
+                def _on_disposed(_engine):
+                    nonlocal disposed_calls
+                    disposed_calls += 1
+
+                assert audit.context["schema_name"] == "opt_tenant"
+                assert disposed_calls == 0
+
+                base_engine.dispose()
+                assert disposed_calls == 1
+        finally:
+            audit.remove_listeners()
+            global_audit.attach_listeners()
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+            _drop_temp_db(admin, db_name)
