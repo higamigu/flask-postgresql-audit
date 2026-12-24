@@ -40,13 +40,15 @@ class TestPostgreSQLVersionGuard:
             audit._validate_server_version(version)
 
     @pytest.mark.parametrize("default_schema", [None, "public"])
-    def test_init_app_rejects_old_server_version(self, monkeypatch, default_schema):
+    def test_init_app_defers_server_version_check_until_first_use(
+        self, monkeypatch, default_schema
+    ):
         app = Flask("old-pg")
         app.config["SQLALCHEMY_DATABASE_URI"] = (
             "postgresql+psycopg://postgres:postgres@localhost:5432/postgres"
         )
         db = SQLAlchemy()
-        audit = PostgreSQLAudit(schema_name="public", default_schema=default_schema)
+        audit = PostgreSQLAudit(default_schema=default_schema)
 
         class Base(db.Model):  # ty: ignore[unsupported-base]
             __abstract__ = True
@@ -55,15 +57,23 @@ class TestPostgreSQLVersionGuard:
             __tablename__ = "old_pg_article"
             id: Mapped[int] = mapped_column(primary_key=True)
 
-        monkeypatch.setattr(
-            audit,
-            "_probe_database",
-            lambda app, db, has_override=False: ("public", "130000"),
-        )
+        probed = 0
+
+        def fake_probe(app_arg, db_arg, has_override=False):
+            nonlocal probed
+            probed += 1
+            return ("public", "130000")
+
+        monkeypatch.setattr(audit, "_probe_database", fake_probe)
         db.init_app(app)
-        with pytest.raises(ImproperlyConfigured, match="PostgreSQL 14 or newer"):
-            audit.init_app(app, db)
-        assert "postgresql-audit" not in app.extensions
+        audit.init_app(app, db)
+        assert app.extensions["postgresql-audit"] is audit
+        assert probed == 0
+
+        if default_schema is None:
+            with pytest.raises(ImproperlyConfigured, match="PostgreSQL 14 or newer"):
+                audit._resolve_default_schema()
+        audit.remove_listeners()
 
     @pytest.mark.parametrize("has_override", [False, True])
     def test_probe_database_warns_when_current_schema_is_none(

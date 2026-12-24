@@ -4,6 +4,7 @@ import ipaddress
 import logging
 import re
 import typing as t
+from collections.abc import Mapping
 from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar, Token
 from datetime import timedelta
@@ -11,7 +12,7 @@ from weakref import WeakKeyDictionary, WeakSet, ref
 
 import sqlalchemy as sa
 from alembic_utils.replaceable_entity import ReplaceableEntity
-from flask import Flask
+from flask import Flask, current_app, has_app_context
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event, orm
 from sqlalchemy.dialects import postgresql
@@ -451,9 +452,18 @@ _audit_args_validation_cache: WeakKeyDictionary[type[Audit], tuple[str, ...]] = 
 
 def _validate_configured_audit_args() -> None:
     _audit_args_validation_cache.clear()
-    for audit in list(_registry_audits.values()):
-        for class_ in list(audit.pg_audit_classes):
-            _validate_audit_args(class_)
+    seen: set[type[Audit]] = set()
+    for registry, audit in list(_registry_audits.items()):
+        state = audit._state_for_registry(registry)
+        classes = (
+            state.pg_audit_classes
+            if state is not None
+            else getattr(audit, "pg_audit_classes", ())
+        )
+        for class_ in list(classes):
+            if class_ not in seen:
+                seen.add(class_)
+                _validate_audit_args(class_)
 
 
 event.listen(orm.Mapper, "after_configured", _validate_configured_audit_args)
@@ -468,10 +478,11 @@ def _on_mapper_instrument_class(mapper: orm.Mapper[t.Any], class_: type[t.Any]) 
     audit = _registry_audits.get(registry) if registry is not None else None
 
     if audit is not None:
-        class_.__audit_schema__ = audit._audit_schema_name()
+        state = audit._state_for_registry(registry)
+        class_.__audit_schema__ = audit._audit_schema_name(state=state, probe=False)
         _install_audit_properties_early(mapper, class_)
         class_.__audit_configured__ = True
-        audit._register_late_model(class_, mapper)
+        audit._register_late_model(class_, mapper, state=state)
         return
 
     if mapper.inherits is not None:
@@ -1555,22 +1566,50 @@ class _DatabaseState:
         self,
         *,
         audit: "PostgreSQLAudit",
-        transaction_cls: type,
-        activity_cls: type,
-        schema_name: str,
+        app: Flask,
+        db: SQLAlchemy,
+        base: type[orm.DeclarativeBase],
+        transaction_cls: t.Any,
+        activity_cls: t.Any,
+        schema_name: str | None,
+        metadata_schema: str | None,
+        resolved_default_schema: str | None,
+        default_schema_resolved: bool,
         actor_cls: type | None,
         kwargs: dict[str, t.Any],
     ) -> None:
         self.audit = audit
+        self._app_ref: ref[Flask] = ref(app)
+        self._db_ref: ref[SQLAlchemy] = ref(db)
+        self.base = base
         self.transaction_cls = transaction_cls
         self.activity_cls = activity_cls
         self.schema_name = schema_name
+        self.metadata_schema = metadata_schema
+        self.resolved_default_schema = resolved_default_schema
+        self.default_schema_resolved = default_schema_resolved
         self.actor_cls = actor_cls
         self.kwargs = kwargs
+        self.pg_audit_classes: set[type[Audit]] = set()
+        self.pg_audit_entities: OrderedSet[ReplaceableEntity] = OrderedSet()
         self.listeners_attached = False
         self.entities_initialized = False
         self.entities_key: tuple[str, str] | None = None
         self.entities_owner: PostgreSQLAudit | None = None
+        self.entities_schema: str | None = None
+        self.entities_default_schema: str | None = None
+
+    @property
+    def app(self) -> Flask | None:
+        return self._app_ref()
+
+    @app.setter
+    def app(self, value: Flask) -> None:
+        self._app_ref = ref(value)
+
+    @property
+    def db(self) -> SQLAlchemy | None:
+        return self._db_ref()
 
 
 _database_states: WeakKeyDictionary[SQLAlchemy, _DatabaseState] = WeakKeyDictionary()
@@ -1584,6 +1623,18 @@ def _audit_of(session: orm.Session) -> "PostgreSQLAudit | None":
     db = getattr(session, "_db", None)
     state = _database_states.get(db) if isinstance(db, SQLAlchemy) else None
     return None if state is None else state.audit
+
+
+def _db_owns_engine(db: SQLAlchemy | None, engine: sa.Engine) -> bool:
+    if db is None:
+        return False
+    app_engines = getattr(db, "_app_engines", None)
+    if not isinstance(app_engines, Mapping):
+        return False
+    return any(
+        isinstance(engines, Mapping) and engine in engines.values()
+        for engines in app_engines.values()
+    )
 
 
 class PostgreSQLAudit:
@@ -1657,9 +1708,19 @@ class PostgreSQLAudit:
         self.get_client_addr = client_address_getter
 
         self.options = kw
-        self._app: Flask | None = None
-        self._db: SQLAlchemy | None = None
+        self._app_ref: ref[Flask] | None = None
+        self._db_ref: ref[SQLAlchemy] | None = None
         self._resolved_default_schema: str | None = None
+        self._metadata_states: WeakKeyDictionary[sa.MetaData, ref[_DatabaseState]] = (
+            WeakKeyDictionary()
+        )
+        self._registry_states: WeakKeyDictionary[orm.registry, ref[_DatabaseState]] = (
+            WeakKeyDictionary()
+        )
+        self._app_states: WeakKeyDictionary[Flask, ref[_DatabaseState]] = (
+            WeakKeyDictionary()
+        )
+        self._initializing_state: _DatabaseState | None = None
         self._verified_engines: WeakSet[sa.Engine] = WeakSet()
         # Open database transactions in which auditing was disabled at some point.
         self._disabled_transactions: WeakSet[sa.Transaction] = WeakSet()
@@ -1749,6 +1810,244 @@ class PostgreSQLAudit:
             )
         return schema, version
 
+    @property
+    def _app(self) -> Flask | None:
+        return None if self._app_ref is None else self._app_ref()
+
+    @_app.setter
+    def _app(self, value: Flask | None) -> None:
+        self._app_ref = None if value is None else ref(value)
+
+    @property
+    def _db(self) -> SQLAlchemy | None:
+        return None if self._db_ref is None else self._db_ref()
+
+    @_db.setter
+    def _db(self, value: SQLAlchemy | None) -> None:
+        self._db_ref = None if value is None else ref(value)
+
+    def _own_states(self) -> list[_DatabaseState]:
+        return [state for state in _database_states.values() if state.audit is self]
+
+    def _active_state(self) -> _DatabaseState | None:
+        if self._initializing_state is not None:
+            return self._initializing_state
+        if has_app_context():
+            getter = getattr(current_app, "_get_current_object", None)
+            try:
+                app_obj = getter() if callable(getter) else None
+            except RuntimeError:
+                app_obj = None
+            if isinstance(app_obj, Flask):
+                state_ref = self._app_states.get(app_obj)
+                state = state_ref() if state_ref is not None else None
+                if state is not None and state.audit is self:
+                    return state
+        if self._db is not None:
+            state = _database_states.get(self._db)
+            if state is not None and state.audit is self:
+                return state
+        return None
+
+    def _state_for_registry(
+        self, registry: orm.registry | None
+    ) -> _DatabaseState | None:
+        if registry is None:
+            return None
+        state_ref = self._registry_states.get(registry)
+        state = state_ref() if state_ref is not None else None
+        if state is not None and state.audit is self:
+            return state
+        return None
+
+    def _state_for_metadata(
+        self, metadata: sa.MetaData | None
+    ) -> _DatabaseState | None:
+        if metadata is not None:
+            state_ref = self._metadata_states.get(metadata)
+            state = state_ref() if state_ref is not None else None
+            if state is not None and state.audit is self:
+                return state
+            matches = [
+                candidate
+                for candidate in self._own_states()
+                if candidate.activity_cls.__table__.key in metadata.tables
+                and candidate.transaction_cls.__table__.key in metadata.tables
+            ]
+            if len(matches) == 1:
+                return matches[0]
+        own = self._own_states()
+        if len(own) == 1:
+            return own[0]
+        return self._active_state()
+
+    def _state_for_session(
+        self,
+        session: orm.Session | None,
+        connection: sa.Connection | None = None,
+    ) -> _DatabaseState | None:
+        if session is not None:
+            db = getattr(session, "_db", None)
+            if isinstance(db, SQLAlchemy):
+                state = _database_states.get(db)
+                if state is not None and state.audit is self:
+                    return state
+        own = self._own_states()
+        if len(own) <= 1:
+            return own[0] if own else self._active_state()
+        if connection is not None:
+            engine = connection.engine
+            for candidate in own:
+                if _db_owns_engine(candidate.db, engine):
+                    return candidate
+        if session is not None:
+            for candidate in own:
+                try:
+                    bind = session.get_bind(mapper=candidate.transaction_cls.__mapper__)
+                except UnboundExecutionError:
+                    continue
+                if connection is None or bind.engine is connection.engine:
+                    return candidate
+        return self._active_state()
+
+    def _probe_connection(
+        self,
+        connection: sa.Connection,
+        *,
+        has_override: bool = False,
+        check_version: bool = True,
+    ) -> tuple[str | None, t.Any]:
+        version: t.Any = None
+        if check_version:
+            version = connection.scalar(
+                sa.text("SHOW server_version_num"), execution_options=_NOT_STREAMED
+            )
+            if isinstance(version, (int, str)) and not isinstance(version, bool):
+                self._validate_server_version(version)
+            else:
+                version = None
+        schema = connection.scalar(
+            sa.text("SELECT current_schema()"), execution_options=_NOT_STREAMED
+        )
+        if isinstance(schema, str) and schema:
+            if '"' in schema or "\\" in schema:
+                if not has_override:
+                    logger.warning(
+                        "current_schema() returned unsupported schema %r containing "
+                        "double quotes or backslashes; falling back to public",
+                        schema,
+                    )
+                schema = None
+        elif not has_override and not isinstance(schema, bool):
+            logger.warning(
+                "current_schema() returned no schema; falling back to public. "
+                "Pass default_schema= explicitly if the default schema is not public"
+            )
+            schema = None
+        else:
+            schema = None
+        return schema, version
+
+    def _validate_default_schema_alignment(
+        self,
+        connection: sa.Connection,
+        state: _DatabaseState | None = None,
+    ) -> None:
+        if self.schema_name is not None or self._default_schema_override is None:
+            return
+        if state is not None and state.metadata_schema is not None:
+            return
+        current_schema = connection.scalar(
+            sa.text("SELECT current_schema()"), execution_options=_NOT_STREAMED
+        )
+        if not isinstance(current_schema, str) or not current_schema:
+            return
+        if current_schema == self._default_schema_override:
+            return
+        exists = connection.scalar(
+            sa.text(
+                "SELECT TRUE FROM pg_catalog.pg_class AS c "
+                "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = :schema AND c.relname = 'pga_activity' "
+                "AND c.relkind IN ('r', 'p')"
+            ),
+            {"schema": self._default_schema_override},
+            execution_options=_NOT_STREAMED,
+        )
+        if not exists:
+            raise ImproperlyConfigured(
+                f"default_schema={self._default_schema_override!r} does not match "
+                f"the connection's current_schema() {current_schema!r}, and "
+                f"pga_activity does not exist in {self._default_schema_override!r}. "
+                "When schema_name is not set, audit tables are created in "
+                "current_schema(), which would split them from the audit functions. "
+                "Unset default_schema to use current_schema(), or set schema_name "
+                "to a dedicated schema outside search_path."
+            )
+
+    def _sync_state_schema(
+        self,
+        state: _DatabaseState,
+        *,
+        audit_schema: str,
+        default_schema: str,
+    ) -> None:
+        inject_model_metadata(state.pg_audit_classes, schema=audit_schema)
+        if state.entities_initialized and (
+            state.entities_schema != audit_schema
+            or state.entities_default_schema != default_schema
+        ):
+            unregister_entities(state.pg_audit_entities)
+            state.pg_audit_entities = OrderedSet()
+            prev = self._initializing_state
+            self._initializing_state = state
+            try:
+                setup_db(self, state=state)
+            finally:
+                self._initializing_state = prev
+            state.entities_schema = audit_schema
+            state.entities_default_schema = default_schema
+            state.entities_key = (audit_schema, repr(sorted(self.options.items())))
+            if state is self._active_state():
+                self.pg_audit_entities = state.pg_audit_entities
+
+    def _apply_resolved_default_schema(
+        self, state: _DatabaseState | None, schema: str
+    ) -> None:
+        if state is not None:
+            state.resolved_default_schema = schema
+            state.default_schema_resolved = True
+            if self.schema_name is None and state.metadata_schema is None:
+                state.schema_name = schema
+            audit_schema = self.schema_name or state.metadata_schema or schema
+            self._sync_state_schema(
+                state, audit_schema=audit_schema, default_schema=schema
+            )
+        if state is None or state is self._active_state():
+            self._resolved_default_schema = schema
+
+    def _ensure_state_resolved_on_connection(
+        self,
+        connection: sa.Connection,
+        state: _DatabaseState | None = None,
+    ) -> None:
+        if not isinstance(connection, sa.Connection):
+            return
+        if state is None:
+            state = self._active_state()
+        self._validate_default_schema_alignment(connection, state=state)
+        if self._default_schema_override is not None:
+            return
+        if state is not None and state.default_schema_resolved:
+            return
+        schema, _ = self._probe_connection(
+            connection,
+            has_override=False,
+            check_version=not _is_alembic_context_active(),
+        )
+        if schema is not None:
+            self._apply_resolved_default_schema(state, schema)
+
     def _fetch_default_schema(self, app: Flask, db: SQLAlchemy) -> str | None:
         schema, version = self._probe_database(app, db)
         if version is not None:
@@ -1756,16 +2055,26 @@ class PostgreSQLAudit:
         return schema
 
     def _transaction_bind(
-        self, session: orm.Session
+        self, session: orm.Session, state: _DatabaseState | None = None
     ) -> sa.Connection | sa.Engine | None:
+        if state is None:
+            state = self._state_for_session(session)
+        transaction_cls = (
+            state.transaction_cls if state is not None else self.Transaction
+        )
         try:
             # get_bind() overrides expect a mapper, not a class.
-            return session.get_bind(mapper=self.Transaction.__mapper__)
+            return session.get_bind(mapper=transaction_cls.__mapper__)
         except UnboundExecutionError:
             return None
 
-    def _fetch_transaction_column_type(self, connection: sa.Connection) -> str | None:
-        table = self.Transaction.__table__
+    def _fetch_transaction_column_type(
+        self, connection: sa.Connection, state: _DatabaseState | None = None
+    ) -> str | None:
+        transaction_cls = (
+            state.transaction_cls if state is not None else self.Transaction
+        )
+        table = transaction_cls.__table__
         return connection.execute(
             sa.text(
                 """
@@ -1795,12 +2104,23 @@ class PostgreSQLAudit:
         *,
         session: orm.Session | None = None,
         sql: str | None = None,
+        state: _DatabaseState | None = None,
     ) -> bool:
         """Return whether a write on a connection can record its transaction.
 
         If the column has the old type, this only fails for statements that name an
         audited table, or if ``sql`` is not given.
         """
+        if state is None:
+            state = self._state_for_session(session, connection)
+        transaction_cls = (
+            state.transaction_cls if state is not None else self.Transaction
+        )
+        audit_classes = (
+            state.pg_audit_classes
+            if state is not None
+            else getattr(self, "pg_audit_classes", ())
+        )
         engine = connection.engine
         # A migration can create, alter or drop the table between two writes, so the
         # result of an earlier transaction says nothing about the next one.
@@ -1815,7 +2135,8 @@ class PostgreSQLAudit:
                     sa.text("SHOW server_version_num"), execution_options=_NOT_STREAMED
                 ).scalar()
                 self._validate_server_version(raw_version)
-            type_name = self._fetch_transaction_column_type(connection)
+                self._validate_default_schema_alignment(connection, state=state)
+            type_name = self._fetch_transaction_column_type(connection, state=state)
             if current is not None:
                 current.column_type = type_name
                 current.is_checked = True
@@ -1823,10 +2144,14 @@ class PostgreSQLAudit:
             # Revisions older than the audit tables, or than their xid8 columns, are
             # expected here. They cannot record an actor, but must not fail.
             return type_name == "xid8"
-        relname = _qualified_table_name(self.Transaction.__table__)
+        relname = _qualified_table_name(transaction_cls.__table__)
         if type_name is None:
             # Other databases of the session do not need the table.
-            bind = None if session is None else self._transaction_bind(session)
+            bind = (
+                None
+                if session is None
+                else self._transaction_bind(session, state=state)
+            )
             if (
                 engine not in self._warned_missing_engines
                 and bind is not None
@@ -1842,7 +2167,7 @@ class PostgreSQLAudit:
         if type_name != "xid8":
             if sql is None or any(
                 table.name in sql
-                for cls in self.pg_audit_classes
+                for cls in audit_classes
                 for table in sa.inspect(cls).tables
             ):
                 raise ImproperlyConfigured(
@@ -1865,27 +2190,79 @@ class PostgreSQLAudit:
         self._verified_engines.add(engine)
         return True
 
-    def _resolve_default_schema(self) -> str:
+    def _resolve_default_schema_for_state(
+        self,
+        state: _DatabaseState | None = None,
+        *,
+        probe: bool = True,
+    ) -> str:
+        if state is None:
+            state = self._active_state()
+        if self._default_schema_override is not None:
+            return self._default_schema_override
+        if state is not None:
+            if (
+                state.default_schema_resolved
+                and state.resolved_default_schema is not None
+            ):
+                return state.resolved_default_schema
+            if not probe:
+                return state.resolved_default_schema or "public"
+            state_app, state_db = state.app, state.db
+            if state_app is None or state_db is None:
+                return "public"
+            schema = self._fetch_default_schema(state_app, state_db)
+            if schema is not None:
+                self._apply_resolved_default_schema(state, schema)
+                return schema
+            return "public"
         if self._resolved_default_schema is not None:
             return self._resolved_default_schema
-        if self._default_schema_override is not None:
-            self._resolved_default_schema = self._default_schema_override
-            return self._resolved_default_schema
-        if self._app is not None and self._db is not None:
+        if probe and self._app is not None and self._db is not None:
             schema = self._fetch_default_schema(self._app, self._db)
-            self._resolved_default_schema = schema or "public"
-            return self._resolved_default_schema
+            if schema is not None:
+                self._resolved_default_schema = schema
+                return schema
         return "public"
 
-    def _audit_schema_name(self) -> str:
-        return self.schema_name or self._resolve_default_schema()
+    def _resolve_default_schema(self) -> str:
+        return self._resolve_default_schema_for_state(self._active_state(), probe=True)
 
-    def _resolve_table_schema(self, table: sa.Table) -> str:
-        return table.schema or self._resolve_default_schema()
+    def _audit_schema_name(
+        self,
+        *,
+        state: _DatabaseState | None = None,
+        probe: bool = True,
+    ) -> str:
+        resolved_state = state if state is not None else self._active_state()
+        if self.schema_name is not None:
+            return self.schema_name
+        if resolved_state is not None and resolved_state.metadata_schema is not None:
+            return resolved_state.metadata_schema
+        if state is None and probe:
+            return self._resolve_default_schema()
+        return self._resolve_default_schema_for_state(resolved_state, probe=probe)
 
-    @property
-    def context(self):
-        schema_name = self._audit_schema_name()
+    def _resolve_table_schema(
+        self,
+        table: sa.Table,
+        *,
+        state: _DatabaseState | None = None,
+        probe: bool = True,
+    ) -> str:
+        if table.schema:
+            return table.schema
+        if state is None and probe:
+            return self._resolve_default_schema()
+        return self._resolve_default_schema_for_state(state, probe=probe)
+
+    def _context_for_state(
+        self,
+        state: _DatabaseState | None = None,
+        *,
+        probe: bool = True,
+    ) -> dict[str, t.Any]:
+        schema_name = self._audit_schema_name(state=state, probe=probe)
         schema_prefix = f"{quote_identifier(schema_name, schema=True)}."
         ctx = {
             "schema_name": schema_name,
@@ -1895,6 +2272,10 @@ class PostgreSQLAudit:
         if self.options.get("jsonb_subtract_verbose"):
             ctx["jsonb_subtract_join_type"] = "FULL"
         return ctx
+
+    @property
+    def context(self):
+        return self._context_for_state(self._active_state())
 
     @property
     def func(self) -> "_FunctionGenerator":
@@ -2355,8 +2736,20 @@ class PostgreSQLAudit:
         """Return whether a statement only changes the audit tables themselves."""
         compiled = getattr(context, "compiled", None)
         table = getattr(getattr(compiled, "statement", None), "table", None)
+        if table is None:
+            return False
+        own = self._own_states()
+        if own:
+            return any(
+                table == audit_table
+                for state in own
+                for audit_table in (
+                    state.transaction_cls.__table__,
+                    state.activity_cls.__table__,
+                )
+            )
         # Equal, because a table of an ORM statement can be a copy with annotations.
-        return table is not None and any(
+        return any(
             table == audit_table
             for audit_table in (self.Transaction.__table__, self.Activity.__table__)
         )
@@ -2387,8 +2780,9 @@ class PostgreSQLAudit:
             and owner._finds_its_tables(connection, transaction, session, statement)
         ):
             return None
+        state = self._state_for_session(session, connection)
         if not self._check_transaction_table(
-            connection, current, session=session, sql=statement
+            connection, current, session=session, sql=statement, state=state
         ):
             return None
         if (
@@ -2399,11 +2793,11 @@ class PostgreSQLAudit:
         values = self._session_values(session)
         if values == current.sent:
             return values
-        if self._set_context(connection, values):
+        if self._set_context(connection, values, state=state):
             return values
         if is_dml or _is_dml_text(statement):
             # The trigger function from before 1.4.0 does not know the settings.
-            self._write_transaction(connection, values)
+            self._write_transaction(connection, values, state=state)
             return values
         return None
 
@@ -2451,13 +2845,22 @@ class PostgreSQLAudit:
             "actor_id": None if actor_id == "" else actor_id,
         }
 
-    def _set_context(self, connection: sa.Connection, values: dict[str, t.Any]) -> bool:
+    def _set_context(
+        self,
+        connection: sa.Connection,
+        values: dict[str, t.Any],
+        *,
+        state: _DatabaseState | None = None,
+    ) -> bool:
         """Send the actor, and return whether the trigger function can use it.
 
         PostgreSQL discards the settings at the end of the transaction, and restores
         the previous ones when a savepoint is rolled back.
         """
-        key = (self.Transaction.__table__, values["actor_id"] is None)
+        transaction_cls = (
+            state.transaction_cls if state is not None else self.Transaction
+        )
+        key = (transaction_cls.__table__, values["actor_id"] is None)
         statement = self._context_statements.get(key)
         if statement is None:
             statement = self._context_statements[key] = self._context_statement(*key)
@@ -2484,14 +2887,15 @@ class PostgreSQLAudit:
             # For example after a logout: keep the previous actor.
             known = sa.func.current_setting("flask_pga.actor_id", True)
             settings = sa.case((sa.func.coalesce(known, "") == "", settings))
-        return sa.select(self._has_source_column(), settings)
+        return sa.select(self._has_source_column(table), settings)
 
-    def _has_source_column(self) -> sa.ColumnElement[bool]:
+    def _has_source_column(self, table: t.Any | None = None) -> sa.ColumnElement[bool]:
         """Return whether the migration to 1.4.0 has run.
 
         It adds the column together with the trigger function that uses the settings.
         """
-        table = self.Transaction.__table__
+        if table is None:
+            table = self.Transaction.__table__
         pg_class = sa.table(
             "pg_class",
             *map(sa.column, ("oid", "relname", "relnamespace")),
@@ -2533,7 +2937,8 @@ class PostgreSQLAudit:
         write would fail as well.
         """
         session = _resolve_session(session)
-        bind = self._transaction_bind(session)
+        state = self._state_for_session(session)
+        bind = self._transaction_bind(session, state=state)
         if (
             bind is None
             or bind.dialect.name != "postgresql"
@@ -2551,10 +2956,14 @@ class PostgreSQLAudit:
         current = self._session_transaction(transaction)
         current.is_sending = True
         try:
-            if self._check_transaction_table(connection, current, session=session):
+            if self._check_transaction_table(
+                connection, current, session=session, state=state
+            ):
                 values = self._session_values(session)
-                has_source = self._set_context(connection, values)
-                self._write_transaction(connection, values, has_source=has_source)
+                has_source = self._set_context(connection, values, state=state)
+                self._write_transaction(
+                    connection, values, has_source=has_source, state=state
+                )
                 current.sent = values
         finally:
             current.is_sending = False
@@ -2565,9 +2974,13 @@ class PostgreSQLAudit:
         values: dict[str, t.Any],
         *,
         has_source: bool = False,
+        state: _DatabaseState | None = None,
     ) -> None:
         """Write the row of the current transaction, unless the newest one fits."""
-        table = self.Transaction.__table__
+        transaction_cls = (
+            state.transaction_cls if state is not None else self.Transaction
+        )
+        table = transaction_cls.__table__
 
         def setting(name: str) -> sa.ColumnElement[str]:
             value = sa.func.current_setting(f"flask_pga.{name}", True, type_=sa.Text)
@@ -2718,31 +3131,46 @@ class PostgreSQLAudit:
                 del _transaction_owners[transaction]
 
     def register_triggers(self):
-        register_triggers(self)
+        register_triggers(self, state=self._active_state())
 
     def setup_db(self):
-        setup_db(self)
+        setup_db(self, state=self._active_state())
 
     def init_app(self, app: Flask, db: SQLAlchemy, **kwargs):
         base: type[orm.DeclarativeBase] = db.Model  # type: ignore
-        if self._resolved_default_schema is not None:
-            default_schema = self._resolved_default_schema
-        else:
-            probed_schema, version = self._probe_database(
-                app, db, has_override=self._default_schema_override is not None
+        metadata_schema = getattr(getattr(base, "metadata", None), "schema", None)
+        if (
+            self.schema_name is None
+            and metadata_schema is not None
+            and ('"' in metadata_schema or "\\" in metadata_schema)
+        ):
+            raise ValueError(
+                "MetaData.schema cannot contain embedded double quotes or backslashes "
+                "because alembic_utils cannot safely represent them"
             )
-            if version is not None:
-                self._validate_server_version(version)
-            default_schema = self._default_schema_override or probed_schema
-        requested_schema = self.schema_name or default_schema or "public"
 
+        explicit_schema = (
+            self.schema_name or metadata_schema or self._default_schema_override
+        )
         state = _database_states.get(db)
         requested_actor = self._resolve_actor_cls(base)
         if state is not None:
-            if requested_schema != state.schema_name:
+            existing_schema = (
+                state.schema_name or state.resolved_default_schema or "public"
+            )
+            requested_schema = (
+                explicit_schema
+                or (
+                    state.resolved_default_schema
+                    if state.default_schema_resolved
+                    else None
+                )
+                or "public"
+            )
+            if requested_schema != existing_schema:
                 raise ImproperlyConfigured(
                     f"PostgreSQLAudit is already initialized on this database "
-                    f"for schema {state.schema_name!r}; cannot initialize it "
+                    f"for schema {existing_schema!r}; cannot initialize it "
                     f"for schema {requested_schema!r}. Create a separate "
                     "SQLAlchemy instance or migrate the audit tables instead."
                 )
@@ -2757,10 +3185,6 @@ class PostgreSQLAudit:
                     "with different init_app() keyword arguments."
                 )
 
-        self.Base = base
-        self._app = app
-        self._db = db
-        self._resolved_default_schema = default_schema or "public"
         if state is not None:
             if state.audit is not self:
                 old_audit = state.audit
@@ -2775,55 +3199,87 @@ class PostgreSQLAudit:
                         old_audit.remove_listeners()
                     state.listeners_attached = False
                 state.audit = self
-            self.Transaction = state.transaction_cls
-            self.Activity = state.activity_cls
+            state.app = app
+            transaction_cls = state.transaction_cls
+            activity_cls = state.activity_cls
         else:
-            self.Transaction = transaction_model_factory(
-                self.Base,
+            transaction_cls = transaction_model_factory(
+                base,
                 actor_cls=requested_actor,
                 schema_name=self.schema_name,
                 **kwargs,
             )
 
-            self.Activity = activity_model_factory(
-                self.Base,
-                transaction_cls=self.Transaction,
+            activity_cls = activity_model_factory(
+                base,
+                transaction_cls=transaction_cls,
                 schema_name=self.schema_name,
                 **kwargs,
             )
             state = _DatabaseState(
                 audit=self,
-                transaction_cls=self.Transaction,
-                activity_cls=self.Activity,
-                schema_name=requested_schema,
+                app=app,
+                db=db,
+                base=base,
+                transaction_cls=transaction_cls,
+                activity_cls=activity_cls,
+                schema_name=explicit_schema,
+                metadata_schema=metadata_schema,
+                resolved_default_schema=self._default_schema_override,
+                default_schema_resolved=self._default_schema_override is not None,
                 actor_cls=requested_actor,
                 kwargs=dict(kwargs),
             )
             _database_states[db] = state
 
-        self.pg_audit_classes = get_audit_models(self.Base.registry)
-        _registry_audits[self.Base.registry] = self
-        inject_model_metadata(self.pg_audit_classes, schema=self._audit_schema_name())
+        self.Base = base
+        self._app = app
+        self._db = db
+        self.Transaction = transaction_cls
+        self.Activity = activity_cls
+        if state.default_schema_resolved:
+            self._resolved_default_schema = state.resolved_default_schema
+
+        self._metadata_states[base.metadata] = ref(state)
+        self._registry_states[base.registry] = ref(state)
+        self._app_states[app] = ref(state)
+
+        state.pg_audit_classes = get_audit_models(base.registry)
+        self.pg_audit_classes = state.pg_audit_classes
+        _registry_audits[base.registry] = self
+
+        initial_schema = state.schema_name or state.resolved_default_schema or "public"
+        inject_model_metadata(state.pg_audit_classes, schema=initial_schema)
         for mapper in sorted(
-            _registry_mappers(self.Base.registry),
+            _registry_mappers(base.registry),
             key=lambda m: len(list(m.iterate_to_root())),
         ):
             if mapper.configured:
                 _configure_audit_mapper(mapper, mapper.class_)
 
-        entity_key = (requested_schema, repr(sorted(self.options.items())))
+        entity_key = (initial_schema, repr(sorted(self.options.items())))
         if (
             not state.entities_initialized
             or state.entities_key != entity_key
             or state.entities_owner is not self
         ):
             if state.entities_initialized and state.entities_owner is not None:
-                unregister_entities(state.entities_owner.pg_audit_entities)
-            self.pg_audit_entities = OrderedSet()
-            self.setup_db()
+                unregister_entities(state.pg_audit_entities)
+            state.pg_audit_entities = OrderedSet()
+            self.pg_audit_entities = state.pg_audit_entities
+            prev_init_state = self._initializing_state
+            self._initializing_state = state
+            try:
+                self.setup_db()
+            finally:
+                self._initializing_state = prev_init_state
             state.entities_initialized = True
             state.entities_key = entity_key
             state.entities_owner = self
+            state.entities_schema = initial_schema
+            state.entities_default_schema = state.resolved_default_schema or "public"
+        else:
+            self.pg_audit_entities = state.pg_audit_entities
 
         if not state.listeners_attached:
             self.attach_listeners()
@@ -2832,33 +3288,25 @@ class PostgreSQLAudit:
         app.extensions["postgresql-audit"] = self
 
     def _register_late_model(
-        self, class_: type[Audit], mapper: orm.Mapper[t.Any] | None = None
+        self,
+        class_: type[Audit],
+        mapper: orm.Mapper[t.Any] | None = None,
+        *,
+        state: _DatabaseState | None = None,
     ) -> None:
-        self.pg_audit_classes.add(class_)
+        if state is None:
+            registry = getattr(class_, "registry", None)
+            state = self._state_for_registry(registry) or self._active_state()
+        if state is not None:
+            state.pg_audit_classes.add(class_)
+        else:
+            self.pg_audit_classes.add(class_)
         _validate_audit_args(class_, mapper, check_columns=False)
-        register_model_triggers(self, class_, mapper, validate_columns=False)
-
-    def fetch_activity(self, obj: type[Audit] | Audit | t.Sequence[Audit]):
-        stmt = (
-            sa.select(
-                self.Activity.id,
-                self.Activity.verb,
-                self.Activity.table_name,
-                self.Activity.issued_at.label("activity_timestamp"),
-                self.Transaction.issued_at.label("transaction_timestamp"),
-                self.Transaction.client_addr.label("transaction_addr"),
-                self.Transaction.actor_id.label("transaction_actor"),
-                self.Activity.old_data,
-                self.Activity.changed_data,
-                self.Activity.schema_name,
-                self.Activity.row_key,
-                self.Activity.transaction_id,
-            )
-            .select_from(self.Activity)
-            .outerjoin(self.Transaction)
-            .order_by(self.Activity.id.desc())
+        register_model_triggers(
+            self, class_, mapper, validate_columns=False, state=state
         )
 
+    def fetch_activity(self, obj: type[Audit] | Audit | t.Sequence[Audit]):
         def invalid_input(value: object) -> t.NoReturn:
             raise TypeError(
                 "fetch_activity() expects an Audit model class, an Audit instance, "
@@ -2866,14 +3314,42 @@ class PostgreSQLAudit:
                 f"{type(value).__name__}"
             )
 
+        def _build_stmt(state: _DatabaseState | None):
+            activity_cls = state.activity_cls if state is not None else self.Activity
+            transaction_cls = (
+                state.transaction_cls if state is not None else self.Transaction
+            )
+            return (
+                sa.select(
+                    activity_cls.id,
+                    activity_cls.verb,
+                    activity_cls.table_name,
+                    activity_cls.issued_at.label("activity_timestamp"),
+                    transaction_cls.issued_at.label("transaction_timestamp"),
+                    transaction_cls.client_addr.label("transaction_addr"),
+                    transaction_cls.actor_id.label("transaction_actor"),
+                    activity_cls.old_data,
+                    activity_cls.changed_data,
+                    activity_cls.schema_name,
+                    activity_cls.row_key,
+                    activity_cls.transaction_id,
+                )
+                .select_from(activity_cls)
+                .outerjoin(transaction_cls)
+                .order_by(activity_cls.id.desc())
+            ), activity_cls
+
         if inspect.isclass(obj):
             if not issubclass(obj, Audit) or not hasattr(obj, "__table__"):
                 invalid_input(obj)
             mapper = sa.inspect(obj)
+            state = self._state_for_registry(mapper.class_manager.registry)
+            stmt, activity_cls = _build_stmt(state)
             class_conditions = [
                 sa.and_(
-                    self.Activity.table_name == table.name,
-                    self.Activity.schema_name == self._resolve_table_schema(table),
+                    activity_cls.table_name == table.name,
+                    activity_cls.schema_name
+                    == self._resolve_table_schema(table, state=state),
                 )
                 for table in (
                     t.cast(sa.Table, chain_mapper.local_table)
@@ -2905,9 +3381,21 @@ class PostgreSQLAudit:
             objects_by_class: dict[type[Audit], list[Audit]] = {}
             for o in objects:
                 objects_by_class.setdefault(o.__class__, []).append(o)
+            first_state: _DatabaseState | None = None
+            for class_ in objects_by_class:
+                first_state = self._state_for_registry(
+                    sa.inspect(class_).class_manager.registry
+                )
+                if first_state is not None:
+                    break
+            stmt, activity_cls = _build_stmt(first_state)
             conditions = []
             for class_, objs in objects_by_class.items():
                 mapper = sa.inspect(class_)
+                cls_state = (
+                    self._state_for_registry(mapper.class_manager.registry)
+                    or first_state
+                )
                 identities = []
                 for o in objs:
                     identity = sa.inspect(o).identity
@@ -2919,11 +3407,11 @@ class PostgreSQLAudit:
                     table = t.cast(sa.Table, chain_mapper.local_table)
                     conditions.append(
                         sa.and_(
-                            self.Activity.table_name == table.name,
-                            self.Activity.schema_name
-                            == self._resolve_table_schema(table),
+                            activity_cls.table_name == table.name,
+                            activity_cls.schema_name
+                            == self._resolve_table_schema(table, state=cls_state),
                             _has_row_key(
-                                self.Activity.row_key, chain_mapper, identities
+                                activity_cls.row_key, chain_mapper, identities
                             ),
                         )
                     )
