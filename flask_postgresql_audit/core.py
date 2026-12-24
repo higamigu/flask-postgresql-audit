@@ -1859,26 +1859,24 @@ class PostgreSQLAudit:
                             creator, _dispatch=t.cast(t.Any, engine.pool.dispatch)
                         )
                         probe_engine = sa.Engine(probe_pool, engine.dialect, engine.url)
-                        t.cast(t.Any, probe_engine.dispatch)._update(
-                            engine.dispatch, only_propagate=False
-                        )
+                        probe_engine.dispatch = t.cast(t.Any, engine.dispatch)
                         probe_engine._has_events = engine._has_events
+                        probe_engine._execution_options = engine._execution_options
                     else:
                         probe_engine = sa.create_engine(
                             engine.url, poolclass=sa.pool.NullPool
                         )
-                    try:
-                        with probe_engine.connect() as connection:
-                            version = connection.scalar(
-                                sa.text("SHOW server_version_num"),
-                                execution_options=_NOT_STREAMED,
-                            )
-                            schema = connection.scalar(
-                                sa.text("SELECT current_schema()"),
-                                execution_options=_NOT_STREAMED,
-                            )
-                    finally:
-                        probe_engine.dispose()
+                    # NullPool closes the connection on exit; do not call dispose(),
+                    # which would fire the application's engine_disposed listeners.
+                    with probe_engine.connect() as connection:
+                        version = connection.scalar(
+                            sa.text("SHOW server_version_num"),
+                            execution_options=_NOT_STREAMED,
+                        )
+                        schema = connection.scalar(
+                            sa.text("SELECT current_schema()"),
+                            execution_options=_NOT_STREAMED,
+                        )
                 else:
                     with engine.connect() as connection:
                         version = connection.scalar(
@@ -2166,14 +2164,21 @@ class PostgreSQLAudit:
             with state.schema_lock:
                 if state.default_schema_resolved:
                     return
+                prev_resolved = state.resolved_default_schema
+                prev_schema = state.schema_name
                 state.resolved_default_schema = schema
-                state.default_schema_resolved = True
                 if self.schema_name is None and state.metadata_schema is None:
                     state.schema_name = schema
                 audit_schema = self.schema_name or state.metadata_schema or schema
-                self._sync_state_schema(
-                    state, audit_schema=audit_schema, default_schema=schema
-                )
+                try:
+                    self._sync_state_schema(
+                        state, audit_schema=audit_schema, default_schema=schema
+                    )
+                except Exception:
+                    state.resolved_default_schema = prev_resolved
+                    state.schema_name = prev_schema
+                    raise
+                state.default_schema_resolved = True
         if state is None or state is self._active_state():
             self._resolved_default_schema = schema
 
