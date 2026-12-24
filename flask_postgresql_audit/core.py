@@ -1647,20 +1647,25 @@ def _db_owns_engine(db: SQLAlchemy | None, engine: sa.Engine) -> bool:
     )
 
 
-def _pool_is_exhausted(pool: t.Any) -> bool:
-    size_fn = getattr(pool, "size", None)
-    checkedout_fn = getattr(pool, "checkedout", None)
-    if not callable(size_fn) or not callable(checkedout_fn):
+def _is_audit_engine(state: _DatabaseState, engine: sa.Engine) -> bool:
+    base, db = state.base, state.db
+    if base is None or db is None:
         return False
-    max_overflow = getattr(pool, "_max_overflow", -1)
-    if not isinstance(max_overflow, int) or max_overflow < 0:
+    app_engines = getattr(db, "_app_engines", None)
+    if not isinstance(app_engines, Mapping):
         return False
-    size = size_fn()
-    checkedout = checkedout_fn()
-    return (
-        isinstance(size, int)
-        and isinstance(checkedout, int)
-        and checkedout >= size + max_overflow
+    key = base.metadata.info.get("bind_key")
+    target_pool = getattr(engine, "pool", None)
+    return any(
+        isinstance(engines, Mapping)
+        and (
+            (audit_eng := engines.get(key)) is engine
+            or (
+                target_pool is not None
+                and getattr(audit_eng, "pool", None) is target_pool
+            )
+        )
+        for engines in app_engines.values()
     )
 
 
@@ -1845,7 +1850,7 @@ class PostgreSQLAudit:
         try:
             with app.app_context():
                 engine = db.engine
-                if isinstance(engine, sa.Engine) and _pool_is_exhausted(engine.pool):
+                if isinstance(engine, sa.Engine):
                     creator = getattr(engine.pool, "_creator", None)
                     if callable(creator):
                         probe_pool = sa.pool.NullPool(
@@ -1878,8 +1883,6 @@ class PostgreSQLAudit:
                             sa.text("SELECT current_schema()"),
                             execution_options=_NOT_STREAMED,
                         )
-                        # Do not return a probed connection to the pool;
-                        # it could be inherited across fork by a preloaded worker.
                         connection.detach()
         except (SQLAlchemyError, OSError, RuntimeError) as exc:
             if has_override:
@@ -2143,12 +2146,7 @@ class PostgreSQLAudit:
         ):
             unregister_entities(state.pg_audit_entities)
             state.pg_audit_entities = OrderedSet()
-            prev = self._initializing_state
-            self._initializing_state = state
-            try:
-                setup_db(self, state=state)
-            finally:
-                self._initializing_state = prev
+            setup_db(self, state=state)
             state.entities_schema = audit_schema
             state.entities_default_schema = default_schema
             state.entities_key = (audit_schema, repr(sorted(self.options.items())))
@@ -2297,9 +2295,7 @@ class PostgreSQLAudit:
                     and getattr(bind.engine, "pool", bind.engine)
                     is getattr(engine, "pool", engine)
                 )
-                if is_audit_bind and (
-                    state is None or _db_owns_engine(state.db, engine)
-                ):
+                if is_audit_bind and (state is None or _is_audit_engine(state, engine)):
                     self._validate_default_schema_alignment(connection, state=state)
             type_name = self._fetch_transaction_column_type(connection, state=state)
             if current is not None:
@@ -2376,18 +2372,23 @@ class PostgreSQLAudit:
             state_app, state_db = state.app, state.db
             if state_app is None or state_db is None:
                 return "public"
-            schema = self._fetch_default_schema(state_app, state_db)
-            if schema is not None:
-                self._apply_resolved_default_schema(state, schema)
-                return schema
+            schema, version = self._probe_database(state_app, state_db)
+            if version is not None:
+                self._validate_server_version(version)
+            if schema is not None or version is not None:
+                resolved = schema or "public"
+                self._apply_resolved_default_schema(state, resolved)
+                return resolved
             return "public"
         if self._resolved_default_schema is not None:
             return self._resolved_default_schema
         if probe and self._app is not None and self._db is not None:
-            schema = self._fetch_default_schema(self._app, self._db)
-            if schema is not None:
-                self._resolved_default_schema = schema
-                return schema
+            schema, version = self._probe_database(self._app, self._db)
+            if version is not None:
+                self._validate_server_version(version)
+            if schema is not None or version is not None:
+                self._resolved_default_schema = schema or "public"
+                return self._resolved_default_schema
         return "public"
 
     def _resolve_default_schema(self) -> str:

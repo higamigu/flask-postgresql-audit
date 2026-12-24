@@ -1262,3 +1262,132 @@ class TestPR206ReviewRegressions:
             alembic_registry._entities.clear()
             alembic_registry._entities.update(original_entities)
             _drop_temp_db(admin, db_name)
+
+    def test_default_schema_check_allows_plain_session_on_secondary_bind_engine(
+        self, tmp_path: Path
+    ):
+        from tests.app import audit as global_audit
+
+        main_db = f"pga_sec_main_{os.getpid()}"
+        rep_db = f"pga_sec_rep_{os.getpid()}"
+        admin1 = _create_temp_db(main_db)
+        admin2 = _create_temp_db(rep_db)
+        original_entities = alembic_registry._entities.copy()
+        global_audit.remove_listeners()
+        audit = PostgreSQLAudit(default_schema="app")
+        try:
+            eng1 = sa.create_engine(_database_url(main_db))
+            with eng1.begin() as conn:
+                conn.execute(sa.text("CREATE SCHEMA app"))
+            eng1.dispose()
+
+            eng2 = sa.create_engine(_database_url(rep_db))
+            with eng2.begin() as conn:
+                conn.execute(
+                    sa.text("CREATE TABLE public.rep (id integer primary key)")
+                )
+            eng2.dispose()
+
+            app = Flask("sec-bind-plain-session")
+            app.config["SQLALCHEMY_DATABASE_URI"] = _database_url(main_db)
+            app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+                "connect_args": {"options": "-c search_path=app,public"}
+            }
+            app.config["SQLALCHEMY_BINDS"] = {
+                "reports": _database_url(rep_db),
+            }
+            db = SQLAlchemy()
+
+            class AppEntry(db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "app_entry"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            db.init_app(app)
+            audit.init_app(app, db)
+
+            with app.app_context():
+                # Plain Session on secondary bind engine whose current_schema() is 'public'
+                with Session(db.engines["reports"]) as sess:
+                    sess.execute(sa.text("INSERT INTO rep VALUES (1)"))
+                    sess.commit()
+
+                with db.engines["reports"].connect() as conn:
+                    assert conn.scalar(sa.text("SELECT COUNT(*) FROM rep")) == 1
+                for eng in db.engines.values():
+                    eng.dispose()
+        finally:
+            audit.remove_listeners()
+            global_audit.attach_listeners()
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+            _drop_temp_db(admin1, main_db)
+            _drop_temp_db(admin2, rep_db)
+
+    def test_lazy_probe_does_not_close_static_pool_connection(self, tmp_path: Path):
+        from sqlalchemy.pool import StaticPool
+
+        from tests.app import audit as global_audit
+
+        db_name = f"pga_static_pool_{os.getpid()}"
+        admin = _create_temp_db(db_name)
+        original_entities = alembic_registry._entities.copy()
+        global_audit.remove_listeners()
+        audit = PostgreSQLAudit()
+        try:
+            app = Flask("static-pool")
+            app.config["SQLALCHEMY_DATABASE_URI"] = _database_url(db_name)
+            app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"poolclass": StaticPool}
+            db = SQLAlchemy()
+
+            class StaticItem(db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "static_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            db.init_app(app)
+            audit.init_app(app, db)
+
+            with app.app_context():
+                StaticItem.__table__.create(db.engine)
+                db.session.add(StaticItem(id=1))
+                db.session.flush()
+                # Probing default schema must not detach/close the StaticPool connection
+                assert audit.context["schema_name"] == "public"
+                db.session.commit()
+                assert db.session.get(StaticItem, 1) is not None
+                db.session.remove()
+                db.engine.dispose()
+        finally:
+            audit.remove_listeners()
+            global_audit.attach_listeners()
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+            _drop_temp_db(admin, db_name)
+
+    def test_none_current_schema_is_cached_after_first_probe(self, monkeypatch):
+        app = Flask("none-schema-cache")
+        app.config["SQLALCHEMY_DATABASE_URI"] = (
+            "postgresql+psycopg://postgres:postgres@localhost:5432/postgres"
+        )
+        db = SQLAlchemy()
+        audit = PostgreSQLAudit()
+
+        class EmptyPathItem(db.Model, Audit):  # ty: ignore[unsupported-base]
+            __tablename__ = "empty_path_item"
+            id: Mapped[int] = mapped_column(primary_key=True)
+
+        probes = 0
+
+        def fake_probe(app_arg, db_arg, has_override=False):
+            nonlocal probes
+            probes += 1
+            return (None, "180000")
+
+        monkeypatch.setattr(audit, "_probe_database", fake_probe)
+        monkeypatch.setattr(audit, "attach_listeners", lambda: None)
+        db.init_app(app)
+        audit.init_app(app, db)
+
+        assert audit.context["schema_name"] == "public"
+        assert audit.context["schema_name"] == "public"
+        assert audit.context["schema_name"] == "public"
+        assert probes == 1
