@@ -311,18 +311,24 @@ to create the triggers in the new schema and fails.
 
 One `PostgreSQLAudit` instance can be initialized on multiple `SQLAlchemy` objects
 with `init_app(app, db)`; audit models, entities, triggers, and session attribution
-are scoped per database.
+are scoped per database. Inside an application context, `audit.Activity`,
+`audit.Transaction`, and `audit.context` resolve to the active app's database; outside
+an application context, use `audit.activity_model(db)` and `audit.transaction_model(db)`.
 
 During Alembic autogenerate, unrelated databases whose metadata contains no audit
-tables receive no audit operations. When using copied, merged, or custom
-`target_metadata`, bind the audit instance explicitly with either
-`context.configure(..., pga_audit=audit)` (pass `pga_audit=None` to opt out) or
-`register_audit_metadata()`:
+tables receive no audit operations (and existing audit functions and triggers are not
+dropped). When using copied, merged, or custom `target_metadata`, bind the audit
+instance explicitly with either `context.configure(..., pga_audit=audit)` (pass
+`pga_audit=None` to opt out) or `register_audit_metadata()`. When one `PostgreSQLAudit`
+covers multiple databases with the same table names, pass `db=db` to select the exact
+database:
 
 ```python
 from flask_postgresql_audit.alembic import register_audit_metadata
 
 register_audit_metadata(target_metadata, audit)
+# Or when one audit is initialized on several SQLAlchemy objects:
+register_audit_metadata(target_metadata, audit, db=db)
 ```
 
 ## Custom Actor ID getter
