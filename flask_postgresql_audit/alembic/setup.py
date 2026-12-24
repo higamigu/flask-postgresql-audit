@@ -45,29 +45,72 @@ from .xid8 import (
 )
 
 if TYPE_CHECKING:
-    from ..core import Audit, PostgreSQLAudit
+    from ..core import Audit, PostgreSQLAudit, _DatabaseState
 
 
 logger = logging.getLogger("pg_audit.setup")
 
-# Entities temporarily removed from the alembic_utils registry while blind
-# create operations are generated. They are re-registered after autogenerate
-# so a second autogenerate in the same process (test suites, compare_metadata)
-# still sees them.
+# Entities temporarily removed from or injected into the alembic_utils registry
+# while a single target metadata is compared (both for blind creates and to
+# isolate multiple databases/audits in one process). Restored after autogenerate.
 _blind_entities: list["ReplaceableEntity"] = []
+_temporary_registry_identities: set[str] = set()
 
 
 def restore_blind_entities() -> None:
-    """Re-register entities hidden by a previous blind-create comparison."""
+    """Restore alembic_utils registry entries hidden during autogenerate."""
+    for identity in _temporary_registry_identities:
+        registry._entities.pop(identity, None)
+    _temporary_registry_identities.clear()
     if _blind_entities:
-        registry.register(_blind_entities)
+        for entity in _blind_entities:
+            registry._entities[entity.identity] = entity
         _blind_entities.clear()
 
 
 def _hide_registry_entity(entity: "ReplaceableEntity") -> None:
     hidden = registry._entities.pop(entity.identity, None)
-    if hidden is not None:
+    if (
+        hidden is not None
+        and entity.identity not in _temporary_registry_identities
+        and all(existing.identity != hidden.identity for existing in _blind_entities)
+    ):
         _blind_entities.append(hidden)
+
+
+def _all_known_audit_identities(
+    extra_entities: t.Iterable["ReplaceableEntity"] = (),
+) -> set[str]:
+    from ..core import _database_states
+
+    identities: set[str] = {entity.identity for entity in extra_entities}
+    for state in list(_database_states.values()):
+        for entity in state.pg_audit_entities:
+            identities.add(entity.identity)
+    for audit_ref in list(_metadata_audits.values()):
+        audit = audit_ref()
+        if audit is not None:
+            for entity in getattr(audit, "pg_audit_entities", ()):
+                identities.add(entity.identity)
+    return identities
+
+
+def _isolate_registry_entities(
+    active_entities: t.Iterable["ReplaceableEntity"],
+) -> None:
+    """Expose only ``active_entities`` among all known audit entities in registry."""
+    active_list = list(active_entities)
+    identities = _all_known_audit_identities(active_list)
+    hidden_ids = {entity.identity for entity in _blind_entities}
+    for identity in identities:
+        removed = registry._entities.pop(identity, None)
+        if removed is not None and identity not in hidden_ids:
+            _blind_entities.append(removed)
+            hidden_ids.add(identity)
+    for entity in active_list:
+        if entity.identity not in hidden_ids:
+            _temporary_registry_identities.add(entity.identity)
+        registry._entities[entity.identity] = entity
 
 
 def _install_render_item(autogen_context: AutogenContext) -> None:
@@ -100,60 +143,188 @@ _metadata_audits: WeakKeyDictionary[
     MetaData, weakref.ReferenceType["PostgreSQLAudit"]
 ] = WeakKeyDictionary()
 
+_explicit_metadata_audits: WeakKeyDictionary[
+    MetaData,
+    tuple[
+        weakref.ReferenceType["PostgreSQLAudit"], weakref.ReferenceType[t.Any] | None
+    ],
+] = WeakKeyDictionary()
 
-def setup_db(audit: "PostgreSQLAudit"):
+
+def register_audit_metadata(
+    metadata: MetaData, audit: "PostgreSQLAudit", *, db: t.Any = None
+) -> None:
+    """Explicitly bind a target ``MetaData`` object to a ``PostgreSQLAudit``.
+
+    Use this (or pass ``pga_audit=audit`` to ``context.configure()``) when
+    Alembic autogenerates against copied, merged, or multi-database metadata.
+    """
+    if not isinstance(metadata, MetaData):
+        raise TypeError(
+            f"metadata must be a MetaData instance, got {type(metadata).__name__}"
+        )
+    if not (hasattr(audit, "context") and hasattr(audit, "Activity")):
+        raise TypeError(
+            f"audit must be a PostgreSQLAudit instance, got {type(audit).__name__}"
+        )
+    _explicit_metadata_audits[metadata] = (
+        weakref.ref(audit),
+        weakref.ref(db) if db is not None else None,
+    )
+
+
+def _audit_context(
+    audit: "PostgreSQLAudit",
+    state: "_DatabaseState | None" = None,
+    *,
+    probe: bool = True,
+) -> dict[str, t.Any]:
+    if hasattr(audit, "_context_for_state"):
+        return audit._context_for_state(state, probe=probe)
+    return audit.context
+
+
+def setup_db(audit: "PostgreSQLAudit", state: "_DatabaseState | None" = None):
     register_xid8_type()
-    register_core_entities(audit)
-    register_triggers(audit)
-    register_entities(audit.pg_audit_entities)
-    _audit_schemas.add(audit.context["schema_name"])
-    _metadata_audits[audit.Base.metadata] = weakref.ref(audit)
+    register_core_entities(audit, state=state)
+    register_triggers(audit, state=state)
+    target_entities = (
+        state.pg_audit_entities if state is not None else audit.pg_audit_entities
+    )
+    register_entities(target_entities)
+    ctx = _audit_context(audit, state=state, probe=False)
+    _audit_schemas.add(ctx["schema_name"])
+    target_metadata = state.base.metadata if state is not None else audit.Base.metadata
+    _metadata_audits[target_metadata] = weakref.ref(audit)
 
 
-def _find_audit(autogen_context: AutogenContext) -> "PostgreSQLAudit | None":
-    """Return the audit instance that belongs to the target metadata."""
+def _state_for_audit_and_metadata(
+    audit: "PostgreSQLAudit",
+    metadata_items: list[MetaData],
+    db: t.Any = None,
+) -> "_DatabaseState | None":
+    from ..core import _database_states
+
+    if db is not None:
+        state = _database_states.get(db)
+        if state is not None and state.audit is audit:
+            return state
+    if hasattr(audit, "_state_for_metadata"):
+        for item in metadata_items:
+            state = audit._state_for_metadata(item)
+            if state is not None:
+                return state
+        return audit._state_for_metadata(None)
+    return None
+
+
+def _registered_pairs() -> list[tuple["PostgreSQLAudit", "_DatabaseState | None"]]:
+    pairs: list[tuple[PostgreSQLAudit, _DatabaseState | None]] = []
+    seen: set[tuple[int, int]] = set()
+    for meta, audit_ref in list(_metadata_audits.items()):
+        candidate = audit_ref()
+        if candidate is None:
+            continue
+        state = (
+            candidate._state_for_metadata(meta)
+            if hasattr(candidate, "_state_for_metadata")
+            else None
+        )
+        key = (id(candidate), id(state))
+        if key not in seen:
+            seen.add(key)
+            pairs.append((candidate, state))
+    return pairs
+
+
+def _pair_tables(
+    audit: "PostgreSQLAudit", state: "_DatabaseState | None"
+) -> tuple[sa.Table, sa.Table]:
+    activity_cls = state.activity_cls if state is not None else audit.Activity
+    transaction_cls = state.transaction_cls if state is not None else audit.Transaction
+    return activity_cls.__table__, transaction_cls.__table__
+
+
+def _find_audit_state(
+    autogen_context: AutogenContext,
+) -> tuple["PostgreSQLAudit | None", "_DatabaseState | None"]:
+    """Return the (audit, state) pair that belongs to the target metadata."""
     metadata = autogen_context.metadata
-    audit = None
     metadata_items = (
         [metadata]
         if isinstance(metadata, MetaData)
         else [item for item in (metadata or []) if isinstance(item, MetaData)]
     )
+
+    opts = getattr(autogen_context, "opts", None) or {}
+    if "pga_audit" in opts:
+        explicit = opts["pga_audit"]
+        if explicit is None:
+            return None, None
+        if not (hasattr(explicit, "context") and hasattr(explicit, "Activity")):
+            raise TypeError(
+                "pga_audit must be a PostgreSQLAudit instance or None, "
+                f"got {type(explicit).__name__}"
+            )
+        return explicit, _state_for_audit_and_metadata(explicit, metadata_items)
+
+    for item in metadata_items:
+        binding = _explicit_metadata_audits.get(item)
+        if binding is not None:
+            audit_ref, db_ref = binding
+            audit = audit_ref()
+            if audit is not None:
+                db_obj = db_ref() if db_ref is not None else None
+                return audit, _state_for_audit_and_metadata(
+                    audit, metadata_items, db=db_obj
+                )
+
     for item in metadata_items:
         metadata_audit_ref = _metadata_audits.get(item)
         if metadata_audit_ref is not None:
             audit = metadata_audit_ref()
             if audit is not None:
-                break
-    if audit is None:
-        registered_audits: list[PostgreSQLAudit] = []
-        seen_audit_ids: set[int] = set()
-        for metadata_audit_ref in _metadata_audits.values():
-            candidate = metadata_audit_ref()
-            if candidate is not None and id(candidate) not in seen_audit_ids:
-                seen_audit_ids.add(id(candidate))
-                registered_audits.append(candidate)
-        for item in metadata_items:
-            matches = [
-                candidate
-                for candidate in registered_audits
-                if candidate.Activity.__table__.key in item.tables
-                and candidate.Transaction.__table__.key in item.tables
-            ]
-            if len(matches) == 1:
-                audit = matches[0]
-                break
-        if audit is None and len(registered_audits) == 1:
-            audit = registered_audits[0]
+                return audit, _state_for_audit_and_metadata(audit, [item])
+
+    registered_pairs = _registered_pairs()
+    if not registered_pairs:
+        return None, None
+
+    for item in metadata_items:
+        matches = [
+            (candidate, state)
+            for candidate, state in registered_pairs
+            if _pair_tables(candidate, state)[0].key in item.tables
+            and _pair_tables(candidate, state)[1].key in item.tables
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            logger.warning(
+                "Ambiguous or unknown target metadata for PostgreSQLAudit; "
+                "skipping audit comparator"
+            )
+            return None, None
+
+    # Tightened fallback: only use a sole registered audit when target metadata
+    # actually contains its Activity table (avoiding leaking audit ops into
+    # unrelated secondary databases in multi-DB setups).
+    if len(registered_pairs) == 1:
+        candidate, state = registered_pairs[0]
+        activity_table, _ = _pair_tables(candidate, state)
+        if any(activity_table.key in item.tables for item in metadata_items):
             logger.debug(
                 "Target metadata does not match the registered audit metadata; "
                 "using the only registered PostgreSQLAudit"
             )
-    if audit is None and registered_audits:
-        logger.warning(
-            "Ambiguous or unknown target metadata for PostgreSQLAudit; "
-            "skipping audit comparator"
-        )
+            return candidate, state
+
+    return None, None
+
+
+def _find_audit(autogen_context: AutogenContext) -> "PostgreSQLAudit | None":
+    """Return the audit instance that belongs to the target metadata."""
+    audit, _ = _find_audit_state(autogen_context)
     return audit
 
 
@@ -175,43 +346,57 @@ def compare_audit_schema(
     restore_blind_entities()
     _install_render_item(autogen_context)
 
-    audit = _find_audit(autogen_context)
+    audit, state = _find_audit_state(autogen_context)
     if audit is None:
+        _isolate_registry_entities(())
         return
+
+    connection = autogen_context.connection
+    if connection is not None and hasattr(
+        audit, "_ensure_state_resolved_on_connection"
+    ):
+        audit._ensure_state_resolved_on_connection(connection, state=state)
 
     from ..core import _validate_audit_args
 
-    for class_ in getattr(audit, "pg_audit_classes", ()):
+    audit_classes = (
+        state.pg_audit_classes
+        if state is not None
+        else getattr(audit, "pg_audit_classes", ())
+    )
+    for class_ in audit_classes:
         _validate_audit_args(class_)
         _validate_table_name(sa.inspect(class_).local_table)
 
-    if connection := autogen_context.connection:
+    audit_entities = (
+        state.pg_audit_entities
+        if state is not None
+        else getattr(audit, "pg_audit_entities", ())
+    )
+    _isolate_registry_entities(audit_entities)
+
+    if connection is not None:
+        schema_name = _audit_context(audit, state=state, probe=False)["schema_name"]
         check_schema = """
             SELECT TRUE FROM information_schema.schemata
             WHERE schema_name = :name
         """
-        if not connection.scalar(
-            text(check_schema), {"name": audit.context["schema_name"]}
-        ):
-            upgrade_ops.ops.append(SchemaCreate(audit.context["schema_name"]))
+        if not connection.scalar(text(check_schema), {"name": schema_name}):
+            upgrade_ops.ops.append(SchemaCreate(schema_name))
 
         # Alembic cannot reflect exclusion constraints, so the legacy
         # native transaction ID exclusion constraint used before 1.2.0
         # must be dropped explicitly before the replacement index is created.
-        if constraint_op := legacy_constraint_op(
-            connection, audit.context["schema_name"]
-        ):
+        if constraint_op := legacy_constraint_op(connection, schema_name):
             upgrade_ops.ops.append(constraint_op)
 
         blind_cache = {}
-        for ent in audit.pg_audit_entities:
+        for ent in audit_entities:
             if op := get_blind_migration_op(ent, connection, blind_cache):
                 _hide_registry_entity(ent)
                 upgrade_ops.ops.append(op)
 
-        if privilege_op := public_execute_revoke_op(
-            connection, audit.context["schema_name"]
-        ):
+        if privilege_op := public_execute_revoke_op(connection, schema_name):
             upgrade_ops.ops.append(privilege_op)
 
 
@@ -222,30 +407,46 @@ def finalize_audit_operations(
     schemas: set[None] | set[str | None],
 ) -> None:
     """Correct operations proposed by Alembic and alembic_utils."""
-    audit = _find_audit(autogen_context)
-    if audit is not None and autogen_context.connection is not None:
-        audit_tables = (audit.Activity.__table__, audit.Transaction.__table__)
-        discard_audit_table_drops(autogen_context.connection, upgrade_ops, audit_tables)
-        discard_unchanged_foreign_keys(
-            autogen_context.connection, upgrade_ops, audit_tables
-        )
-        add_row_key_reordering(
-            autogen_context.connection,
-            upgrade_ops,
-            audit.context["schema_name"],
-            _audited_tables(audit),
-        )
-    # Alembic derives the downgrade from these operations.
-    skip_existing_activity_indexes(upgrade_ops)
-    add_xid8_using_clauses(upgrade_ops)
-    discard_unquoted_trigger_drops(upgrade_ops)
-    add_docstatus_enum_op(upgrade_ops)
+    try:
+        audit, state = _find_audit_state(autogen_context)
+        if audit is not None and autogen_context.connection is not None:
+            audit_tables = _pair_tables(audit, state)
+            discard_audit_table_drops(
+                autogen_context.connection, upgrade_ops, audit_tables
+            )
+            discard_unchanged_foreign_keys(
+                autogen_context.connection, upgrade_ops, audit_tables
+            )
+            schema_name = _audit_context(audit, state=state, probe=False)["schema_name"]
+            add_row_key_reordering(
+                autogen_context.connection,
+                upgrade_ops,
+                schema_name,
+                _audited_tables(audit, state=state),
+            )
+        # Alembic derives the downgrade from these operations.
+        skip_existing_activity_indexes(upgrade_ops)
+        add_xid8_using_clauses(upgrade_ops)
+        discard_unquoted_trigger_drops(upgrade_ops)
+        add_docstatus_enum_op(upgrade_ops)
+    finally:
+        restore_blind_entities()
 
 
-def _audited_tables(audit: "PostgreSQLAudit") -> set[tuple[str, sa.Table]]:
-    tables = (sa.inspect(cls).local_table for cls in audit.pg_audit_classes)
+def _audited_tables(
+    audit: "PostgreSQLAudit", state: "_DatabaseState | None" = None
+) -> set[tuple[str, sa.Table]]:
+    audit_classes = (
+        state.pg_audit_classes if state is not None else audit.pg_audit_classes
+    )
+    tables = (sa.inspect(cls).local_table for cls in audit_classes)
     return {
-        (audit._resolve_table_schema(table), table)
+        (
+            audit._resolve_table_schema(table, state=state, probe=False)
+            if hasattr(audit, "_resolve_table_schema")
+            else (table.schema or "public"),
+            table,
+        )
         for table in tables
         if isinstance(table, sa.Table)
     }
@@ -421,18 +622,20 @@ def chain_revision_directives(*callbacks):
     return wrapper
 
 
-def register_core_entities(audit: "PostgreSQLAudit"):
-    audit.pg_audit_entities.add(entities.get_pk_values(**audit.context))
-    audit.pg_audit_entities.add(entities.get_table_relid(**audit.context))
-    audit.pg_audit_entities.add(entities.get_setting_factory(**audit.context))
-    audit.pg_audit_entities.add(entities.jsonb_subtract_factory(**audit.context))
-    audit.pg_audit_entities.add(entities.jsonb_array_subtract_factory(**audit.context))
-    audit.pg_audit_entities.add(entities.jsonb_diff_factory(**audit.context))
-    audit.pg_audit_entities.add(
-        entities.audit_columns_to_jsonb_factory(**audit.context)
-    )
-    audit.pg_audit_entities.add(entities.audit_row_to_jsonb_factory(**audit.context))
-    audit.pg_audit_entities.add(entities.create_activity_factory(**audit.context))
+def register_core_entities(
+    audit: "PostgreSQLAudit", state: "_DatabaseState | None" = None
+):
+    ctx = _audit_context(audit, state=state, probe=False)
+    target = state.pg_audit_entities if state is not None else audit.pg_audit_entities
+    target.add(entities.get_pk_values(**ctx))
+    target.add(entities.get_table_relid(**ctx))
+    target.add(entities.get_setting_factory(**ctx))
+    target.add(entities.jsonb_subtract_factory(**ctx))
+    target.add(entities.jsonb_array_subtract_factory(**ctx))
+    target.add(entities.jsonb_diff_factory(**ctx))
+    target.add(entities.audit_columns_to_jsonb_factory(**ctx))
+    target.add(entities.audit_row_to_jsonb_factory(**ctx))
+    target.add(entities.create_activity_factory(**ctx))
 
 
 def unregister_entities(entities):
@@ -457,17 +660,24 @@ def _trigger_context(
     mapper: Mapper[t.Any] | None = None,
     *,
     validate_columns: bool = True,
+    state: "_DatabaseState | None" = None,
 ):
     from ..core import _validate_audit_args
 
     mapper = mapper or sa.inspect(cls)
     table = t.cast(sa.Table, mapper.local_table)
     exclude = _validate_audit_args(cls, mapper, check_columns=validate_columns)
+    ctx = _audit_context(audit, state=state, probe=False)
+    table_schema = (
+        audit._resolve_table_schema(table, state=state, probe=False)
+        if hasattr(audit, "_resolve_table_schema")
+        else (table.schema or "public")
+    )
     return dict(
         table_name=table.name,
-        table_schema=audit._resolve_table_schema(table),
+        table_schema=table_schema,
         excluded_columns=postgres_array_literal(exclude),
-        **audit.context,
+        **ctx,
     )
 
 
@@ -477,6 +687,7 @@ def _trigger_entities_for_model(
     mapper: Mapper[t.Any] | None = None,
     *,
     validate_columns: bool = True,
+    state: "_DatabaseState | None" = None,
 ):
     from ..core import _validate_audit_args
 
@@ -484,7 +695,9 @@ def _trigger_entities_for_model(
     if mapper.inherits is not None and _is_sti_subclass(mapper):
         _validate_audit_args(cls, mapper, check_columns=False)
         return ()
-    ctx = _trigger_context(audit, cls, mapper, validate_columns=validate_columns)
+    ctx = _trigger_context(
+        audit, cls, mapper, validate_columns=validate_columns, state=state
+    )
     return (
         entities.trigger_insert_factory(**ctx),
         entities.trigger_update_factory(**ctx),
@@ -498,20 +711,26 @@ def register_model_triggers(
     mapper: Mapper[t.Any] | None = None,
     *,
     validate_columns: bool = True,
+    state: "_DatabaseState | None" = None,
 ):
     triggers = _trigger_entities_for_model(
-        audit, cls, mapper, validate_columns=validate_columns
+        audit, cls, mapper, validate_columns=validate_columns, state=state
     )
     if not triggers:
         return
-    audit.pg_audit_entities.update(triggers)
+    target = state.pg_audit_entities if state is not None else audit.pg_audit_entities
+    target.update(triggers)
     register_entities(triggers)
 
 
-def register_triggers(audit: "PostgreSQLAudit"):
-    for cls in audit.pg_audit_classes:
-        audit.pg_audit_entities.update(
-            _trigger_entities_for_model(audit, cls, validate_columns=False)
+def register_triggers(audit: "PostgreSQLAudit", state: "_DatabaseState | None" = None):
+    audit_classes = (
+        state.pg_audit_classes if state is not None else audit.pg_audit_classes
+    )
+    target = state.pg_audit_entities if state is not None else audit.pg_audit_entities
+    for cls in audit_classes:
+        target.update(
+            _trigger_entities_for_model(audit, cls, validate_columns=False, state=state)
         )
 
 
