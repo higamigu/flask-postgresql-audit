@@ -240,10 +240,14 @@ Pass the plain schema name, without quotes: the package quotes names that need i
 such as `schema_name="Audit-Log"`. Names containing double quotes or backslashes
 raise `ValueError`.
 
-When `schema_name` is omitted, `init_app()` resolves the default schema from
-`current_schema()` using the default engine's `search_path` (falling back to
-`public`). Models without an explicit `__table_args__["schema"]` use the same
-resolved default schema for triggers and `fetch_activity()`.
+When `schema_name` is omitted, audit functions use `MetaData.schema` if the
+`SQLAlchemy` instance's `MetaData` defines one; otherwise the default schema is
+resolved lazily on first use from `current_schema()` using the engine's
+`search_path` (falling back to `public` and retrying on the next use if the
+database was unreachable). `init_app()` does not open a database connection, and
+the PostgreSQL 14+ server version check also runs lazily on first use. Models
+without an explicit `__table_args__["schema"]` use the same resolved default
+schema for triggers and `fetch_activity()`.
 
 On a new installation where `current_schema()` is not `public`, either leave both
 options unset, which puts the audit tables and functions in `current_schema()`, or use
@@ -265,8 +269,9 @@ a dedicated schema that is not on the `search_path`, such as `schema_name="audit
     an explicit schema are elsewhere, because their triggers and history would no longer
     match.
 -   `default_schema="public"` moves the functions, triggers and lookups, but not the
-    audit tables, so the first migration would fail. It is meant for installations
-    whose tables already exist in `public`.
+    audit tables, so it raises `ImproperlyConfigured` if `default_schema` differs from
+    `current_schema()` and `pga_activity` does not yet exist in `default_schema`. It is
+    meant for installations whose tables already exist in `public`.
 
 Old `public.*` audit functions are not removed automatically when the default schema
 changes.
@@ -301,6 +306,24 @@ Without Flask-Migrate, pass `include_name=include_name` to `context.configure()`
 instead. If the tables were created in `public` before `current_schema()` changed, also
 pass `default_schema="public"` to `PostgreSQLAudit`. Otherwise the next migration tries
 to create the triggers in the new schema and fails.
+
+### Multiple Databases and Explicit Alembic Binding
+
+One `PostgreSQLAudit` instance can be initialized on multiple `SQLAlchemy` objects
+with `init_app(app, db)`; audit models, entities, triggers, and session attribution
+are scoped per database.
+
+During Alembic autogenerate, unrelated databases whose metadata contains no audit
+tables receive no audit operations. When using copied, merged, or custom
+`target_metadata`, bind the audit instance explicitly with either
+`context.configure(..., pga_audit=audit)` (pass `pga_audit=None` to opt out) or
+`register_audit_metadata()`:
+
+```python
+from flask_postgresql_audit.alembic import register_audit_metadata
+
+register_audit_metadata(target_metadata, audit)
+```
 
 ## Custom Actor ID getter
 By default, the actor is `flask_login.current_user.id` when Flask-Login is

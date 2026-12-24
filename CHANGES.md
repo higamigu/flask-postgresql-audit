@@ -5,6 +5,11 @@ release.
 
 ## Unreleased
 
+-   Use `MetaData.schema` for audit functions and triggers when `schema_name` is not set and the application's `MetaData` defines a default schema (#146).
+-   Raise `ImproperlyConfigured` when an explicit `default_schema` differs from `current_schema()` on a new database where `pga_activity` does not yet exist in `default_schema`, instead of generating a migration that fails (#140).
+-   Defer the `current_schema()` lookup and PostgreSQL 14+ version check until first use instead of opening a database connection during `init_app()`, and retry default-schema resolution if the database was temporarily unreachable (#89).
+-   Scope generated audit models, entity sets, triggers, and session listeners per `SQLAlchemy` database so one `PostgreSQLAudit` instance can be initialized on multiple databases without overwriting the earlier database's state (#82).
+-   Add explicit Alembic comparator binding via `context.configure(..., pga_audit=audit)` and `register_audit_metadata(metadata, audit)`, and stop applying a sole registered audit's operations to unrelated secondary databases whose metadata has no audit tables (#85).
 -   Extend `scripts/check_release_compat.py` to cover `DocumentStaging`, `PGAggregate`, `__audit_args__["exclude"]`, `actor_cls`, and `fetch_activity()` on rows written before the migration (#144).
 
 ## 1.4.1 (2026-12-23)
