@@ -3,6 +3,10 @@
 Here you can see the full list of changes between each Flask-PostgreSQL-Audit
 release.
 
+## Unreleased
+
+-   Extend `scripts/check_release_compat.py` to cover `DocumentStaging`, `PGAggregate`, `__audit_args__["exclude"]`, `actor_cls`, and `fetch_activity()` on rows written before the migration (#144).
+
 ## 1.4.1 (2026-12-23)
 
 -   Support connections and engines with the execution option `stream_results` or `yield_per`. Since 1.4.0, a `SELECT` that calls a function could fail there with `syntax error at or near "SHOW"`. `disable()`, `pg_audit_enabled = False` and `insert_transaction()` failed there in earlier versions too (#188).
