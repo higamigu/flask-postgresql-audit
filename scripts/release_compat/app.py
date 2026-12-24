@@ -5,15 +5,26 @@ only API that exists in both.
 """
 
 import os
+import typing as t
 
 import sqlalchemy as sa
+from alembic_utils.replaceable_entity import register_entities
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.orm import Mapped, mapped_column
 
 from flask_postgresql_audit import Audit, PostgreSQLAudit
+from flask_postgresql_audit.extensions.alembic_utils import PGAggregate
+from flask_postgresql_audit.extensions.document_staging import (
+    DocumentStaging,
+    attach_listener,
+)
 
-ACTOR = "compat-actor"
+ACTOR_ID = 1
+ACTOR_NAME = "compat-actor"
 CLIENT_ADDR = "192.0.2.10"
+AUDIT_SCHEMA = os.environ.get("COMPAT_SCHEMA") or None
+AGGREGATE_SCHEMA = "public"
 
 app = Flask(__name__)
 app.config["SQLALCHEMY_DATABASE_URI"] = os.environ["COMPAT_DATABASE_URL"]
@@ -23,17 +34,27 @@ app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
 
 db = SQLAlchemy()
 audit = PostgreSQLAudit(
-    schema_name=os.environ.get("COMPAT_SCHEMA") or None,
-    actor_id_getter=lambda: ACTOR,
+    schema_name=AUDIT_SCHEMA,
+    actor_cls="Account",
+    actor_id_getter=lambda: ACTOR_ID,
     client_address_getter=lambda: CLIENT_ADDR,
 )
 
 
+class Account(db.Model):  # ty: ignore[unsupported-base]
+    __tablename__ = "compat_account"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    name: Mapped[str | None] = mapped_column(sa.Text)
+
+
 class Item(db.Model, Audit):  # ty: ignore[unsupported-base]
     __tablename__ = "compat_item"
+    __audit_args__: t.ClassVar[dict[str, t.Any]] = {"exclude": ["secret"]}
 
-    id = sa.Column(sa.Integer, primary_key=True)
-    name = sa.Column(sa.Text)
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    name: Mapped[str | None] = mapped_column(sa.Text)
+    secret: Mapped[str | None] = mapped_column(sa.Text)
 
 
 class Membership(db.Model, Audit):  # ty: ignore[unsupported-base]
@@ -41,9 +62,13 @@ class Membership(db.Model, Audit):  # ty: ignore[unsupported-base]
 
     __tablename__ = "compat_membership"
 
-    tenant_id = sa.Column(sa.Integer, primary_key=True, autoincrement=False)
-    account_id = sa.Column(sa.Integer, primary_key=True, autoincrement=False)
-    name = sa.Column(sa.Text)
+    tenant_id: Mapped[int] = mapped_column(
+        sa.Integer, primary_key=True, autoincrement=False
+    )
+    account_id: Mapped[int] = mapped_column(
+        sa.Integer, primary_key=True, autoincrement=False
+    )
+    name: Mapped[str | None] = mapped_column(sa.Text)
 
 
 class Reading(db.Model, Audit):  # ty: ignore[unsupported-base]
@@ -51,9 +76,24 @@ class Reading(db.Model, Audit):  # ty: ignore[unsupported-base]
 
     __tablename__ = "compat_reading"
 
-    at = sa.Column(sa.DateTime(timezone=True), primary_key=True)
-    name = sa.Column(sa.Text)
+    at: Mapped[t.Any] = mapped_column(sa.DateTime(timezone=True), primary_key=True)
+    name: Mapped[str | None] = mapped_column(sa.Text)
 
+
+class StagedDocument(db.Model, DocumentStaging, Audit):  # ty: ignore[unsupported-base]
+    __tablename__ = "compat_document"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    title: Mapped[str | None] = mapped_column(sa.Text)
+
+
+compat_sum = PGAggregate(
+    schema=AGGREGATE_SCHEMA,
+    signature="compat_sum(numeric)",
+    definition="(SFUNC = numeric_add, STYPE = numeric, INITCOND = '0')",
+)
 
 db.init_app(app)
 audit.init_app(app, db)
+attach_listener(actor_id_getter=lambda: ACTOR_NAME)
+register_entities([compat_sum])
