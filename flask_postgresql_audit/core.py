@@ -1844,57 +1844,20 @@ class PostgreSQLAudit:
         version: t.Any = None
         try:
             with app.app_context():
-                probed = False
-                session_attr = getattr(db, "session", None)
-                if isinstance(session_attr, orm.scoped_session) and (
-                    session_attr.registry.has()
-                ):
-                    for open_conn in _open_connections(session_attr()):
-                        if (
-                            open_conn.closed
-                            or open_conn.invalidated
-                            or open_conn.dialect.name != "postgresql"
-                        ):
-                            continue
-                        try:
-                            version = open_conn.scalar(
-                                sa.text("SHOW server_version_num"),
-                                execution_options=_NOT_STREAMED,
-                            )
-                            schema = open_conn.scalar(
-                                sa.text("SELECT current_schema()"),
-                                execution_options=_NOT_STREAMED,
-                            )
-                            probed = True
-                            break
-                        except SQLAlchemyError:
-                            # E.g. open connection is in a failed transaction.
-                            continue
-                if not probed:
-                    engine = db.engine
-                    if isinstance(engine, sa.Engine) and _pool_is_exhausted(
-                        engine.pool
-                    ):
-                        creator = getattr(engine.pool, "_creator", None)
-                        probe_engine = sa.create_engine(
-                            engine.url,
-                            creator=creator,
-                            poolclass=sa.pool.NullPool,
+                engine = db.engine
+                if isinstance(engine, sa.Engine) and _pool_is_exhausted(engine.pool):
+                    creator = getattr(engine.pool, "_creator", None)
+                    if callable(creator):
+                        probe_pool = sa.pool.NullPool(
+                            creator, _dispatch=t.cast(t.Any, engine.pool.dispatch)
                         )
-                        try:
-                            with probe_engine.connect() as connection:
-                                version = connection.scalar(
-                                    sa.text("SHOW server_version_num"),
-                                    execution_options=_NOT_STREAMED,
-                                )
-                                schema = connection.scalar(
-                                    sa.text("SELECT current_schema()"),
-                                    execution_options=_NOT_STREAMED,
-                                )
-                        finally:
-                            probe_engine.dispose()
+                        probe_engine = sa.create_engine(engine.url, pool=probe_pool)
                     else:
-                        with engine.connect() as connection:
+                        probe_engine = sa.create_engine(
+                            engine.url, poolclass=sa.pool.NullPool
+                        )
+                    try:
+                        with probe_engine.connect() as connection:
                             version = connection.scalar(
                                 sa.text("SHOW server_version_num"),
                                 execution_options=_NOT_STREAMED,
@@ -1903,9 +1866,21 @@ class PostgreSQLAudit:
                                 sa.text("SELECT current_schema()"),
                                 execution_options=_NOT_STREAMED,
                             )
-                            # Do not return a probed connection to the pool;
-                            # it could be inherited across fork by a preloaded worker.
-                            connection.detach()
+                    finally:
+                        probe_engine.dispose()
+                else:
+                    with engine.connect() as connection:
+                        version = connection.scalar(
+                            sa.text("SHOW server_version_num"),
+                            execution_options=_NOT_STREAMED,
+                        )
+                        schema = connection.scalar(
+                            sa.text("SELECT current_schema()"),
+                            execution_options=_NOT_STREAMED,
+                        )
+                        # Do not return a probed connection to the pool;
+                        # it could be inherited across fork by a preloaded worker.
+                        connection.detach()
         except (SQLAlchemyError, OSError, RuntimeError) as exc:
             if has_override:
                 logger.warning(
@@ -2322,16 +2297,10 @@ class PostgreSQLAudit:
                     and getattr(bind.engine, "pool", bind.engine)
                     is getattr(engine, "pool", engine)
                 )
-                if is_audit_bind:
+                if is_audit_bind and (
+                    state is None or _db_owns_engine(state.db, engine)
+                ):
                     self._validate_default_schema_alignment(connection, state=state)
-                    if (
-                        state is not None
-                        and not state.default_schema_resolved
-                        and self._default_schema_override is None
-                    ):
-                        self._ensure_state_resolved_on_connection(
-                            connection, state=state
-                        )
             type_name = self._fetch_transaction_column_type(connection, state=state)
             if current is not None:
                 current.column_type = type_name

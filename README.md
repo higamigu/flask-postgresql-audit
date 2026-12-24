@@ -242,12 +242,12 @@ raise `ValueError`.
 
 When `schema_name` is omitted, audit functions use `MetaData.schema` if the
 `SQLAlchemy` instance's `MetaData` defines one; otherwise the default schema is
-resolved lazily on first use from `current_schema()` using the engine's
-`search_path` (falling back to `public` and retrying on the next use if the
-database was unreachable). `init_app()` does not open a database connection, and
-the PostgreSQL 14+ server version check also runs lazily on first use. Models
-without an explicit `__table_args__["schema"]` use the same resolved default
-schema for triggers and `fetch_activity()`.
+resolved lazily on first use from `current_schema()` on the audited database's
+default engine (not a `search_path` changed inside a session), falling back to
+`public` and retrying on the next use if the database was unreachable. `init_app()`
+does not open a database connection, and the PostgreSQL 14+ server version check
+also runs lazily on first use. Models without an explicit `__table_args__["schema"]`
+use the same resolved default schema for triggers and `fetch_activity()`.
 
 On a new installation where `current_schema()` is not `public`, either leave both
 options unset, which puts the audit tables and functions in `current_schema()`, or use
