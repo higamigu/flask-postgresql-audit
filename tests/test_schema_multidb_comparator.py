@@ -652,3 +652,412 @@ class TestExplicitComparatorBinding:
             alembic_setup.restore_blind_entities()
             alembic_registry._entities.clear()
             alembic_registry._entities.update(original_entities)
+
+
+class TestPR206ReviewRegressions:
+    """Regressions for PR #206 review findings (multi-DB sessions, binds, drops, pool=1)."""
+
+    def test_single_audit_two_schemas_engine_options_fresh_engine_and_insert_tx(
+        self, tmp_path: Path
+    ):
+        from tests.app import audit as global_audit
+
+        db1_name = f"pga_t1_{os.getpid()}"
+        db2_name = f"pga_t2_{os.getpid()}"
+        admin1 = _create_temp_db(db1_name)
+        admin2 = _create_temp_db(db2_name)
+        original_entities = alembic_registry._entities.copy()
+        global_audit.remove_listeners()
+        current_actor = {"id": "actor-init"}
+        audit = PostgreSQLAudit(actor_id_getter=lambda: current_actor["id"])
+        fresh_engine: sa.Engine | None = None
+        try:
+            app1 = Flask("tenant-app-1")
+            app1.config["SQLALCHEMY_DATABASE_URI"] = _database_url(db1_name)
+            app2 = Flask("tenant-app-2")
+            app2.config["SQLALCHEMY_DATABASE_URI"] = _database_url(db2_name)
+
+            db1 = SQLAlchemy(metadata=sa.MetaData(schema="tenant1"))
+            db2 = SQLAlchemy(metadata=sa.MetaData(schema="tenant2"))
+
+            class FirstRow(db1.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "row_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                label: Mapped[str]
+
+            class SecondRow(db2.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "row_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                label: Mapped[str]
+
+            db1.init_app(app1)
+            db2.init_app(app2)
+            audit.init_app(app1, db1)
+            audit.init_app(app2, db2)
+
+            # Activity/Transaction follow the active app context and accessors
+            with app1.app_context():
+                assert audit.Activity.__table__.schema == "tenant1"
+                assert audit.Transaction.__table__.schema == "tenant1"
+                assert audit.context["schema_name"] == "tenant1"
+            with app2.app_context():
+                assert audit.Activity.__table__.schema == "tenant2"
+                assert audit.Transaction.__table__.schema == "tenant2"
+                assert audit.context["schema_name"] == "tenant2"
+            assert audit.activity_model(db1).__table__.schema == "tenant1"
+            assert audit.transaction_model(db2).__table__.schema == "tenant2"
+
+            for tag, app_obj, db_obj in (("db1", app1, db1), ("db2", app2, db2)):
+                mig_dir = tmp_path / f"mig_{tag}"
+                (mig_dir / "versions").mkdir(parents=True)
+                (mig_dir / "script.py.mako").write_text(
+                    (
+                        Path(__file__).parent / "migrations" / "script.py.mako"
+                    ).read_text()
+                )
+                (mig_dir / "env.py").write_text(
+                    "from alembic import context\n"
+                    "from flask_postgresql_audit.alembic import reorder_migration_ops\n"
+                    "cfg = context.config\n"
+                    "app = cfg.attributes['app']\n"
+                    "db = cfg.attributes['db']\n"
+                    "with app.app_context(), db.engine.connect() as conn:\n"
+                    "    context.configure(\n"
+                    "        connection=conn,\n"
+                    "        target_metadata=db.metadata,\n"
+                    "        include_schemas=True,\n"
+                    "        process_revision_directives=reorder_migration_ops,\n"
+                    "    )\n"
+                    "    with context.begin_transaction():\n"
+                    "        context.run_migrations()\n"
+                )
+                cfg = Config()
+                cfg.set_main_option("script_location", str(mig_dir))
+                cfg.attributes["app"] = app_obj
+                cfg.attributes["db"] = db_obj
+                command.revision(cfg, message="init", autogenerate=True)
+                command.upgrade(cfg, "head")
+
+            # 1. execution_options() engine on db2 (even while app1 context is active!)
+            with app2.app_context():
+                db2_engine = db2.engine
+            with app1.app_context():
+                current_actor["id"] = "actor-exec-opts"
+                with Session(
+                    db2_engine.execution_options(isolation_level="READ COMMITTED")
+                ) as sess:
+                    sess.add(SecondRow(id=1, label="exec-opts"))
+                    sess.commit()
+
+                # 2. Brand-new sa.create_engine() pointing at db2
+                fresh_engine = sa.create_engine(_database_url(db2_name))
+                current_actor["id"] = "actor-fresh-engine"
+                with Session(fresh_engine) as sess:
+                    sess.add(SecondRow(id=2, label="fresh"))
+                    sess.commit()
+
+                # 3. insert_transaction() on plain Session(db2_engine)
+                current_actor["id"] = "actor-insert-tx"
+                with Session(db2_engine) as sess:
+                    audit.insert_transaction(sess)
+                    sess.execute(
+                        sa.text(
+                            "INSERT INTO tenant2.row_item (id, label) "
+                            "VALUES (3, 'insert-tx')"
+                        )
+                    )
+                    sess.commit()
+
+            with app2.app_context():
+                rows = db2.session.execute(audit.fetch_activity(SecondRow)).all()
+                assert len(rows) == 3
+                assert {r.transaction_actor for r in rows} == {
+                    "actor-exec-opts",
+                    "actor-fresh-engine",
+                    "actor-insert-tx",
+                }
+                assert all(r.transaction_id is not None for r in rows)
+                db2.session.remove()
+                db2.engine.dispose()
+            with app1.app_context():
+                db1.engine.dispose()
+        finally:
+            if fresh_engine is not None:
+                fresh_engine.dispose()
+            audit.remove_listeners()
+            global_audit.attach_listeners()
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+            _drop_temp_db(admin1, db1_name)
+            _drop_temp_db(admin2, db2_name)
+
+    def test_default_schema_check_allows_writes_to_unaudited_secondary_bind(
+        self, tmp_path: Path
+    ):
+        from tests.app import audit as global_audit
+
+        main_db = f"pga_bind_main_{os.getpid()}"
+        aux_db = f"pga_bind_aux_{os.getpid()}"
+        admin1 = _create_temp_db(main_db)
+        admin2 = _create_temp_db(aux_db)
+        original_entities = alembic_registry._entities.copy()
+        global_audit.remove_listeners()
+        audit = PostgreSQLAudit(
+            default_schema="public", actor_id_getter=lambda: "bind-actor"
+        )
+        try:
+            for name in (main_db, aux_db):
+                eng = sa.create_engine(_database_url(name))
+                with eng.begin() as conn:
+                    conn.execute(sa.text("CREATE SCHEMA app"))
+                eng.dispose()
+
+            app = Flask("secondary-bind")
+            app.config["SQLALCHEMY_DATABASE_URI"] = _database_url(main_db)
+            app.config["SQLALCHEMY_BINDS"] = {
+                "aux": {
+                    "url": _database_url(aux_db),
+                    "connect_args": {"options": "-c search_path=app,public"},
+                }
+            }
+            db = SQLAlchemy()
+
+            class MainItem(db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "main_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                name: Mapped[str]
+
+            class AuxNote(db.Model):  # ty: ignore[unsupported-base]
+                __bind_key__ = "aux"
+                __tablename__ = "aux_note"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                body: Mapped[str]
+
+            db.init_app(app)
+            audit.init_app(app, db)
+
+            # Create main audit tables in public first (existing deployment)
+            mig_dir = tmp_path / "mig_main"
+            (mig_dir / "versions").mkdir(parents=True)
+            (mig_dir / "script.py.mako").write_text(
+                (Path(__file__).parent / "migrations" / "script.py.mako").read_text()
+            )
+            (mig_dir / "env.py").write_text(
+                "from alembic import context\n"
+                "from flask_postgresql_audit.alembic import reorder_migration_ops\n"
+                "cfg = context.config\n"
+                "app = cfg.attributes['app']\n"
+                "db = cfg.attributes['db']\n"
+                "with app.app_context(), db.engine.connect() as conn:\n"
+                "    context.configure(\n"
+                "        connection=conn,\n"
+                "        target_metadata=db.metadata,\n"
+                "        include_schemas=True,\n"
+                "        process_revision_directives=reorder_migration_ops,\n"
+                "    )\n"
+                "    with context.begin_transaction():\n"
+                "        context.run_migrations()\n"
+            )
+            cfg = Config()
+            cfg.set_main_option("script_location", str(mig_dir))
+            cfg.attributes["app"] = app
+            cfg.attributes["db"] = db
+            command.revision(cfg, message="init", autogenerate=True)
+            command.upgrade(cfg, "head")
+
+            # Create aux_note on secondary bind (no audit tables there)
+            with app.app_context():
+                aux_engine = db.engines["aux"]
+                AuxNote.__table__.create(aux_engine)
+                db.session.add(AuxNote(id=1, body="unaudited"))
+                db.session.commit()
+                assert db.session.get(AuxNote, 1) is not None
+                db.session.remove()
+                for eng in db.engines.values():
+                    eng.dispose()
+        finally:
+            audit.remove_listeners()
+            global_audit.attach_listeners()
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+            _drop_temp_db(admin1, main_db)
+            _drop_temp_db(admin2, aux_db)
+
+    @pytest.mark.parametrize("schema_name", [None, "audit"])
+    @pytest.mark.parametrize("mode", ["opt_out", "unrelated", "ambiguous"])
+    def test_skipping_comparator_never_drops_existing_audit_entities(
+        self, tmp_path: Path, schema_name: str | None, mode: str
+    ):
+        db_name = f"pga_nodrop_{schema_name or 'def'}_{mode}_{os.getpid()}"
+        admin = _create_temp_db(db_name)
+        original_entities = alembic_registry._entities.copy()
+        audit = PostgreSQLAudit(schema_name=schema_name)
+        decoy_audit: PostgreSQLAudit | None = None
+        try:
+            app = Flask("nodrop")
+            app.config["SQLALCHEMY_DATABASE_URI"] = _database_url(db_name)
+            db = SQLAlchemy()
+
+            class Tracked(db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "tracked_thing"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            db.init_app(app)
+            audit.init_app(app, db)
+
+            mig_dir = tmp_path / "migrations"
+            (mig_dir / "versions").mkdir(parents=True)
+            (mig_dir / "script.py.mako").write_text(
+                (Path(__file__).parent / "migrations" / "script.py.mako").read_text()
+            )
+            (mig_dir / "env.py").write_text(
+                "from alembic import context\n"
+                "from flask_postgresql_audit.alembic import reorder_migration_ops\n"
+                "cfg = context.config\n"
+                "app = cfg.attributes['app']\n"
+                "db = cfg.attributes['db']\n"
+                "extra = cfg.attributes.get('extra_opts', {})\n"
+                "target = cfg.attributes.get('target_metadata', db.metadata)\n"
+                "with app.app_context(), db.engine.connect() as conn:\n"
+                "    context.configure(\n"
+                "        connection=conn,\n"
+                "        target_metadata=target,\n"
+                "        include_schemas=True,\n"
+                "        process_revision_directives=reorder_migration_ops,\n"
+                "        **extra,\n"
+                "    )\n"
+                "    with context.begin_transaction():\n"
+                "        context.run_migrations()\n"
+            )
+            cfg = Config()
+            cfg.set_main_option("script_location", str(mig_dir))
+            cfg.attributes["app"] = app
+            cfg.attributes["db"] = db
+            command.revision(cfg, message="init", autogenerate=True)
+            command.upgrade(cfg, "head")
+
+            # Prepare the second autogenerate mode on the ALREADY migrated DB
+            if mode == "opt_out":
+                cfg.attributes["extra_opts"] = {"pga_audit": None}
+                cfg.attributes["target_metadata"] = db.metadata
+            elif mode == "unrelated":
+                cfg.attributes["extra_opts"] = {}
+                cfg.attributes["target_metadata"] = sa.MetaData()
+            else:
+                # Ambiguous: second audit with identical schema + copied metadata
+                app_decoy = Flask("decoy")
+                app_decoy.config["SQLALCHEMY_DATABASE_URI"] = _database_url(db_name)
+                db_decoy = SQLAlchemy()
+                decoy_audit = PostgreSQLAudit(schema_name=schema_name)
+                db_decoy.init_app(app_decoy)
+                decoy_audit.init_app(app_decoy, db_decoy)
+                copied = sa.MetaData()
+                audit.Activity.__table__.to_metadata(copied)
+                audit.Transaction.__table__.to_metadata(copied)
+                cfg.attributes["extra_opts"] = {}
+                cfg.attributes["target_metadata"] = copied
+
+            command.revision(cfg, message="second", autogenerate=True)
+            rev_files = sorted(
+                (mig_dir / "versions").glob("*_second.py"),
+                key=lambda p: p.stat().st_mtime,
+            )
+            assert len(rev_files) == 1
+            second_src = rev_files[0].read_text()
+            assert "drop_entity" not in second_src, (
+                f"Unexpected drop_entity in {mode} revision:\n{second_src}"
+            )
+            with app.app_context():
+                db.engine.dispose()
+        finally:
+            audit.remove_listeners()
+            if decoy_audit is not None:
+                decoy_audit.remove_listeners()
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+            _drop_temp_db(admin, db_name)
+
+    def test_lazy_schema_lookup_does_not_stall_with_pool_size_one(self, tmp_path: Path):
+        import time
+
+        from tests.app import audit as global_audit
+
+        db_name = f"pga_pool1_{os.getpid()}"
+        admin = _create_temp_db(db_name)
+        original_entities = alembic_registry._entities.copy()
+        global_audit.remove_listeners()
+        audit = PostgreSQLAudit(actor_id_getter=lambda: "pool1-actor")
+        try:
+            tmp_eng = sa.create_engine(_database_url(db_name))
+            with tmp_eng.begin() as conn:
+                conn.execute(sa.text("CREATE SCHEMA custom_default"))
+            tmp_eng.dispose()
+
+            app = Flask("pool1")
+            app.config["SQLALCHEMY_DATABASE_URI"] = _database_url(db_name)
+            app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+                "pool_size": 1,
+                "max_overflow": 0,
+                "pool_timeout": 3,
+                "connect_args": {"options": "-c search_path=custom_default,public"},
+            }
+            db = SQLAlchemy()
+
+            class PoolItem(db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "pool_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                name: Mapped[str]
+
+            db.init_app(app)
+            audit.init_app(app, db)
+
+            # Hold the sole pooled connection in a standalone session BEFORE any flush
+            with app.app_context():
+                start = time.monotonic()
+                with Session(db.engine) as holder:
+                    holder.execute(sa.text("SELECT 1"))
+                    assert audit.context["schema_name"] == "custom_default"
+                elapsed = time.monotonic() - start
+                assert elapsed < 2.0, (
+                    f"Lazy lookup stalled on pool_size=1 ({elapsed:.2f}s)"
+                )
+
+                # Reset resolution and test while db.session holds the sole connection
+                state = core._database_states[db]
+                state.default_schema_resolved = False
+                state.resolved_default_schema = None
+
+                start = time.monotonic()
+                db.session.execute(sa.text("SELECT 1"))
+                assert audit.context["schema_name"] == "custom_default"
+                elapsed = time.monotonic() - start
+                assert elapsed < 2.0, f"db.session lookup stalled ({elapsed:.2f}s)"
+                db.session.rollback()
+                db.session.remove()
+                db.engine.dispose()
+        finally:
+            audit.remove_listeners()
+            global_audit.attach_listeners()
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+            _drop_temp_db(admin, db_name)
+
+    def test_autogenerate_rejects_old_postgres_version(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from tests.app import app as global_app
+
+        audit = PostgreSQLAudit()
+        with (
+            global_app.app_context(),
+            migration_project(tmp_path / "migrations", audit) as project,
+        ):
+
+            class VerItem(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "ver_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            project.init_audit()
+            monkeypatch.setattr(core, "MIN_POSTGRES_SERVER_VERSION_NUM", 990000)
+            with pytest.raises(ImproperlyConfigured, match="PostgreSQL 14 or newer"):
+                project.revision("1")

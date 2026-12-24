@@ -55,6 +55,16 @@ logger = logging.getLogger("pg_audit.setup")
 # isolate multiple databases/audits in one process). Restored after autogenerate.
 _blind_entities: list["ReplaceableEntity"] = []
 _temporary_registry_identities: set[str] = set()
+_other_audit_hidden_identities: set[str] = set()
+
+_CREATE_ACTIVITY_CALL = re.compile(r"\bcreate_activity\s*\(", re.IGNORECASE)
+
+
+def _is_audit_trigger(target: object) -> bool:
+    return (
+        isinstance(target, PGTrigger)
+        and _CREATE_ACTIVITY_CALL.search(target.definition) is not None
+    )
 
 
 def restore_blind_entities() -> None:
@@ -62,6 +72,7 @@ def restore_blind_entities() -> None:
     for identity in _temporary_registry_identities:
         registry._entities.pop(identity, None)
     _temporary_registry_identities.clear()
+    _other_audit_hidden_identities.clear()
     if _blind_entities:
         for entity in _blind_entities:
             registry._entities[entity.identity] = entity
@@ -100,6 +111,7 @@ def _isolate_registry_entities(
 ) -> None:
     """Expose only ``active_entities`` among all known audit entities in registry."""
     active_list = list(active_entities)
+    active_ids = {entity.identity for entity in active_list}
     identities = _all_known_audit_identities(active_list)
     hidden_ids = {entity.identity for entity in _blind_entities}
     for identity in identities:
@@ -107,6 +119,8 @@ def _isolate_registry_entities(
         if removed is not None and identity not in hidden_ids:
             _blind_entities.append(removed)
             hidden_ids.add(identity)
+        if identity not in active_ids:
+            _other_audit_hidden_identities.add(identity)
     for entity in active_list:
         if entity.identity not in hidden_ids:
             _temporary_registry_identities.add(entity.identity)
@@ -194,8 +208,9 @@ def setup_db(audit: "PostgreSQLAudit", state: "_DatabaseState | None" = None):
     register_entities(target_entities)
     ctx = _audit_context(audit, state=state, probe=False)
     _audit_schemas.add(ctx["schema_name"])
-    target_metadata = state.base.metadata if state is not None else audit.Base.metadata
-    _metadata_audits[target_metadata] = weakref.ref(audit)
+    target_base = state.base if state is not None else audit.Base
+    assert target_base is not None
+    _metadata_audits[target_base.metadata] = weakref.ref(audit)
 
 
 def _state_for_audit_and_metadata(
@@ -409,21 +424,54 @@ def finalize_audit_operations(
     """Correct operations proposed by Alembic and alembic_utils."""
     try:
         audit, state = _find_audit_state(autogen_context)
-        if audit is not None and autogen_context.connection is not None:
-            audit_tables = _pair_tables(audit, state)
-            discard_audit_table_drops(
-                autogen_context.connection, upgrade_ops, audit_tables
-            )
-            discard_unchanged_foreign_keys(
-                autogen_context.connection, upgrade_ops, audit_tables
-            )
-            schema_name = _audit_context(audit, state=state, probe=False)["schema_name"]
-            add_row_key_reordering(
-                autogen_context.connection,
-                upgrade_ops,
-                schema_name,
-                _audited_tables(audit, state=state),
-            )
+        if audit is None:
+            # No audit owns this target metadata (e.g. pga_audit=None, ambiguous
+            # metadata, or an unrelated metadata on the same physical database).
+            # Hiding audit entities in compare_audit_schema() prevents creating
+            # them, and stripping DropOps here prevents alembic_utils from
+            # dropping existing audit functions/triggers on the database.
+            upgrade_ops.ops[:] = [
+                op
+                for op in upgrade_ops.ops
+                if not (
+                    isinstance(op, DropOp)
+                    and (
+                        (
+                            isinstance(op.target, PGFunction)
+                            and op.target.signature in AUDIT_FUNCTION_SIGNATURES
+                        )
+                        or _is_audit_trigger(op.target)
+                        or op.target.identity in _other_audit_hidden_identities
+                    )
+                )
+            ]
+        else:
+            if _other_audit_hidden_identities:
+                upgrade_ops.ops[:] = [
+                    op
+                    for op in upgrade_ops.ops
+                    if not (
+                        isinstance(op, DropOp)
+                        and op.target.identity in _other_audit_hidden_identities
+                    )
+                ]
+            if autogen_context.connection is not None:
+                audit_tables = _pair_tables(audit, state)
+                discard_audit_table_drops(
+                    autogen_context.connection, upgrade_ops, audit_tables
+                )
+                discard_unchanged_foreign_keys(
+                    autogen_context.connection, upgrade_ops, audit_tables
+                )
+                schema_name = _audit_context(audit, state=state, probe=False)[
+                    "schema_name"
+                ]
+                add_row_key_reordering(
+                    autogen_context.connection,
+                    upgrade_ops,
+                    schema_name,
+                    _audited_tables(audit, state=state),
+                )
         # Alembic derives the downgrade from these operations.
         skip_existing_activity_indexes(upgrade_ops)
         add_xid8_using_clauses(upgrade_ops)
