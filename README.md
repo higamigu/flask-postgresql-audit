@@ -885,8 +885,10 @@ If you configured `schema_name`, prefix the tables with your audit schema.
 
 ### Changes in 1.3.0
 
-`init_app()` checks `server_version_num` and raises `ImproperlyConfigured` when
-the server is older than PostgreSQL 14. The first audited write also raises
+Before 1.5.0, `init_app()` checked `server_version_num` and raised
+`ImproperlyConfigured` when the server was older than PostgreSQL 14 (since 1.5.0,
+both the default-schema lookup and the server-version check run lazily on first use,
+so `init_app()` does not open a database connection). The first audited write also raises
 `ImproperlyConfigured` with upgrade guidance when
 `pga_transaction.native_transaction_id` is not `xid8`. In 1.3.0 to 1.3.2, all other
 `Session` writes raise it as well. Since 1.3.3, a write whose target tables are known
@@ -896,10 +898,10 @@ releases before 1.3.0. The same applies to audited objects that a `before_flush`
 listener of the application adds to a flush without any. Textual SQL still raises the
 error, because its tables are not known. While Alembic is running,
 `Session` writes skip the transaction row instead if the table is missing or not
-migrated yet. The `init_app()` version check also runs under Alembic, and is
-skipped only when the database cannot be reached (a warning is logged).
-`init_app()` opens a database connection even when `default_schema=` is given, so
-startup can wait for libpq's connect timeout if the database host is unreachable.
+migrated yet. Before 1.5.0, the `init_app()` version check opened a database
+connection even when `default_schema=` was given (skipping it with a warning when the
+database could not be reached), so startup could wait for libpq's connect timeout if
+the database host was unreachable.
 
 `jsonb_subtract_verbose` is evaluated by truthiness and
 only affects the `jsonb_subtract()` and `jsonb_diff()` query helpers; stored
