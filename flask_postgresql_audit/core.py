@@ -3,6 +3,7 @@ import inspect
 import ipaddress
 import logging
 import re
+import threading
 import typing as t
 from collections.abc import Mapping
 from contextlib import closing, contextmanager, suppress
@@ -1598,6 +1599,7 @@ class _DatabaseState:
         self.entities_owner: PostgreSQLAudit | None = None
         self.entities_schema: str | None = None
         self.entities_default_schema: str | None = None
+        self.schema_lock = threading.Lock()
 
     @property
     def app(self) -> Flask | None:
@@ -1856,7 +1858,11 @@ class PostgreSQLAudit:
                         probe_pool = sa.pool.NullPool(
                             creator, _dispatch=t.cast(t.Any, engine.pool.dispatch)
                         )
-                        probe_engine = sa.create_engine(engine.url, pool=probe_pool)
+                        probe_engine = sa.Engine(probe_pool, engine.dialect, engine.url)
+                        t.cast(t.Any, probe_engine.dispatch)._update(
+                            engine.dispatch, only_propagate=False
+                        )
+                        probe_engine._has_events = engine._has_events
                     else:
                         probe_engine = sa.create_engine(
                             engine.url, poolclass=sa.pool.NullPool
@@ -2157,14 +2163,17 @@ class PostgreSQLAudit:
         self, state: _DatabaseState | None, schema: str
     ) -> None:
         if state is not None:
-            state.resolved_default_schema = schema
-            state.default_schema_resolved = True
-            if self.schema_name is None and state.metadata_schema is None:
-                state.schema_name = schema
-            audit_schema = self.schema_name or state.metadata_schema or schema
-            self._sync_state_schema(
-                state, audit_schema=audit_schema, default_schema=schema
-            )
+            with state.schema_lock:
+                if state.default_schema_resolved:
+                    return
+                state.resolved_default_schema = schema
+                state.default_schema_resolved = True
+                if self.schema_name is None and state.metadata_schema is None:
+                    state.schema_name = schema
+                audit_schema = self.schema_name or state.metadata_schema or schema
+                self._sync_state_schema(
+                    state, audit_schema=audit_schema, default_schema=schema
+                )
         if state is None or state is self._active_state():
             self._resolved_default_schema = schema
 
