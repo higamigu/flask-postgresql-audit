@@ -20,8 +20,10 @@ from flask_postgresql_audit.extensions.document_staging import (
     attach_listener,
 )
 
+USE_ACTOR_CLS = os.environ.get("COMPAT_ACTOR_CLS", "1") != "0"
 ACTOR_ID = 1
 ACTOR_NAME = "compat-actor"
+ACTOR: int | str = ACTOR_ID if USE_ACTOR_CLS else ACTOR_NAME
 CLIENT_ADDR = "192.0.2.10"
 AUDIT_SCHEMA = os.environ.get("COMPAT_SCHEMA") or None
 AGGREGATE_SCHEMA = "public"
@@ -35,17 +37,19 @@ app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
 db = SQLAlchemy()
 audit = PostgreSQLAudit(
     schema_name=AUDIT_SCHEMA,
-    actor_cls="Account",
-    actor_id_getter=lambda: ACTOR_ID,
+    actor_cls="Account" if USE_ACTOR_CLS else None,
+    actor_id_getter=lambda: ACTOR,
     client_address_getter=lambda: CLIENT_ADDR,
 )
 
+Account: type[t.Any] | None = None
+if USE_ACTOR_CLS:
 
-class Account(db.Model):  # ty: ignore[unsupported-base]
-    __tablename__ = "compat_account"
+    class Account(db.Model):  # ty: ignore[unsupported-base]
+        __tablename__ = "compat_account"
 
-    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
-    name: Mapped[str | None] = mapped_column(sa.Text)
+        id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+        name: Mapped[str | None] = mapped_column(sa.Text)
 
 
 class Item(db.Model, Audit):  # ty: ignore[unsupported-base]

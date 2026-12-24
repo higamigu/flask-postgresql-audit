@@ -24,7 +24,8 @@ def _database_url(name: str) -> str:
     user = quote(env("POSTGRES_USER", "postgres"), safe="")
     password = quote(env("POSTGRES_PASSWORD", "postgres"), safe="")
     port = env("POSTGRES_PORT", "5432")
-    return f"postgresql+psycopg://{user}:{password}@localhost:{port}/{name}"
+    driver = env("POSTGRES_DRIVER", "psycopg")
+    return f"postgresql+{driver}://{user}:{password}@localhost:{port}/{name}"
 
 
 def _run_worker(env: dict[str, str], *args: str) -> list[str]:
@@ -41,13 +42,19 @@ def _run_worker(env: dict[str, str], *args: str) -> list[str]:
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
-def test_release_compat_covers_optional_features_and_history(tmp_path: Path):
+@pytest.mark.parametrize(
+    "use_actor_cls", [True, False], ids=["actor_cls", "text_actor"]
+)
+def test_release_compat_covers_optional_features_and_history(
+    tmp_path: Path, use_actor_cls: bool
+):
     if not (COMPAT / "worker.py").exists():
         pytest.skip("scripts/ is not included in the sdist")
 
     schema = os.environ.get("SCHEMA_NAME", "")
     audit_schema = schema or "public"
-    database = f"pga_compat_test_{os.getpid()}_{schema or 'default'}"
+    mode = "actor_cls" if use_actor_cls else "text_actor"
+    database = f"pga_compat_test_{os.getpid()}_{schema or 'default'}_{mode}"
     migrations = tmp_path / "migrations"
     (migrations / "versions").mkdir(parents=True)
     shutil.copy(COMPAT / "env.py", migrations)
@@ -65,6 +72,7 @@ def test_release_compat_covers_optional_features_and_history(tmp_path: Path):
         **os.environ,
         "COMPAT_DATABASE_URL": _database_url(database),
         "COMPAT_SCHEMA": schema,
+        "COMPAT_ACTOR_CLS": "1" if use_actor_cls else "0",
         "PYTHONPATH": str(COMPAT),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
@@ -79,20 +87,19 @@ def test_release_compat_covers_optional_features_and_history(tmp_path: Path):
 
         inspector = sa.inspect(target_engine)
 
-        # 1. actor_cls adds a foreign key from pga_transaction.actor_id
+        # 1. actor_cls adds a foreign key from pga_transaction.actor_id; default does not
         tx_fks = inspector.get_foreign_keys("pga_transaction", schema=audit_schema)
-        assert any(
+        has_actor_fk = any(
             fk["constrained_columns"] == ["actor_id"]
             and fk["referred_table"] == "compat_account"
             for fk in tx_fks
-        ), f"Expected actor_cls FK on pga_transaction, got {tx_fks}"
+        )
+        assert has_actor_fk is use_actor_cls
 
         # 2. DocumentStaging table + docstatus_enum + staging activities
         with target_engine.connect() as conn:
             has_enum = conn.execute(
-                sa.text(
-                    "SELECT 1 FROM pg_type WHERE typname = 'docstatus_enum'"
-                )
+                sa.text("SELECT 1 FROM pg_type WHERE typname = 'docstatus_enum'")
             ).scalar()
             assert has_enum == 1, "Expected docstatus_enum type to exist"
 
@@ -107,9 +114,7 @@ def test_release_compat_covers_optional_features_and_history(tmp_path: Path):
             )
 
             # 3. Excluded column exists on compat_item and never appears in pga_activity
-            item_cols = {
-                col["name"] for col in inspector.get_columns("compat_item")
-            }
+            item_cols = {col["name"] for col in inspector.get_columns("compat_item")}
             assert "secret" in item_cols, "Expected excluded column 'secret'"
 
             leaked = conn.execute(
@@ -145,7 +150,42 @@ def test_release_compat_covers_optional_features_and_history(tmp_path: Path):
                 ).scalar()
                 assert count == 1, f"Expected 1 retained row in {table}, got {count}"
 
-            # Corrupt the retained compat_item's recorded row_key so fetch_activity misses it
+            # 6. Detaching a pre-migration activity's transaction is caught
+            orig_tx_id = conn.execute(
+                sa.text(
+                    f'SELECT transaction_id FROM "{audit_schema}".pga_activity '
+                    "WHERE table_name = 'compat_item' ORDER BY id LIMIT 1"
+                )
+            ).scalar()
+            orig_act_id = conn.execute(
+                sa.text(
+                    f'SELECT id FROM "{audit_schema}".pga_activity '
+                    "WHERE table_name = 'compat_item' ORDER BY id LIMIT 1"
+                )
+            ).scalar()
+            conn.execute(
+                sa.text(
+                    f'UPDATE "{audit_schema}".pga_activity '
+                    "SET transaction_id = NULL WHERE id = :id"
+                ),
+                {"id": orig_act_id},
+            )
+            conn.commit()
+
+        tx_problems = _run_worker(env, "write", "3")
+        assert any("lost their transaction or actor" in p for p in tx_problems), (
+            f"Expected lost transaction/actor problem, got {tx_problems}"
+        )
+
+        # Restore transaction_id, then corrupt pre-migration row_key
+        with target_engine.connect() as conn:
+            conn.execute(
+                sa.text(
+                    f'UPDATE "{audit_schema}".pga_activity '
+                    "SET transaction_id = :tx_id WHERE id = :id"
+                ),
+                {"tx_id": orig_tx_id, "id": orig_act_id},
+            )
             conn.execute(
                 sa.text(
                     f'UPDATE "{audit_schema}".pga_activity '
@@ -156,11 +196,33 @@ def test_release_compat_covers_optional_features_and_history(tmp_path: Path):
             )
             conn.commit()
 
-        # Subsequent write must detect that pre-migration history is no longer findable
-        problems = _run_worker(env, "write", "3")
-        assert any("fetch_activity(compat_item)" in p for p in problems), (
-            f"Expected history fetch_activity problem, got {problems}"
-        )
+        key_problems = _run_worker(env, "write", "4")
+        assert any(
+            "fetch_activity(compat_item)" in p and "(pre-migration row)" in p
+            for p in key_problems
+        ), f"Expected pre-migration row history problem, got {key_problems}"
+
+        # 7. Dropping the actor FK is caught when actor_cls is enabled
+        if use_actor_cls:
+            fk_name = next(
+                fk["name"]
+                for fk in tx_fks
+                if fk["constrained_columns"] == ["actor_id"]
+                and fk["referred_table"] == "compat_account"
+            )
+            with target_engine.connect() as conn:
+                conn.execute(
+                    sa.text(
+                        f'ALTER TABLE "{audit_schema}".pga_transaction '
+                        f'DROP CONSTRAINT "{fk_name}"'
+                    )
+                )
+                conn.commit()
+
+            fk_problems = _run_worker(env, "write", "5")
+            assert any(
+                "foreign key to compat_account is missing" in p for p in fk_problems
+            ), f"Expected missing actor FK problem, got {fk_problems}"
     finally:
         target_engine.dispose()
         with admin_engine.connect() as conn:
