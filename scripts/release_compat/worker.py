@@ -13,10 +13,13 @@ import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
 from app import (
+    ACTOR,
     ACTOR_ID,
     ACTOR_NAME,
     AGGREGATE_SCHEMA,
+    AUDIT_SCHEMA,
     CLIENT_ADDR,
+    USE_ACTOR_CLS,
     Account,
     Item,
     Membership,
@@ -53,12 +56,50 @@ def downgrade(directory: str) -> list[str]:
 
 
 def _ensure_actor() -> None:
+    if Account is None:
+        return
     with db.engine.begin() as conn:
         conn.execute(
             pg_insert(Account.__table__)
             .values(id=ACTOR_ID, name=ACTOR_NAME)
             .on_conflict_do_nothing()
         )
+
+
+def _check_actor_fk(problems: list[str]) -> None:
+    inspector = sa.inspect(db.engine)
+    fks = inspector.get_foreign_keys("pga_transaction", schema=AUDIT_SCHEMA or "public")
+    has_actor_fk = any(
+        fk["constrained_columns"] == ["actor_id"]
+        and fk["referred_table"] == "compat_account"
+        for fk in fks
+    )
+    if USE_ACTOR_CLS and not has_actor_fk:
+        problems.append(
+            "pga_transaction.actor_id foreign key to compat_account is missing"
+        )
+    elif not USE_ACTOR_CLS and has_actor_fk:
+        problems.append(
+            "unexpected pga_transaction.actor_id foreign key without actor_cls"
+        )
+
+
+def _check_all_activities_attributed(problems: list[str]) -> None:
+    activity, transaction = audit.Activity, audit.Transaction
+    lost = db.session.scalar(
+        sa.select(sa.func.count(activity.id))
+        .select_from(activity)
+        .outerjoin(transaction, activity.transaction_id == transaction.id)
+        .where(
+            sa.or_(
+                transaction.id.is_(None),
+                transaction.actor_id.is_distinct_from(ACTOR),
+                sa.func.host(transaction.client_addr).is_distinct_from(CLIENT_ADDR),
+            )
+        )
+    )
+    if lost:
+        problems.append(f"{lost} earlier activities lost their transaction or actor")
 
 
 def _seed_retained_rows() -> None:
@@ -97,6 +138,18 @@ def _check_retained_rows(problems: list[str]) -> None:
             problems.append(
                 f"fetch_activity({table}) found {found} of 2 rows (pre-migration row)"
             )
+
+
+def _actor_label_column():
+    if Account is not None:
+        return Account.name
+    return sa.literal(ACTOR_NAME)
+
+
+def _join_actor(stmt):
+    if Account is not None:
+        return stmt.outerjoin(Account, audit.Transaction.actor_id == Account.id)
+    return stmt
 
 
 def _check_staged_document(key: int, last_id: int, problems: list[str]) -> None:
@@ -167,34 +220,46 @@ def _check_staged_document(key: int, last_id: int, problems: list[str]) -> None:
     db.session.delete(doc)
     db.session.commit()
 
-    rows = db.session.execute(
-        sa.select(
-            activity.verb,
-            transaction.actor_id,
-            Account.name,
-            sa.func.host(transaction.client_addr),
-            activity.changed_data["docstatus"].astext,
+    def _fetch_doc_rows(target_id: int) -> list[tuple]:
+        stmt = (
+            sa.select(
+                activity.verb,
+                transaction.actor_id,
+                _actor_label_column(),
+                sa.func.host(transaction.client_addr),
+                activity.changed_data["docstatus"].astext,
+            )
+            .select_from(activity)
+            .outerjoin(transaction, activity.transaction_id == transaction.id)
         )
-        .select_from(activity)
-        .outerjoin(transaction, activity.transaction_id == transaction.id)
-        .outerjoin(Account, transaction.actor_id == Account.id)
-        .where(
+        stmt = _join_actor(stmt).where(
             activity.id > last_id,
             activity.table_name == "compat_document",
-            activity.row_key == [str(doc_id)],
+            activity.row_key == [str(target_id)],
         )
-        .order_by(activity.id)
-    ).all()
-    expected = [
-        ("insert", ACTOR_ID, ACTOR_NAME, CLIENT_ADDR, "DRAFT"),
-        ("update", ACTOR_ID, ACTOR_NAME, CLIENT_ADDR, "SUBMITTED"),
-        ("update", ACTOR_ID, ACTOR_NAME, CLIENT_ADDR, "CANCELLED"),
-        ("update", ACTOR_ID, ACTOR_NAME, CLIENT_ADDR, "REVISED"),
-        ("update", ACTOR_ID, ACTOR_NAME, CLIENT_ADDR, "CANCELLED"),
-        ("delete", ACTOR_ID, ACTOR_NAME, CLIENT_ADDR, None),
+        return [
+            tuple(row) for row in db.session.execute(stmt.order_by(activity.id)).all()
+        ]
+
+    doc_rows = _fetch_doc_rows(doc_id)
+    expected_doc = [
+        ("insert", ACTOR, ACTOR_NAME, CLIENT_ADDR, "DRAFT"),
+        ("update", ACTOR, ACTOR_NAME, CLIENT_ADDR, "SUBMITTED"),
+        ("update", ACTOR, ACTOR_NAME, CLIENT_ADDR, "CANCELLED"),
+        ("update", ACTOR, ACTOR_NAME, CLIENT_ADDR, "REVISED"),
+        ("update", ACTOR, ACTOR_NAME, CLIENT_ADDR, "CANCELLED"),
+        ("delete", ACTOR, ACTOR_NAME, CLIENT_ADDR, None),
     ]
-    if [tuple(row) for row in rows] != expected:
-        problems.append(f"compat_document was audited as {[tuple(r) for r in rows]}")
+    if doc_rows != expected_doc:
+        problems.append(f"compat_document was audited as {doc_rows}")
+
+    rev_rows = _fetch_doc_rows(rev_id)
+    expected_rev = [
+        ("insert", ACTOR, ACTOR_NAME, CLIENT_ADDR, "DRAFT"),
+        ("delete", ACTOR, ACTOR_NAME, CLIENT_ADDR, None),
+    ]
+    if rev_rows != expected_rev:
+        problems.append(f"compat_document revision was audited as {rev_rows}")
 
 
 def _check_aggregate(problems: list[str]) -> None:
@@ -225,11 +290,13 @@ def write(number: str) -> list[str]:
     key = int(number)
     activity, transaction = audit.Activity, audit.Transaction
     with app.app_context():
+        _check_actor_fk(problems)
         _ensure_actor()
         if key == 1:
             _seed_retained_rows()
 
         _check_retained_rows(problems)
+        _check_all_activities_attributed(problems)
 
         last_id = db.session.scalar(sa.select(sa.func.max(activity.id))) or 0
         db.session.commit()
@@ -256,11 +323,11 @@ def write(number: str) -> list[str]:
             db.session.delete(obj)
             db.session.commit()
 
-            rows = db.session.execute(
+            stmt = (
                 sa.select(
                     activity.verb,
                     transaction.actor_id,
-                    Account.name,
+                    _actor_label_column(),
                     sa.func.host(transaction.client_addr),
                     activity.old_data["name"].astext,
                     activity.changed_data["name"].astext,
@@ -269,15 +336,16 @@ def write(number: str) -> list[str]:
                 )
                 .select_from(activity)
                 .outerjoin(transaction, activity.transaction_id == transaction.id)
-                .outerjoin(Account, transaction.actor_id == Account.id)
-                .where(activity.id > last_id, activity.table_name == table)
-                .order_by(activity.id)
-            ).all()
+            )
+            stmt = _join_actor(stmt).where(
+                activity.id > last_id, activity.table_name == table
+            )
+            rows = db.session.execute(stmt.order_by(activity.id)).all()
             summary = [tuple(row[:6]) for row in rows]
             expected = [
-                ("insert", ACTOR_ID, ACTOR_NAME, CLIENT_ADDR, None, "old"),
-                ("update", ACTOR_ID, ACTOR_NAME, CLIENT_ADDR, "old", "new"),
-                ("delete", ACTOR_ID, ACTOR_NAME, CLIENT_ADDR, "new", None),
+                ("insert", ACTOR, ACTOR_NAME, CLIENT_ADDR, None, "old"),
+                ("update", ACTOR, ACTOR_NAME, CLIENT_ADDR, "old", "new"),
+                ("delete", ACTOR, ACTOR_NAME, CLIENT_ADDR, "new", None),
             ]
             if summary != expected:
                 problems.append(f"{table} was audited as {summary}")
@@ -293,6 +361,7 @@ def write(number: str) -> list[str]:
 
         _check_staged_document(key, last_id, problems)
         _check_aggregate(problems)
+        _check_all_activities_attributed(problems)
     return problems
 
 

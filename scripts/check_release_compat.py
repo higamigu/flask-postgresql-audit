@@ -129,11 +129,12 @@ def run_step(python: Path, env: dict[str, str], *args: str) -> list[str]:
 
 
 def check_schema(
-    schema: str, previous: Path, current: Path, workdir: Path
+    schema: str, previous: Path, current: Path, workdir: Path, *, actor_cls: bool = True
 ) -> tuple[dict[str, list[str]], list[str]]:
     """Return the problems of each scenario, and the migration's operations."""
-    database = f"pga_compat_{os.getpid()}_{schema or 'default'}"
-    migrations = workdir / f"migrations_{schema or 'default'}"
+    actor_tag = "actor_cls" if actor_cls else "text_actor"
+    database = f"pga_compat_{os.getpid()}_{schema or 'default'}_{actor_tag}"
+    migrations = workdir / f"migrations_{schema or 'default'}_{actor_tag}"
     (migrations / "versions").mkdir(parents=True)
     shutil.copy(COMPAT / "env.py", migrations)
     shutil.copy(ROOT / "tests" / "migrations" / "script.py.mako", migrations)
@@ -141,6 +142,7 @@ def check_schema(
         **os.environ,
         "COMPAT_DATABASE_URL": database_url(database),
         "COMPAT_SCHEMA": schema,
+        "COMPAT_ACTOR_CLS": "1" if actor_cls else "0",
         "PYTHONPATH": str(COMPAT),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
@@ -178,12 +180,12 @@ def check_schema(
 
 
 def report(
-    schema: str,
+    label: str,
     results: dict[str, list[str]],
     operations: list[str],
     known: dict[str, tuple[str, str]],
 ) -> bool:
-    print(f"\n{schema or 'default'} schema")
+    print(f"\n{label}")
     print(f"  migration operations: {', '.join(operations) or 'none'}")
     ok = True
     for scenario, problems in results.items():
@@ -230,16 +232,26 @@ def main() -> int:
             version = installed_version(previous)
             print(f"Comparing {DISTRIBUTION} {version} with this checkout.")
 
+            variants = [
+                ("", False),
+                ("", True),
+                ("audit", False),
+                ("audit", True),
+            ]
             checks = {
-                schema: executor.submit(
-                    check_schema, schema, previous, current, workdir
+                f"{schema or 'default'} schema ({'actor_cls' if actor_cls else 'text actor_id'})": executor.submit(
+                    check_schema,
+                    schema,
+                    previous,
+                    current,
+                    workdir,
+                    actor_cls=actor_cls,
                 )
-                for schema in ("", "audit")
+                for schema, actor_cls in variants
             }
             known = KNOWN_INCOMPATIBLE.get(version, {})
             outcomes = [
-                report(schema, *check.result(), known)
-                for schema, check in checks.items()
+                report(label, *check.result(), known) for label, check in checks.items()
             ]
     return 0 if all(outcomes) else 1
 
