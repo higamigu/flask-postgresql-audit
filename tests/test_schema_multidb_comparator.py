@@ -1391,3 +1391,151 @@ class TestPR206ReviewRegressions:
         assert audit.context["schema_name"] == "public"
         assert audit.context["schema_name"] == "public"
         assert probes == 1
+
+    @pytest.mark.parametrize("event_name", ["engine_connect", "begin"])
+    def test_lazy_probe_preserves_engine_connect_and_begin_listeners(
+        self, tmp_path: Path, event_name: str
+    ):
+        from sqlalchemy import event
+
+        from tests.app import audit as global_audit
+
+        db_name = f"pga_eng_evt_{event_name}_{os.getpid()}"
+        admin = _create_temp_db(db_name)
+        original_entities = alembic_registry._entities.copy()
+        global_audit.remove_listeners()
+        audit = PostgreSQLAudit(actor_id_getter=lambda: "evt-actor")
+        try:
+            tmp_eng = sa.create_engine(_database_url(db_name))
+            with tmp_eng.begin() as conn:
+                conn.execute(sa.text("CREATE SCHEMA tenant"))
+            tmp_eng.dispose()
+
+            app = Flask(f"eng-evt-{event_name}")
+            app.config["SQLALCHEMY_DATABASE_URI"] = _database_url(db_name)
+            db = SQLAlchemy()
+
+            class TenantNote(db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "tenant_note"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                body: Mapped[str]
+
+            db.init_app(app)
+            audit.init_app(app, db)
+
+            with app.app_context():
+                if event_name == "engine_connect":
+
+                    @event.listens_for(db.engine, "engine_connect")
+                    def _on_connect(conn):
+                        conn.execute(sa.text("SET search_path TO tenant, public"))
+                        conn.commit()
+                else:
+
+                    @event.listens_for(db.engine, "begin")
+                    def _on_begin(conn):
+                        conn.execute(sa.text("SET LOCAL search_path TO tenant, public"))
+
+                mig_dir = tmp_path / f"mig_{event_name}"
+                (mig_dir / "versions").mkdir(parents=True)
+                (mig_dir / "script.py.mako").write_text(
+                    (
+                        Path(__file__).parent / "migrations" / "script.py.mako"
+                    ).read_text()
+                )
+                (mig_dir / "env.py").write_text(
+                    "from alembic import context\n"
+                    "from flask_postgresql_audit.alembic import reorder_migration_ops\n"
+                    "cfg = context.config\n"
+                    "app = cfg.attributes['app']\n"
+                    "db = cfg.attributes['db']\n"
+                    "with app.app_context(), db.engine.connect() as conn:\n"
+                    "    conn.dialect.default_schema_name = 'tenant'\n"
+                    "    context.configure(\n"
+                    "        connection=conn,\n"
+                    "        target_metadata=db.metadata,\n"
+                    "        include_schemas=True,\n"
+                    "        process_revision_directives=reorder_migration_ops,\n"
+                    "    )\n"
+                    "    with context.begin_transaction():\n"
+                    "        context.run_migrations()\n"
+                )
+                cfg = Config()
+                cfg.set_main_option("script_location", str(mig_dir))
+                cfg.attributes["app"] = app
+                cfg.attributes["db"] = db
+                command.revision(cfg, message="init", autogenerate=True)
+                command.upgrade(cfg, "head")
+
+                # Reset lazy state to simulate a fresh process hitting the DB via probe
+                state = core._database_states[db]
+                state.default_schema_resolved = False
+                state.resolved_default_schema = None
+
+                assert audit.context["schema_name"] == "tenant"
+
+                note = TenantNote(id=1, body="hello")
+                db.session.add(note)
+                db.session.commit()
+                rows = db.session.execute(audit.fetch_activity(note)).all()
+                assert len(rows) == 1
+                assert rows[0].schema_name == "tenant"
+                assert rows[0].transaction_actor == "evt-actor"
+                db.session.remove()
+                db.engine.dispose()
+        finally:
+            audit.remove_listeners()
+            global_audit.attach_listeners()
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+            _drop_temp_db(admin, db_name)
+
+    def test_concurrent_lazy_resolution_does_not_duplicate_entities(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        from tests.app import audit as global_audit
+
+        db_name = f"pga_conc_lazy_{os.getpid()}"
+        admin = _create_temp_db(db_name)
+        original_entities = alembic_registry._entities.copy()
+        global_audit.remove_listeners()
+        audit = PostgreSQLAudit()
+        try:
+            tmp_eng = sa.create_engine(_database_url(db_name))
+            with tmp_eng.begin() as conn:
+                conn.execute(sa.text("CREATE SCHEMA conc_schema"))
+            tmp_eng.dispose()
+
+            app = Flask("conc-lazy")
+            app.config["SQLALCHEMY_DATABASE_URI"] = _database_url(db_name)
+            app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+                "connect_args": {"options": "-c search_path=conc_schema,public"}
+            }
+            db = SQLAlchemy()
+
+            class ConcItem(db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "conc_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            db.init_app(app)
+            audit.init_app(app, db)
+            state = core._database_states[db]
+            expected_count = len(state.pg_audit_entities)
+
+            def resolve():
+                with app.app_context():
+                    return audit.context["schema_name"]
+
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                results = [f.result() for f in [ex.submit(resolve) for _ in range(8)]]
+
+            assert results == ["conc_schema"] * 8
+            assert len(state.pg_audit_entities) == expected_count
+            with app.app_context():
+                db.engine.dispose()
+        finally:
+            audit.remove_listeners()
+            global_audit.attach_listeners()
+            alembic_registry._entities.clear()
+            alembic_registry._entities.update(original_entities)
+            _drop_temp_db(admin, db_name)
