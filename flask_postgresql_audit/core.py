@@ -1581,7 +1581,7 @@ class _DatabaseState:
         self.audit = audit
         self._app_ref: ref[Flask] = ref(app)
         self._db_ref: ref[SQLAlchemy] = ref(db)
-        self.base = base
+        self._base_ref: ref[type[orm.DeclarativeBase]] = ref(base)
         self.transaction_cls = transaction_cls
         self.activity_cls = activity_cls
         self.schema_name = schema_name
@@ -1611,6 +1611,10 @@ class _DatabaseState:
     def db(self) -> SQLAlchemy | None:
         return self._db_ref()
 
+    @property
+    def base(self) -> type[orm.DeclarativeBase] | None:
+        return self._base_ref()
+
 
 _database_states: WeakKeyDictionary[SQLAlchemy, _DatabaseState] = WeakKeyDictionary()
 
@@ -1631,19 +1635,84 @@ def _db_owns_engine(db: SQLAlchemy | None, engine: sa.Engine) -> bool:
     app_engines = getattr(db, "_app_engines", None)
     if not isinstance(app_engines, Mapping):
         return False
+    target_pool = getattr(engine, "pool", None)
     return any(
-        isinstance(engines, Mapping) and engine in engines.values()
+        isinstance(engines, Mapping)
+        and any(
+            e is engine
+            or (target_pool is not None and getattr(e, "pool", None) is target_pool)
+            for e in engines.values()
+        )
         for engines in app_engines.values()
     )
 
 
+def _pool_is_exhausted(pool: t.Any) -> bool:
+    size_fn = getattr(pool, "size", None)
+    checkedout_fn = getattr(pool, "checkedout", None)
+    if not callable(size_fn) or not callable(checkedout_fn):
+        return False
+    max_overflow = getattr(pool, "_max_overflow", -1)
+    if not isinstance(max_overflow, int) or max_overflow < 0:
+        return False
+    size = size_fn()
+    checkedout = checkedout_fn()
+    return (
+        isinstance(size, int)
+        and isinstance(checkedout, int)
+        and checkedout >= size + max_overflow
+    )
+
+
 class PostgreSQLAudit:
-    Activity: t.Any
-    Transaction: t.Any
     pg_audit_classes: set[type[Audit]]
     pg_audit_entities: OrderedSet[ReplaceableEntity]
 
     options: dict[str, t.Any]
+
+    @property
+    def Activity(self) -> t.Any:
+        state = self._active_state()
+        if state is not None:
+            return state.activity_cls
+        if self._activity_cls is not None:
+            return self._activity_cls
+        raise AttributeError("Activity")
+
+    @Activity.setter
+    def Activity(self, value: t.Any) -> None:
+        self._activity_cls = value
+
+    @property
+    def Transaction(self) -> t.Any:
+        state = self._active_state()
+        if state is not None:
+            return state.transaction_cls
+        if self._transaction_cls is not None:
+            return self._transaction_cls
+        raise AttributeError("Transaction")
+
+    @Transaction.setter
+    def Transaction(self, value: t.Any) -> None:
+        self._transaction_cls = value
+
+    def activity_model(self, db: SQLAlchemy) -> t.Any:
+        """Return the ``PGAuditActivity`` model class for ``db``."""
+        state = _database_states.get(db)
+        if state is None or state.audit is not self:
+            raise ImproperlyConfigured(
+                "PostgreSQLAudit is not initialized on the given SQLAlchemy instance."
+            )
+        return state.activity_cls
+
+    def transaction_model(self, db: SQLAlchemy) -> t.Any:
+        """Return the ``PGAuditTransaction`` model class for ``db``."""
+        state = _database_states.get(db)
+        if state is None or state.audit is not self:
+            raise ImproperlyConfigured(
+                "PostgreSQLAudit is not initialized on the given SQLAlchemy instance."
+            )
+        return state.transaction_cls
 
     @property
     def pg_audit_enabled(self) -> bool:
@@ -1710,6 +1779,8 @@ class PostgreSQLAudit:
         self.options = kw
         self._app_ref: ref[Flask] | None = None
         self._db_ref: ref[SQLAlchemy] | None = None
+        self._activity_cls: t.Any = None
+        self._transaction_cls: t.Any = None
         self._resolved_default_schema: str | None = None
         self._metadata_states: WeakKeyDictionary[sa.MetaData, ref[_DatabaseState]] = (
             WeakKeyDictionary()
@@ -1718,6 +1789,9 @@ class PostgreSQLAudit:
             WeakKeyDictionary()
         )
         self._app_states: WeakKeyDictionary[Flask, ref[_DatabaseState]] = (
+            WeakKeyDictionary()
+        )
+        self._pool_states: WeakKeyDictionary[sa.Pool, ref[_DatabaseState]] = (
             WeakKeyDictionary()
         )
         self._initializing_state: _DatabaseState | None = None
@@ -1760,34 +1834,89 @@ class PostgreSQLAudit:
             raise ImproperlyConfigured(
                 "PostgreSQL 14 or newer is required; the server reports "
                 f"server_version_num {version}. Upgrade PostgreSQL before "
-                "initializing PostgreSQLAudit."
+                "using PostgreSQLAudit."
             )
 
     def _probe_database(
         self, app: Flask, db: SQLAlchemy, *, has_override: bool = False
     ) -> tuple[str | None, t.Any]:
+        schema: str | None = None
+        version: t.Any = None
         try:
-            with app.app_context(), db.engine.connect() as connection:
-                version = connection.scalar(
-                    sa.text("SHOW server_version_num"), execution_options=_NOT_STREAMED
-                )
-                schema = connection.scalar(
-                    sa.text("SELECT current_schema()"), execution_options=_NOT_STREAMED
-                )
-                # Do not return a startup-inspected connection to the pool;
-                # it could be inherited across fork by a preloaded worker.
-                connection.detach()
+            with app.app_context():
+                probed = False
+                session_attr = getattr(db, "session", None)
+                if isinstance(session_attr, orm.scoped_session) and (
+                    session_attr.registry.has()
+                ):
+                    for open_conn in _open_connections(session_attr()):
+                        if (
+                            open_conn.closed
+                            or open_conn.invalidated
+                            or open_conn.dialect.name != "postgresql"
+                        ):
+                            continue
+                        try:
+                            version = open_conn.scalar(
+                                sa.text("SHOW server_version_num"),
+                                execution_options=_NOT_STREAMED,
+                            )
+                            schema = open_conn.scalar(
+                                sa.text("SELECT current_schema()"),
+                                execution_options=_NOT_STREAMED,
+                            )
+                            probed = True
+                            break
+                        except SQLAlchemyError:
+                            # E.g. open connection is in a failed transaction.
+                            continue
+                if not probed:
+                    engine = db.engine
+                    if isinstance(engine, sa.Engine) and _pool_is_exhausted(
+                        engine.pool
+                    ):
+                        creator = getattr(engine.pool, "_creator", None)
+                        probe_engine = sa.create_engine(
+                            engine.url,
+                            creator=creator,
+                            poolclass=sa.pool.NullPool,
+                        )
+                        try:
+                            with probe_engine.connect() as connection:
+                                version = connection.scalar(
+                                    sa.text("SHOW server_version_num"),
+                                    execution_options=_NOT_STREAMED,
+                                )
+                                schema = connection.scalar(
+                                    sa.text("SELECT current_schema()"),
+                                    execution_options=_NOT_STREAMED,
+                                )
+                        finally:
+                            probe_engine.dispose()
+                    else:
+                        with engine.connect() as connection:
+                            version = connection.scalar(
+                                sa.text("SHOW server_version_num"),
+                                execution_options=_NOT_STREAMED,
+                            )
+                            schema = connection.scalar(
+                                sa.text("SELECT current_schema()"),
+                                execution_options=_NOT_STREAMED,
+                            )
+                            # Do not return a probed connection to the pool;
+                            # it could be inherited across fork by a preloaded worker.
+                            connection.detach()
         except (SQLAlchemyError, OSError, RuntimeError) as exc:
             if has_override:
                 logger.warning(
-                    "Could not inspect PostgreSQL database at init_app(); using "
+                    "Could not inspect PostgreSQL database; using "
                     "the default_schema override and skipping the server "
                     "version check: %s",
                     exc,
                 )
             else:
                 logger.warning(
-                    "Could not inspect PostgreSQL database at init_app(); using "
+                    "Could not inspect PostgreSQL database; using "
                     "public as the default schema and skipping the server "
                     "version check. Pass default_schema= explicitly if the "
                     "default schema is not public: %s",
@@ -1895,19 +2024,59 @@ class PostgreSQLAudit:
         own = self._own_states()
         if len(own) <= 1:
             return own[0] if own else self._active_state()
+
+        engine: sa.Engine | None = None
         if connection is not None:
             engine = connection.engine
+        elif session is not None:
+            bind = getattr(session, "bind", None)
+            if bind is not None:
+                engine = bind.engine
+            else:
+                open_conns = _open_connections(session)
+                if open_conns:
+                    engine = next(iter(open_conns)).engine
+                else:
+                    with suppress(UnboundExecutionError):
+                        engine = session.get_bind().engine
+
+        if engine is not None:
             for candidate in own:
                 if _db_owns_engine(candidate.db, engine):
                     return candidate
+            pool = getattr(engine, "pool", None)
+            if pool is not None:
+                cached_ref = self._pool_states.get(pool)
+                cached = cached_ref() if cached_ref is not None else None
+                if cached is not None and cached in own:
+                    return cached
+
         if session is not None:
+            matched: set[_DatabaseState] = set()
+            for obj in (
+                *session.new,
+                *session.dirty,
+                *session.deleted,
+                *session.identity_map.values(),
+            ):
+                registry = getattr(type(obj), "registry", None)
+                candidate = self._state_for_registry(registry)
+                if candidate is not None and candidate in own:
+                    matched.add(candidate)
+            if len(matched) == 1:
+                return next(iter(matched))
+
+        if connection is not None and isinstance(connection, sa.Connection):
             for candidate in own:
-                try:
-                    bind = session.get_bind(mapper=candidate.transaction_cls.__mapper__)
-                except UnboundExecutionError:
-                    continue
-                if connection is None or bind.engine is connection.engine:
+                if (
+                    self._fetch_transaction_column_type(connection, state=candidate)
+                    is not None
+                ):
+                    pool = getattr(connection.engine, "pool", None)
+                    if pool is not None and not _is_alembic_context_active():
+                        self._pool_states[pool] = ref(candidate)
                     return candidate
+
         return self._active_state()
 
     def _probe_connection(
@@ -2035,6 +2204,14 @@ class PostgreSQLAudit:
             return
         if state is None:
             state = self._active_state()
+        if connection.engine not in self._verified_engines:
+            raw_version = connection.scalar(
+                sa.text("SHOW server_version_num"), execution_options=_NOT_STREAMED
+            )
+            if isinstance(raw_version, (int, str)) and not isinstance(
+                raw_version, bool
+            ):
+                self._validate_server_version(raw_version)
         self._validate_default_schema_alignment(connection, state=state)
         if self._default_schema_override is not None:
             return
@@ -2043,7 +2220,7 @@ class PostgreSQLAudit:
         schema, _ = self._probe_connection(
             connection,
             has_override=False,
-            check_version=not _is_alembic_context_active(),
+            check_version=False,
         )
         if schema is not None:
             self._apply_resolved_default_schema(state, schema)
@@ -2135,7 +2312,26 @@ class PostgreSQLAudit:
                     sa.text("SHOW server_version_num"), execution_options=_NOT_STREAMED
                 ).scalar()
                 self._validate_server_version(raw_version)
-                self._validate_default_schema_alignment(connection, state=state)
+                bind = (
+                    None
+                    if session is None
+                    else self._transaction_bind(session, state=state)
+                )
+                is_audit_bind = session is None or (
+                    bind is not None
+                    and getattr(bind.engine, "pool", bind.engine)
+                    is getattr(engine, "pool", engine)
+                )
+                if is_audit_bind:
+                    self._validate_default_schema_alignment(connection, state=state)
+                    if (
+                        state is not None
+                        and not state.default_schema_resolved
+                        and self._default_schema_override is None
+                    ):
+                        self._ensure_state_resolved_on_connection(
+                            connection, state=state
+                        )
             type_name = self._fetch_transaction_column_type(connection, state=state)
             if current is not None:
                 current.column_type = type_name
@@ -2946,6 +3142,7 @@ class PostgreSQLAudit:
         ):
             return
         connection = session.connection(bind_arguments={"bind": bind})
+        state = self._state_for_session(session, connection)
         if self._is_autocommit(connection):
             return
         transaction = connection.get_transaction()
