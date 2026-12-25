@@ -374,6 +374,97 @@ class TestActorFkBehavior:
                 with app2.app_context():
                     db2.engine.dispose()
 
+    def test_quoted_non_default_actor_schema_toggle_online_and_offline(self, tmp_path):
+        """Toggling actor_fk / actor_ondelete with an actor model in a quoted,
+        non-default schema outside search_path works both online and in offline
+        `--sql` mode, and create-only uses SHARE ROW EXCLUSIVE on the actor table."""
+        from typing import ClassVar
+
+        from alembic import command
+
+        actor_schema = "My Auth"
+        first = PostgreSQLAudit(
+            schema_name=audit.schema_name,
+            actor_cls="Account",
+            actor_fk=True,
+        )
+        with migration_project(tmp_path / "m", first) as project:
+            project.include_schemas = True
+            project.execute(f'CREATE SCHEMA "{actor_schema}"')
+
+            class Account(project.db.Model):  # ty: ignore[unsupported-base]
+                __tablename__ = "acct_quoted"
+                __table_args__: ClassVar[dict[str, str]] = {"schema": actor_schema}
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "item_quoted_actor"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+
+            def switch_audit(rev_id: str, **audit_kwargs) -> str:
+                app2 = Flask(f"quoted-actor-{rev_id}")
+                app2.config["SQLALCHEMY_DATABASE_URI"] = project.app.config[
+                    "SQLALCHEMY_DATABASE_URI"
+                ]
+                db2 = SQLAlchemy(app2)
+
+                class Account2(db2.Model):  # ty: ignore[unsupported-base]
+                    __tablename__ = "acct_quoted"
+                    __table_args__: ClassVar[dict[str, str]] = {"schema": actor_schema}
+                    id: Mapped[int] = mapped_column(primary_key=True)
+
+                class Item2(db2.Model, Audit):  # ty: ignore[unsupported-base]
+                    __tablename__ = "item_quoted_actor"
+                    id: Mapped[int] = mapped_column(primary_key=True)
+
+                nxt = PostgreSQLAudit(
+                    schema_name=audit.schema_name,
+                    actor_cls="Account2",
+                    **audit_kwargs,
+                )
+                orig_db, orig_audit = project.db, project.audit
+                orig_audit.remove_listeners()
+                try:
+                    nxt.init_app(app2, db2)
+                    with app2.app_context():
+                        project.db = db2
+                        project.audit = nxt
+                        return project.revision(rev_id)
+                finally:
+                    project.db, project.audit = orig_db, orig_audit
+                    nxt.remove_listeners()
+                    with app2.app_context():
+                        db2.engine.dispose()
+
+            # 1 -> 2: drop FK (actor_fk=True -> False); test offline --sql!
+            rev2 = switch_audit("2", actor_fk=False)
+            assert "%" not in rev2
+            assert "SHARE ROW EXCLUSIVE MODE" in rev2  # downgrade create-only lock
+            assert "My Auth" in rev2
+            project.apply_offline(command.upgrade, "1:2")
+            project.apply_offline(command.downgrade, "2:1")
+            project.upgrade()
+
+            # 2 -> 3: recreate FK with SET NULL in quoted schema; test online + offline
+            rev3 = switch_audit("3", actor_fk=True, actor_ondelete="SET NULL")
+            assert '"My Auth".acct_quoted' in rev3
+            assert "SHARE ROW EXCLUSIVE MODE" in rev3
+            project.apply_offline(command.upgrade, "2:3")
+            project.apply_offline(command.downgrade, "3:2")
+            project.upgrade()
+
+            # 3 -> 4: change actor_ondelete (drop + create); locks new then old then tx
+            rev4 = switch_audit("4", actor_fk=True, actor_ondelete="RESTRICT")
+            assert '"My Auth".acct_quoted' in rev4
+            assert "pg_catalog.pg_constraint" in rev4
+            project.apply_offline(command.upgrade, "3:4")
+            project.downgrade("1")
+            project.upgrade()
+
     def test_actor_fk_and_ondelete_migrations_roundtrip(self, tmp_path):
         """Switching actor_fk True -> False -> True and changing actor_ondelete
         all generate clean upgrade/downgrade migrations."""

@@ -351,6 +351,24 @@ class TestTransactionContextBlock:
             ("alice", "10.0.0.1", None, "session"),
         ]
 
+    def test_explicit_client_addr_tolerates_failing_getter_when_logged_in(
+        self, row_id, monkeypatch
+    ):
+        monkeypatch.setattr(audit, "get_actor_id", lambda: "alice")
+
+        def broken_addr():
+            raise RuntimeError("no request context")
+
+        monkeypatch.setattr(audit, "get_client_addr", broken_addr)
+        with (
+            audit.transaction_context(client_addr="10.0.0.5"),
+            Session(db.engine) as session,
+        ):
+            session.add(Article(id=row_id, name="ok"))
+            session.commit()
+
+        assert tx_details(row_id) == [("alice", "10.0.0.5", None, "session")]
+
     def test_thread_and_async_isolation(self):
         row_ids = [next(_row_ids) for _ in range(4)]
         engine = db.engine
