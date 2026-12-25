@@ -1,0 +1,218 @@
+"""Tests for audit trail hardening, revoke_cmd removal, and disable_roles (#45)."""
+
+from __future__ import annotations
+
+import uuid
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.orm import Mapped, Session, mapped_column
+
+from flask_postgresql_audit import Audit, PostgreSQLAudit
+from tests.app import audit
+from tests.migration_project import migration_project
+
+
+class TestDeadRevokeCmdRemoved:
+    def test_context_does_not_include_revoke_cmd(self):
+        local_audit = PostgreSQLAudit(schema_name="audit")
+        assert "revoke_cmd" not in local_audit.context
+
+
+class TestDisableRolesOption:
+    @pytest.mark.parametrize(
+        "bad_roles", ["admin", b"admin", [123], [""], ['a"b'], ["a\\b"]]
+    )
+    def test_invalid_disable_roles_rejected(self, bad_roles):
+        with pytest.raises((TypeError, ValueError)):
+            PostgreSQLAudit(disable_roles=bad_roles)  # type: ignore[arg-type]
+
+    def test_disable_roles_blocks_unprivileged_role_and_allows_listed_role(
+        self, tmp_path
+    ):
+        admin_role = f"pga_admin_{uuid.uuid4().hex[:10]}"
+        app_role = f"pga_app_{uuid.uuid4().hex[:10]}"
+        local_audit = PostgreSQLAudit(
+            schema_name=audit.schema_name,
+            actor_id_getter=lambda: "hardened_actor",
+            client_address_getter=lambda: "127.0.0.1",
+            disable_roles=[admin_role],
+        )
+        with migration_project(tmp_path / "m", local_audit) as project:
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "hard_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                name: Mapped[str]
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            project.check()
+
+            schema = local_audit.context["schema_prefix"].rstrip(".")
+            with project.db.engine.begin() as conn:
+                for role in (admin_role, app_role):
+                    conn.execute(sa.text(f"CREATE ROLE {role}"))
+                    conn.execute(
+                        sa.text(f"GRANT USAGE ON SCHEMA public, {schema} TO {role}")
+                    )
+                    conn.execute(
+                        sa.text(
+                            f"GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE "
+                            f"ON hard_item TO {role}"
+                        )
+                    )
+            try:
+                # App role attempts to bypass auditing via audit.disable() AND raw SET LOCAL
+                with Session(project.db.engine) as s:
+                    s.execute(sa.text(f"SET LOCAL ROLE {app_role}"))
+                    with local_audit.disable(s):
+                        s.add(Item(id=1, name="app_disable"))
+                        s.flush()
+                    s.execute(sa.text("SET LOCAL flask_pga.enable_audit = 'false'"))
+                    s.execute(
+                        sa.update(Item.__table__)
+                        .where(Item.id == 1)
+                        .values(name="app_guc")
+                    )
+                    s.commit()
+
+                # Admin role in disable_roles CAN disable auditing
+                with Session(project.db.engine) as s:
+                    s.execute(sa.text(f"SET LOCAL ROLE {admin_role}"))
+                    with local_audit.disable(s):
+                        s.add(Item(id=2, name="admin_disabled"))
+                        s.flush()
+                    s.commit()
+
+                # Admin role normal write IS still audited
+                with Session(project.db.engine) as s:
+                    s.execute(sa.text(f"SET LOCAL ROLE {admin_role}"))
+                    s.add(Item(id=3, name="admin_audited"))
+                    s.commit()
+
+                with Session(project.db.engine) as s:
+                    rows = s.execute(local_audit.fetch_activity(Item)).all()
+                    keys_verbs = [(r.row_key, r.verb) for r in reversed(rows)]
+                    assert keys_verbs == [
+                        (["1"], "insert"),
+                        (["1"], "update"),
+                        (["3"], "insert"),
+                    ]
+            finally:
+                with project.db.engine.begin() as conn:
+                    for role in (admin_role, app_role):
+                        conn.execute(sa.text(f"DROP OWNED BY {role}"))
+                        conn.execute(sa.text(f"DROP ROLE {role}"))
+
+    def test_empty_disable_roles_prevents_everyone_from_disabling(self, tmp_path):
+        local_audit = PostgreSQLAudit(
+            schema_name=audit.schema_name,
+            actor_id_getter=lambda: "always_on",
+            disable_roles=[],
+        )
+        with migration_project(tmp_path / "m", local_audit) as project:
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "always_on_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                name: Mapped[str]
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            project.check()
+
+            with Session(project.db.engine) as s:
+                with local_audit.disable(s):
+                    s.add(Item(id=1, name="still_audited"))
+                    s.flush()
+                s.commit()
+
+            with Session(project.db.engine) as s:
+                rows = s.execute(local_audit.fetch_activity(Item)).all()
+                assert len(rows) == 1
+                assert rows[0].verb == "insert"
+
+
+class TestHardenedRoleIntegration:
+    def test_minimal_privilege_app_role_cannot_tamper_with_audit_trail(self, tmp_path):
+        """An app role with only audited-table DML + SELECT on audit tables can write/read
+        activities with actor attribution, but cannot UPDATE/DELETE/TRUNCATE audit tables
+        or disable triggers."""
+        app_role = f"pga_minapp_{uuid.uuid4().hex[:10]}"
+        local_audit = PostgreSQLAudit(
+            schema_name=audit.schema_name,
+            actor_id_getter=lambda: "minapp_actor",
+            client_address_getter=lambda: "127.0.0.1",
+            disable_roles=[],
+        )
+        with migration_project(tmp_path / "m", local_audit) as project:
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "minapp_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                name: Mapped[str]
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+
+            schema = local_audit.context["schema_prefix"].rstrip(".")
+            prefix = local_audit.context["schema_prefix"]
+            with project.db.engine.begin() as conn:
+                conn.execute(sa.text(f"CREATE ROLE {app_role}"))
+                conn.execute(
+                    sa.text(f"GRANT USAGE ON SCHEMA public, {schema} TO {app_role}")
+                )
+                conn.execute(
+                    sa.text(
+                        f"GRANT SELECT, INSERT, UPDATE, DELETE ON minapp_item TO {app_role}"
+                    )
+                )
+                conn.execute(
+                    sa.text(
+                        f"GRANT SELECT ON {prefix}pga_activity, {prefix}pga_transaction "
+                        f"TO {app_role}"
+                    )
+                )
+                conn.execute(
+                    sa.text(
+                        f"REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON "
+                        f"{prefix}pga_activity, {prefix}pga_transaction FROM {app_role}, PUBLIC"
+                    )
+                )
+            try:
+                # 1. App role can write audited rows with attribution AND read fetch_activity()
+                with Session(project.db.engine) as s:
+                    s.execute(sa.text(f"SET LOCAL ROLE {app_role}"))
+                    item = Item(id=1, name="hello")
+                    s.add(item)
+                    s.flush()
+                    rows = s.execute(local_audit.fetch_activity(item)).all()
+                    assert len(rows) == 1
+                    assert rows[0].verb == "insert"
+                    assert rows[0].transaction_actor == "minapp_actor"
+                    s.commit()
+
+                # 2. App role cannot tamper with audit tables or disable triggers
+                tamper_statements = [
+                    f"DELETE FROM {prefix}pga_activity",
+                    f"UPDATE {prefix}pga_activity SET verb = 'fake'",
+                    f"TRUNCATE {prefix}pga_activity",
+                    f"DELETE FROM {prefix}pga_transaction",
+                    f"UPDATE {prefix}pga_transaction SET actor_id = 'fake'",
+                    "ALTER TABLE minapp_item DISABLE TRIGGER ALL",
+                ]
+                for stmt in tamper_statements:
+                    with Session(project.db.engine) as s:
+                        s.execute(sa.text(f"SET LOCAL ROLE {app_role}"))
+                        with pytest.raises(ProgrammingError):
+                            s.execute(sa.text(stmt))
+                        s.rollback()
+            finally:
+                with project.db.engine.begin() as conn:
+                    conn.execute(sa.text(f"DROP OWNED BY {app_role}"))
+                    conn.execute(sa.text(f"DROP ROLE {app_role}"))

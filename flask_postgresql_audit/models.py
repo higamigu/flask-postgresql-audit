@@ -27,6 +27,7 @@ def activity_model_factory(
     transaction_cls: type[TransactionBase],
     activity_base: type[ActivityBase] = ActivityBase,
     schema_name: str | None = None,
+    transaction_fk: bool = False,
     **kwargs,
 ):
     class PGAuditActivity(base_cls, activity_base):  # ty: ignore[unsupported-base]
@@ -45,8 +46,22 @@ def activity_model_factory(
             {"schema": schema_name},
         )
 
-        transaction_id = mapped_column(sa.BigInteger, sa.ForeignKey(transaction_cls.id))
-        transaction = relationship(transaction_cls, backref="activities")
+        @declared_attr
+        def transaction_id(cls):
+            if transaction_fk:
+                return mapped_column(sa.BigInteger, sa.ForeignKey(transaction_cls.id))
+            return mapped_column(sa.BigInteger)
+
+        @declared_attr
+        def transaction(cls):
+            if transaction_fk:
+                return relationship(transaction_cls, backref="activities")
+            return relationship(
+                transaction_cls,
+                primaryjoin=lambda: cls.transaction_id == transaction_cls.id,
+                foreign_keys=lambda: [cls.transaction_id],
+                backref="activities",
+            )
 
     return PGAuditActivity
 

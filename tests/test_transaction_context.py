@@ -114,7 +114,11 @@ def transactions_of(row_id: int, table_name: str = "article") -> list[tuple]:
                     sa.func.host(transaction.c.client_addr),
                     transaction.c.source,
                 )
-                .select_from(activity.outerjoin(transaction))
+                .select_from(
+                    activity.outerjoin(
+                        transaction, activity.c.transaction_id == transaction.c.id
+                    )
+                )
                 .where(
                     activity.c.table_name == table_name,
                     activity.c.row_key == [str(row_id)],
@@ -1508,6 +1512,66 @@ class TestSource:
             (None, None, "trigger"),
         ]
 
+    def test_other_client_clearing_actor_id_starts_unattributed_row(self, row_id):
+        """Clearing flask_pga.actor_id to '' in direct SQL must not reuse earlier actor (#197)."""
+        with db.engine.begin() as connection:
+            connection.execute(
+                sa.text("SELECT set_config('flask_pga.actor_id', 'nightly-job', true)")
+            )
+            connection.execute(sa.insert(Article.__table__).values(id=row_id, name="a"))
+            connection.execute(
+                sa.text("SELECT set_config('flask_pga.actor_id', '', true)")
+            )
+            table = Article.__table__
+            connection.execute(
+                sa.update(table).where(table.c.id == row_id).values(name="b")
+            )
+        assert transactions_of(row_id) == [
+            ("nightly-job", None, "trigger"),
+            (None, None, "trigger"),
+        ]
+
+    def test_other_client_clearing_client_addr_starts_unattributed_row(self, row_id):
+        """Clearing flask_pga.client_addr to '' in direct SQL must not reuse earlier addr (#197)."""
+        with db.engine.begin() as connection:
+            connection.execute(
+                sa.text("SELECT set_config('flask_pga.client_addr', '10.0.0.1', true)")
+            )
+            connection.execute(sa.insert(Article.__table__).values(id=row_id, name="a"))
+            connection.execute(
+                sa.text("SELECT set_config('flask_pga.client_addr', '', true)")
+            )
+            table = Article.__table__
+            connection.execute(
+                sa.update(table).where(table.c.id == row_id).values(name="b")
+            )
+        assert transactions_of(row_id) == [
+            (None, "10.0.0.1", "trigger"),
+            (None, None, "trigger"),
+        ]
+
+    def test_other_client_clearing_actor_id_keeps_client_addr(self, row_id):
+        """Clearing actor_id while keeping client_addr starts a new row with NULL actor (#197)."""
+        with db.engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    "SELECT set_config('flask_pga.actor_id', 'nightly-job', true), "
+                    "set_config('flask_pga.client_addr', '10.0.0.1', true)"
+                )
+            )
+            connection.execute(sa.insert(Article.__table__).values(id=row_id, name="a"))
+            connection.execute(
+                sa.text("SELECT set_config('flask_pga.actor_id', '', true)")
+            )
+            table = Article.__table__
+            connection.execute(
+                sa.update(table).where(table.c.id == row_id).values(name="b")
+            )
+        assert transactions_of(row_id) == [
+            ("nightly-job", "10.0.0.1", "trigger"),
+            (None, "10.0.0.1", "trigger"),
+        ]
+
     @pytest.mark.parametrize("anonymous", [True, False])
     def test_session_that_joins_a_transaction(self, row_id, monkeypatch, anonymous):
         """The row of the trigger gets the actor, and so do its activities."""
@@ -1807,7 +1871,11 @@ class TestTwoDatabases:
         transaction = project.audit.Transaction.__table__
         statement = (
             sa.select(transaction.c.actor_id)
-            .select_from(activity.outerjoin(transaction))
+            .select_from(
+                activity.outerjoin(
+                    transaction, activity.c.transaction_id == transaction.c.id
+                )
+            )
             .order_by(activity.c.id)
         )
         with project.db.engine.connect() as connection:
@@ -1946,7 +2014,11 @@ class TestBeforeTheMigration:
                 sa.select(
                     transaction.c.actor_id, sa.func.host(transaction.c.client_addr)
                 )
-                .select_from(activity.outerjoin(transaction))
+                .select_from(
+                    activity.outerjoin(
+                        transaction, activity.c.transaction_id == transaction.c.id
+                    )
+                )
                 .where(
                     activity.c.native_transaction_id == sa.func.pg_current_xact_id(),
                     activity.c.table_name == table_name,
@@ -2069,26 +2141,13 @@ class TestBeforeTheMigration:
 
 
 @contextlib.contextmanager
-def rows_of_1_3_code(connection: sa.Connection):
-    """Write the transaction row like 1.3.x, which does not send the settings."""
-    prefix = audit.context["schema_prefix"]
-    current = (
-        "native_transaction_id = pg_current_xact_id() "
-        "AND issued_at >= timezone('UTC', now())"
-    )
+def settings_of_1_4_code(connection: sa.Connection):
+    """Send transaction settings like 1.4.x, which does not set ``flask_pga._tx_ref``."""
     connection.execute(
         sa.text(
-            f"UPDATE {prefix}pga_transaction SET actor_id = 'old_code' WHERE {current} "
-            "AND actor_id IS NULL AND client_addr IS NULL"
-        )
-    )
-    connection.execute(
-        sa.text(
-            f"INSERT INTO {prefix}pga_transaction "
-            "(native_transaction_id, issued_at, actor_id) "
-            "SELECT pg_current_xact_id(), timezone('UTC', now()), 'old_code' "
-            f"WHERE NOT EXISTS (SELECT FROM {prefix}pga_transaction WHERE {current}) "
-            "ON CONFLICT DO NOTHING"
+            "SELECT set_config('flask_pga.actor_id', 'old_code', true), "
+            "set_config('flask_pga.client_addr', '127.0.0.1', true), "
+            "set_config('flask_pga.source', 'session', true)"
         )
     )
     yield
@@ -2102,7 +2161,7 @@ def test_code_of_the_previous_release_after_the_migration(row_id, direct_write_f
     with db.engine.begin() as connection:
         if direct_write_first:
             connection.execute(insert)
-        with rows_of_1_3_code(connection):
+        with settings_of_1_4_code(connection):
             if not direct_write_first:
                 connection.execute(insert)
             connection.execute(

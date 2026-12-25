@@ -42,12 +42,13 @@ from .alembic.setup import (
     unregister_entities,
 )
 from .models import activity_model_factory, transaction_model_factory
-from .utils import load_template, quote_identifier
+from .utils import load_template, quote_identifier, quote_sql_literal
 
 logger = logging.getLogger(__name__)
 
 MIN_POSTGRES_SERVER_VERSION_NUM = 140000
 _ALLOWED_AUDIT_OPTIONS = frozenset({"jsonb_subtract_verbose"})
+_TX_REF_RE = re.compile(r"^([0-9]+),\(([0-9]+),([0-9]+)\)$")
 
 
 def _is_alembic_context_active() -> bool:
@@ -446,9 +447,9 @@ event.listen(orm.Mapper, "mapper_configured", _configure_audit_mapper)
 _registry_audits: WeakKeyDictionary[orm.registry, "PostgreSQLAudit"] = (
     WeakKeyDictionary()
 )
-_audit_args_validation_cache: WeakKeyDictionary[type[Audit], tuple[str, ...]] = (
-    WeakKeyDictionary()
-)
+_audit_args_validation_cache: WeakKeyDictionary[
+    type[Audit], tuple[tuple[str, ...], bool]
+] = WeakKeyDictionary()
 
 
 def _validate_configured_audit_args() -> None:
@@ -530,12 +531,18 @@ def _validate_audit_args(
         raise ImproperlyConfigured(
             f"{model_name}.__audit_args__ must be a mapping; got {type(args).__name__}"
         )
-    unknown_keys = sorted(set(args) - {"exclude"})
+    unknown_keys = sorted(set(args) - {"exclude", "truncate"})
     if unknown_keys:
         names = ", ".join(unknown_keys)
         raise ImproperlyConfigured(
             f"{model_name}.__audit_args__ contains unsupported key(s): {names}; "
-            "supported keys: exclude"
+            "supported keys: exclude, truncate"
+        )
+    truncate = args.get("truncate", True)
+    if not isinstance(truncate, bool):
+        raise ImproperlyConfigured(
+            f"{model_name}.__audit_args__['truncate'] must be a bool; "
+            f"got {type(truncate).__name__}"
         )
     exclude = args.get("exclude", [])
     if isinstance(exclude, (str, bytes)):
@@ -567,7 +574,7 @@ def _validate_audit_args(
         )
     if not check_columns:
         return columns
-    cache_key = tuple(columns)
+    cache_key = (tuple(columns), truncate)
     if _audit_args_validation_cache.get(cls) == cache_key:
         return columns
     mapper = mapper or sa.inspect(cls)
@@ -587,6 +594,15 @@ def _validate_audit_args(
             f"would be recorded. Add Audit to {owner_name} and generate a migration, "
             f"which audits all rows of the table, or remove Audit from {model_name}."
         )
+    if table_owner is not cls and "truncate" in args and issubclass(table_owner, Audit):
+        owner_truncate = _audit_truncate_enabled(table_owner)
+        if truncate != owner_truncate:
+            raise ImproperlyConfigured(
+                f"{model_name}.__audit_args__['truncate'] is {truncate!r}, but the "
+                f"triggers of that table use {table_owner.__name__}.__audit_args__, "
+                f"which sets 'truncate' to {owner_truncate!r}. Configure 'truncate' "
+                f"on {table_owner.__name__}.__audit_args__ instead."
+            )
     table_columns = {column.name for table in owners for column in table.c}
     missing = [column for column in columns if column not in table_columns]
     concrete = next((m for m in mapper.iterate_to_root() if m.concrete), None)
@@ -648,6 +664,14 @@ def _excluded_columns(owner: type[t.Any], cls: type[Audit]) -> list[str]:
     # A table whose class is not audited has no triggers to agree with.
     config = owner if issubclass(owner, Audit) else cls
     return _validate_audit_args(config, check_columns=False)
+
+
+def _audit_truncate_enabled(
+    cls: type[Audit],
+    mapper: orm.Mapper[t.Any] | None = None,
+) -> bool:
+    _validate_audit_args(cls, mapper, check_columns=False)
+    return bool(cls.__audit_args__.get("truncate", True))
 
 
 def is_object_modified(obj: object):
@@ -1577,6 +1601,7 @@ class _DatabaseState:
         resolved_default_schema: str | None,
         default_schema_resolved: bool,
         actor_cls: type | None,
+        transaction_fk: bool,
         kwargs: dict[str, t.Any],
     ) -> None:
         self.audit = audit
@@ -1590,12 +1615,13 @@ class _DatabaseState:
         self.resolved_default_schema = resolved_default_schema
         self.default_schema_resolved = default_schema_resolved
         self.actor_cls = actor_cls
+        self.transaction_fk = transaction_fk
         self.kwargs = kwargs
         self.pg_audit_classes: set[type[Audit]] = set()
         self.pg_audit_entities: OrderedSet[ReplaceableEntity] = OrderedSet()
         self.listeners_attached = False
         self.entities_initialized = False
-        self.entities_key: tuple[str, str] | None = None
+        self.entities_key: tuple[str, str, tuple[str, ...] | None] | None = None
         self.entities_owner: PostgreSQLAudit | None = None
         self.entities_schema: str | None = None
         self.entities_default_schema: str | None = None
@@ -1756,6 +1782,8 @@ class PostgreSQLAudit:
         client_address_getter: t.Callable[[], t.Any] = _default_client_addr,
         schema_name: str | None = None,
         default_schema: str | None = None,
+        transaction_fk: bool = False,
+        disable_roles: t.Iterable[str] | None = None,
         **kw,
     ):
         for label, value in (
@@ -1767,6 +1795,35 @@ class PostgreSQLAudit:
                     f"{label} cannot contain embedded double quotes or backslashes "
                     "because alembic_utils cannot safely represent them"
                 )
+        if not isinstance(transaction_fk, bool):
+            raise TypeError(
+                f"transaction_fk must be a bool; got {type(transaction_fk).__name__}"
+            )
+        normalized_disable_roles: tuple[str, ...] | None = None
+        if disable_roles is not None:
+            if isinstance(disable_roles, (str, bytes)):
+                raise TypeError(
+                    "disable_roles must be an iterable of role names, not a string or bytes"
+                )
+            if iter(disable_roles) is disable_roles:
+                raise TypeError(
+                    "disable_roles must be a re-iterable iterable, not an iterator"
+                )
+            roles = list(disable_roles)
+            for role in roles:
+                if not isinstance(role, str):
+                    raise TypeError(
+                        "disable_roles must contain only strings; "
+                        f"got {type(role).__name__}"
+                    )
+                if not role:
+                    raise ValueError("disable_roles cannot contain empty role names")
+                if '"' in role or "\\" in role:
+                    raise ValueError(
+                        "disable_roles cannot contain embedded double quotes or "
+                        "backslashes"
+                    )
+            normalized_disable_roles = tuple(sorted(set(roles)))
         unknown_options = set(kw) - _ALLOWED_AUDIT_OPTIONS
         if unknown_options:
             names = ", ".join(sorted(unknown_options))
@@ -1779,6 +1836,8 @@ class PostgreSQLAudit:
         self._actor_cls = actor_cls
         self.schema_name = schema_name
         self._default_schema_override = default_schema
+        self.transaction_fk = transaction_fk
+        self.disable_roles = normalized_disable_roles
 
         self.get_actor_id = actor_id_getter
         self.get_client_addr = client_address_getter
@@ -2153,7 +2212,11 @@ class PostgreSQLAudit:
             setup_db(self, state=state)
             state.entities_schema = audit_schema
             state.entities_default_schema = default_schema
-            state.entities_key = (audit_schema, repr(sorted(self.options.items())))
+            state.entities_key = (
+                audit_schema,
+                repr(sorted(self.options.items())),
+                self.disable_roles,
+            )
             if state is self._active_state():
                 self.pg_audit_entities = state.pg_audit_entities
 
@@ -2436,6 +2499,17 @@ class PostgreSQLAudit:
             return self._resolve_default_schema()
         return self._resolve_default_schema_for_state(state, probe=probe)
 
+    def _trigger_when_clause(self, schema_prefix: str) -> str:
+        if self.disable_roles is None:
+            return f"WHEN ({schema_prefix}get_setting('flask_pga.enable_audit', 'true')::bool)\n"
+        if not self.disable_roles:
+            return ""
+        roles_sql = ", ".join(quote_sql_literal(role) for role in self.disable_roles)
+        return (
+            f"WHEN ({schema_prefix}get_setting('flask_pga.enable_audit', 'true')::bool "
+            f"OR NOT (current_user = ANY (ARRAY[{roles_sql}]::name[])))\n"
+        )
+
     def _context_for_state(
         self,
         state: _DatabaseState | None = None,
@@ -2447,7 +2521,7 @@ class PostgreSQLAudit:
         ctx = {
             "schema_name": schema_name,
             "schema_prefix": schema_prefix,
-            "revoke_cmd": f"REVOKE ALL ON {schema_prefix}pga_activity FROM public;",
+            "trigger_when": self._trigger_when_clause(schema_prefix),
         }
         if self.options.get("jsonb_subtract_verbose"):
             ctx["jsonb_subtract_join_type"] = "FULL"
@@ -3167,27 +3241,20 @@ class PostgreSQLAudit:
             value = sa.func.current_setting(f"flask_pga.{name}", True, type_=sa.Text)
             return sa.func.nullif(value, "", type_=sa.Text)
 
-        columns: dict[str, sa.ColumnElement[t.Any]]
         if has_source:
-            # Like the trigger, because the transaction may have kept another actor.
-            columns = {
-                name: sa.cast(setting(name), table.c[name].type) for name in values
-            }
-            columns["source"] = sa.func.coalesce(setting("source"), "trigger")
-            is_placeholder = sa.and_(
-                table.c.source == "trigger", setting("source") == "session"
+            self._write_transaction_cached(connection, table, values)
+            return
+
+        # Pre-1.4.0 database without pga_transaction.source: psycopg2 sends no types,
+        # and PostgreSQL compares only equal ones.
+        columns: dict[str, sa.ColumnElement[t.Any]] = {
+            name: sa.cast(
+                sa.literal(value, type_=table.c[name].type), table.c[name].type
             )
-            keeps_actor = sa.false()
-        else:
-            # psycopg2 sends no types, and PostgreSQL compares only equal ones.
-            columns = {
-                name: sa.cast(
-                    sa.literal(value, type_=table.c[name].type), table.c[name].type
-                )
-                for name, value in values.items()
-            }
-            is_placeholder = sa.true()
-            keeps_actor = sa.true() if values["actor_id"] is None else sa.false()
+            for name, value in values.items()
+        }
+        is_placeholder = sa.true()
+        keeps_actor = sa.true() if values["actor_id"] is None else sa.false()
         latest_id = (
             sa.select(sa.func.max(table.c.id))
             .where(_is_current_transaction(table))
@@ -3235,6 +3302,141 @@ class PostgreSQLAudit:
             .on_conflict_do_nothing(),
             execution_options=_UNTRANSLATED,
         )
+
+    def _write_transaction_cached(
+        self,
+        connection: sa.Connection,
+        table: t.Any,
+        values: dict[str, t.Any],
+    ) -> None:
+        """Write or reuse the current transaction row via ``flask_pga._tx_ref``.
+
+        Uses a direct ``Tid Scan`` on the cached ``ctid`` instead of scanning
+        ``pga_transaction`` by ``native_transaction_id``, avoiding ``SIReadLock``
+        conflicts under ``SERIALIZABLE`` isolation.
+        """
+
+        def setting(name: str) -> sa.ColumnElement[str]:
+            value = sa.func.current_setting(f"flask_pga.{name}", True, type_=sa.Text)
+            return sa.func.nullif(value, "", type_=sa.Text)
+
+        columns: dict[str, sa.ColumnElement[t.Any]] = {
+            name: sa.cast(setting(name), table.c[name].type) for name in values
+        }
+        columns["source"] = sa.func.coalesce(setting("source"), "trigger")
+
+        cached_ref, current_source = connection.execute(
+            sa.select(setting("_tx_ref"), columns["source"]),
+            execution_options=_UNTRANSLATED,
+        ).one()
+
+        match = _TX_REF_RE.match(cached_ref) if isinstance(cached_ref, str) else None
+        if match is not None:
+            cached_id = int(match.group(1))
+            block = int(match.group(2))
+            offset = int(match.group(3))
+            if (
+                0 <= cached_id <= 9_223_372_036_854_775_807
+                and 0 <= block <= 4_294_967_295
+                and 0 <= offset <= 65_535
+            ):
+                cached_ctid = f"({block},{offset})"
+                prev_seqscan = connection.scalar(
+                    sa.text("SELECT current_setting('enable_seqscan')"),
+                    execution_options=_UNTRANSLATED,
+                )
+                if prev_seqscan != "off":
+                    connection.execute(
+                        sa.text("SET LOCAL enable_seqscan = off"),
+                        execution_options=_UNTRANSLATED,
+                    )
+                try:
+                    existing = connection.execute(
+                        sa.select(
+                            table.c.id,
+                            sa.and_(
+                                table.c.actor_id.is_(None),
+                                table.c.client_addr.is_(None),
+                            ),
+                            table.c.source,
+                            sa.and_(
+                                sa.cast(table.c.actor_id, sa.Text).is_not_distinct_from(
+                                    sa.cast(columns["actor_id"], sa.Text)
+                                ),
+                                table.c.client_addr.is_not_distinct_from(
+                                    columns["client_addr"]
+                                ),
+                            ),
+                            table.c.native_transaction_id
+                            == sa.func.pg_current_xact_id(),
+                        ).where(
+                            sa.text("ctid = CAST(:ctid AS tid)").bindparams(
+                                ctid=cached_ctid
+                            )
+                        ),
+                        execution_options=_UNTRANSLATED,
+                    ).first()
+                    if (
+                        existing is not None
+                        and existing[0] == cached_id
+                        and existing[4]
+                    ):
+                        is_empty, existing_source, matches_context = (
+                            existing[1],
+                            existing[2],
+                            existing[3],
+                        )
+                        if (
+                            is_empty
+                            and existing_source == "trigger"
+                            and current_source == "session"
+                        ):
+                            new_ctid = connection.execute(
+                                sa.update(table)
+                                .where(
+                                    sa.text("ctid = CAST(:ctid AS tid)").bindparams(
+                                        ctid=cached_ctid
+                                    ),
+                                    table.c.id == cached_id,
+                                )
+                                .values(**columns)
+                                .returning(sa.text("ctid::text")),
+                                execution_options=_UNTRANSLATED,
+                            ).scalar_one()
+                            connection.execute(
+                                sa.text(
+                                    f"SET LOCAL flask_pga._tx_ref = "
+                                    f"'{cached_id},{new_ctid}'"
+                                ),
+                                execution_options=_UNTRANSLATED,
+                            )
+                            return
+                        if matches_context:
+                            return
+                finally:
+                    if prev_seqscan in ("on", "off") and prev_seqscan != "off":
+                        connection.execute(
+                            sa.text(f"SET LOCAL enable_seqscan = {prev_seqscan}"),
+                            execution_options=_UNTRANSLATED,
+                        )
+
+        row = connection.execute(
+            postgresql.insert(table)
+            .values(
+                native_transaction_id=sa.func.pg_current_xact_id(),
+                issued_at=sa.func.timezone("UTC", sa.func.statement_timestamp()),
+                **columns,
+            )
+            .on_conflict_do_nothing()
+            .returning(table.c.id, sa.text("ctid::text")),
+            execution_options=_UNTRANSLATED,
+        ).first()
+        if row is not None:
+            new_id, new_ctid = row
+            connection.execute(
+                sa.text(f"SET LOCAL flask_pga._tx_ref = '{int(new_id)},{new_ctid}'"),
+                execution_options=_UNTRANSLATED,
+            )
 
     def _is_autocommit(self, connection: sa.Connection) -> bool:
         """Return whether every statement is a transaction of its own.
@@ -3360,6 +3562,11 @@ class PostgreSQLAudit:
                     "PostgreSQLAudit is already initialized on this database "
                     "with a different actor_cls."
                 )
+            if self.transaction_fk != state.transaction_fk:
+                raise ImproperlyConfigured(
+                    "PostgreSQLAudit is already initialized on this database "
+                    "with a different transaction_fk setting."
+                )
             if kwargs != state.kwargs:
                 raise ImproperlyConfigured(
                     "PostgreSQLAudit is already initialized on this database "
@@ -3395,6 +3602,7 @@ class PostgreSQLAudit:
                 base,
                 transaction_cls=transaction_cls,
                 schema_name=self.schema_name,
+                transaction_fk=self.transaction_fk,
                 **kwargs,
             )
             state = _DatabaseState(
@@ -3409,6 +3617,7 @@ class PostgreSQLAudit:
                 resolved_default_schema=self._default_schema_override,
                 default_schema_resolved=self._default_schema_override is not None,
                 actor_cls=requested_actor,
+                transaction_fk=self.transaction_fk,
                 kwargs=dict(kwargs),
             )
             _database_states[db] = state
@@ -3438,7 +3647,11 @@ class PostgreSQLAudit:
             if mapper.configured:
                 _configure_audit_mapper(mapper, mapper.class_)
 
-        entity_key = (initial_schema, repr(sorted(self.options.items())))
+        entity_key = (
+            initial_schema,
+            repr(sorted(self.options.items())),
+            self.disable_roles,
+        )
         if (
             not state.entities_initialized
             or state.entities_key != entity_key
@@ -3516,7 +3729,10 @@ class PostgreSQLAudit:
                     activity_cls.transaction_id,
                 )
                 .select_from(activity_cls)
-                .outerjoin(transaction_cls)
+                .outerjoin(
+                    transaction_cls,
+                    activity_cls.transaction_id == transaction_cls.id,
+                )
                 .order_by(activity_cls.id.desc())
             ), activity_cls
 

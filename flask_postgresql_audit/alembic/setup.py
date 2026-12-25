@@ -550,10 +550,16 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
         and op.table_name in ("pga_activity", "pga_transaction")
     }
     if len(changes) == 2:
-        operations.remove(changes["pga_transaction"])
-        operations.insert(
-            operations.index(changes["pga_activity"]), changes["pga_transaction"]
-        )
+        tx_op = changes["pga_transaction"]
+        act_op = changes["pga_activity"]
+        act_idx = operations.index(act_op)
+        tx_idx = operations.index(tx_op)
+        if tx_idx > act_idx and not any(
+            isinstance(op, ops.CreateTableOp) and op.table_name == "pga_transaction"
+            for op in operations[act_idx:tx_idx]
+        ):
+            operations.remove(tx_op)
+            operations.insert(act_idx, tx_op)
     return operations
 
 
@@ -737,7 +743,7 @@ def _trigger_entities_for_model(
     validate_columns: bool = True,
     state: "_DatabaseState | None" = None,
 ):
-    from ..core import _validate_audit_args
+    from ..core import _audit_truncate_enabled, _validate_audit_args
 
     mapper = mapper or sa.inspect(cls)
     if mapper.inherits is not None and _is_sti_subclass(mapper):
@@ -746,11 +752,14 @@ def _trigger_entities_for_model(
     ctx = _trigger_context(
         audit, cls, mapper, validate_columns=validate_columns, state=state
     )
-    return (
+    triggers = [
         entities.trigger_insert_factory(**ctx),
         entities.trigger_update_factory(**ctx),
         entities.trigger_delete_factory(**ctx),
-    )
+    ]
+    if _audit_truncate_enabled(cls, mapper):
+        triggers.append(entities.trigger_truncate_factory(**ctx))
+    return tuple(triggers)
 
 
 def register_model_triggers(

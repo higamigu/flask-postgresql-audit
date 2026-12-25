@@ -20,6 +20,7 @@ from ..utils import quote_identifier
 AUDIT_TRIGGER_NAMES = (
     "audit_trigger_delete",
     "audit_trigger_insert",
+    "audit_trigger_truncate",
     "audit_trigger_update",
 )
 

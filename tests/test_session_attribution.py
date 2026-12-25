@@ -55,7 +55,11 @@ def actors(row_id: int, table_name: str = "article") -> list[str | None]:
         return list(
             connection.scalars(
                 sa.select(transaction.c.actor_id)
-                .select_from(activity.outerjoin(transaction))
+                .select_from(
+                    activity.outerjoin(
+                        transaction, activity.c.transaction_id == transaction.c.id
+                    )
+                )
                 .where(
                     activity.c.table_name == table_name,
                     activity.c.row_key == [str(row_id)],
