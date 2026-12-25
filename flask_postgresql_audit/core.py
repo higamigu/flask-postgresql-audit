@@ -3205,6 +3205,12 @@ class PostgreSQLAudit:
         state = self._state_for_session(session, connection)
         if self._is_autocommit(connection):
             return
+        if not self._is_enabled_for_session(session) and self.disable_roles:
+            current_user = connection.scalar(
+                sa.text("SELECT current_user"), execution_options=_UNTRANSLATED
+            )
+            if current_user in self.disable_roles:
+                return
         transaction = connection.get_transaction()
         if transaction is None:
             # The caller has committed a connection that the session still uses.

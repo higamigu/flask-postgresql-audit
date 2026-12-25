@@ -95,13 +95,28 @@ class TestDisableRolesOption:
                     finally:
                         local_audit.pg_audit_enabled = True
 
-                # Admin role in disable_roles CAN disable auditing
+                # Admin role in disable_roles CAN disable auditing, and
+                # insert_transaction() inside disable() leaves no unused row.
+                with project.db.engine.connect() as conn:
+                    tx_before = conn.scalar(
+                        sa.select(sa.func.count()).select_from(
+                            local_audit.Transaction.__table__
+                        )
+                    )
                 with Session(project.db.engine) as s:
                     s.execute(sa.text(f"SET LOCAL ROLE {admin_role}"))
                     with local_audit.disable(s):
+                        local_audit.insert_transaction(s)
                         s.add(Item(id=2, name="admin_disabled"))
                         s.flush()
                     s.commit()
+                with project.db.engine.connect() as conn:
+                    tx_after = conn.scalar(
+                        sa.select(sa.func.count()).select_from(
+                            local_audit.Transaction.__table__
+                        )
+                    )
+                assert tx_after == tx_before
 
                 # Admin role normal write IS still audited
                 with Session(project.db.engine) as s:
