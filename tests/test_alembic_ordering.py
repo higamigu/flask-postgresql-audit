@@ -575,6 +575,43 @@ def test_drop_activity_fk_is_ordered_after_triggers():
             and any(isinstance(sub, ops.DropConstraintOp) for sub in o.ops)
         )
         assert fk_drop_idx > trigger_idx
+        lock_op = ordered[fk_drop_idx - 1]
+        assert isinstance(lock_op, ops.ExecuteSQLOp)
+        assert (
+            lock_op.sqltext
+            == "LOCK TABLE pga_transaction, pga_activity IN ACCESS EXCLUSIVE MODE"
+        )
+
+    # Custom/quoted schema gets properly quoted table names in LOCK TABLE.
+    quoted_drop_fk = ops.ModifyTableOps(
+        "pga_activity",
+        ops=[
+            ops.DropConstraintOp(
+                "pga_activity_transaction_id_fkey",
+                "pga_activity",
+                type_="foreignkey",
+                schema="Audit-Log",
+            )
+        ],
+        schema="Audit-Log",
+    )
+    quoted_directive = cast(
+        Any,
+        SimpleNamespace(
+            upgrade_ops=ops.UpgradeOps(ops=[quoted_drop_fk]),
+            downgrade_ops=ops.DowngradeOps(ops=[]),
+            imports=set(),
+        ),
+    )
+    reorder_migration_ops(None, None, [quoted_directive])
+    q_ordered = quoted_directive.upgrade_ops.ops
+    assert isinstance(q_ordered[0], ops.ExecuteSQLOp)
+    assert (
+        q_ordered[0].sqltext
+        == 'LOCK TABLE "Audit-Log".pga_transaction, "Audit-Log".pga_activity '
+        "IN ACCESS EXCLUSIVE MODE"
+    )
+    assert q_ordered[1] is quoted_drop_fk
 
 
 def test_drop_activity_fk_stays_before_drop_table():
@@ -605,9 +642,11 @@ def test_drop_activity_fk_stays_before_drop_table():
 
 def test_upgrade_dropping_activity_fk_does_not_deadlock_under_live_writes(tmp_path):
     """Upgrading from a 1.4.x layout (FK present, no truncate trigger) to 1.5.0
-    must not deadlock against concurrent audited writes."""
+    must not deadlock against concurrent audited writes — including writes to an
+    opted-out (truncate=False) table and an FK-drop-only migration."""
     import concurrent.futures
     import threading
+    from typing import ClassVar
 
     from sqlalchemy.exc import SQLAlchemyError
     from sqlalchemy.orm import Mapped, Session, mapped_column
@@ -628,6 +667,12 @@ def test_upgrade_dropping_activity_fk_does_not_deadlock_under_live_writes(tmp_pa
             id: Mapped[int] = mapped_column(primary_key=True)
             name: Mapped[str]
 
+        class OptOutItem(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+            __tablename__ = "live_mig_optout"
+            __audit_args__: ClassVar[dict[str, Any]] = {"truncate": False}
+            id: Mapped[int] = mapped_column(primary_key=True)
+            name: Mapped[str]
+
         project.init_audit()
         project.revision("1")
         project.upgrade()
@@ -641,40 +686,62 @@ def test_upgrade_dropping_activity_fk_does_not_deadlock_under_live_writes(tmp_pa
         )
         project.execute("DROP TRIGGER audit_trigger_truncate ON live_mig_item")
         project.execute("INSERT INTO live_mig_item (id, name) VALUES (1, 'init')")
+        project.execute("INSERT INTO live_mig_optout (id, name) VALUES (1, 'init')")
 
         # Generate the 1.4.x -> 1.5.0 upgrade revision.
         project.revision("2")
 
         engine = project.db.engine
-        started = threading.Event()
-        stop = threading.Event()
-        errors: list[Exception] = []
 
-        def writer(idx: int) -> None:
-            counter = 0
-            while not stop.is_set():
+        def run_under_writers(tables: tuple[str, ...]) -> None:
+            started = threading.Event()
+            stop = threading.Event()
+            errors: list[Exception] = []
+
+            def writer(idx: int) -> None:
+                table = tables[idx % len(tables)]
+                counter = 0
+                while not stop.is_set():
+                    try:
+                        with Session(engine) as s:
+                            s.execute(
+                                sa.text(f"UPDATE {table} SET name = :n WHERE id = 1"),
+                                {"n": f"w{idx}-{counter}"},
+                            )
+                            s.commit()
+                        started.set()
+                        counter += 1
+                    except SQLAlchemyError as exc:
+                        errors.append(exc)
+                        return
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+                futures = [executor.submit(writer, i) for i in range(4)]
+                started.wait(timeout=5)
                 try:
-                    with Session(engine) as s:
-                        s.execute(
-                            sa.text("UPDATE live_mig_item SET name = :n WHERE id = 1"),
-                            {"n": f"w{idx}-{counter}"},
-                        )
-                        s.commit()
-                    started.set()
-                    counter += 1
-                except SQLAlchemyError as exc:
-                    errors.append(exc)
-                    return
+                    project.upgrade()
+                finally:
+                    stop.set()
+                for fut in futures:
+                    fut.result()
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-            futures = [executor.submit(writer, i) for i in range(4)]
-            started.wait(timeout=5)
-            try:
-                project.upgrade()
-            finally:
-                stop.set()
-            for fut in futures:
-                fut.result()
+            assert errors == []
 
-        assert errors == []
+        # Scenario 1: 1.4.x -> 1.5.0 upgrade with concurrent writers on both the
+        # regular audited table and the truncate=False opted-out table.
+        run_under_writers(("live_mig_item", "live_mig_optout"))
         project.downgrade("1")
+        project.upgrade()
+
+        # Scenario 2: FK-drop-only migration (no trigger creation at all) under
+        # live single-table writers.
+        project.execute(
+            f"ALTER TABLE {prefix}pga_activity "
+            "ADD CONSTRAINT pga_activity_transaction_id_fkey "
+            f"FOREIGN KEY (transaction_id) REFERENCES {prefix}pga_transaction (id)"
+        )
+        rev3_src = project.revision("3")
+        assert "LOCK TABLE" in rev3_src
+        assert "audit_trigger_truncate" not in rev3_src
+        run_under_writers(("live_mig_optout",))
+        project.downgrade("2")

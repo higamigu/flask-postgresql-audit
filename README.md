@@ -830,11 +830,17 @@ Both use `reorder_migration_ops` (see [Configure Alembic](#2-configure-alembic))
 
 Upgrades from 1.4.x to 1.5.0 can be deployed and migrated in either order. The generated
 migration updates `create_activity()`, adds `audit_trigger_truncate` triggers to audited
-tables (unless `__audit_args__ = {"truncate": False}`), and drops
-`pga_activity_transaction_id_fkey` after trigger creation unless
-`PostgreSQLAudit(transaction_fk=True)` is set. On busy databases with transactions that
-write to several audited tables in one transaction, set `lock_timeout` and retry the
-migration if it cannot acquire trigger locks promptly.
+tables (unless `__audit_args__ = {"truncate": False}`), and locks `pga_transaction` before
+`pga_activity` to drop `pga_activity_transaction_id_fkey` after trigger creation unless
+`PostgreSQLAudit(transaction_fk=True)` is set.
+
+On busy databases, a migration that both installs triggers and drops the foreign key in
+one transaction can still contend with concurrent transactions that hold locks in the
+other order — for example, transactions that write to several audited tables (including a
+`truncate=False` table followed by another audited table), or transactions that call
+`fetch_activity()` or `insert_transaction()` before writing an audited table. Set
+`lock_timeout` and retry the migration (application transactions may also need a retry),
+or move the `pga_activity` foreign-key drop into a separate revision.
 
 ### From 1.3.x to 1.4.0
 
