@@ -9,7 +9,7 @@ import typing as t
 from collections.abc import Mapping
 from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar, Token
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from weakref import WeakKeyDictionary, WeakSet, ref
 
 import sqlalchemy as sa
@@ -50,6 +50,7 @@ logger = logging.getLogger(__name__)
 MIN_POSTGRES_SERVER_VERSION_NUM = 140000
 _ALLOWED_AUDIT_OPTIONS = frozenset({"jsonb_subtract_verbose"})
 _VALID_ACTOR_ONDELETE = frozenset({"NO ACTION", "RESTRICT", "CASCADE", "SET NULL"})
+_VALID_ACTIVITY_VERBS = frozenset({"insert", "update", "delete", "truncate"})
 _TX_REF_RE = re.compile(r"^([0-9]+),\(([0-9]+),([0-9]+)\)$")
 _JSON_NUL_ESCAPE_RE = re.compile(r"(?<!\\)(?:\\\\)*\\u0000")
 _UNSET: t.Any = object()
@@ -123,10 +124,10 @@ _READING_NAME = re.compile(
     r"|notify|relation_size|sleep|total_relation_size|typeof)"
     r"|all|and|any|array|array_agg|as|avg|between|bool_and|bool_or|by|case|cast"
     r"|char|coalesce|concat|count|cube|current_setting|date_trunc|dense_rank"
-    r"|distinct|else|except|exists|extract|filter|from|greatest|grouping|having|in"
+    r"|distinct|else|except|exists|extract|filter|format_type|from|greatest|grouping|having|in"
     r"|intersect|join|json_agg|jsonb_agg|jsonb_build_array|jsonb_build_object"
     r"|jsonb_hash_extended|lateral|least|left|length|like|limit|lower"
-    r"|max|min|nextval|not|now|nullif|numeric|offset|on|or|over|partition|rank"
+    r"|max|min|nextval|not|now|nullif|numeric|offset|oidvectortypes|on|or|over|partition|rank"
     r"|right|rollup|row|row_number|select|sets|some|string_agg|substring|sum|then"
     r"|to_char|to_jsonb|trim|union|unnest|upper|using|values|varchar|when|where"
 )
@@ -4057,6 +4058,22 @@ class PostgreSQLAudit:
             state.listeners_attached = True
 
         app.extensions["postgresql-audit"] = self
+        if "audit" not in app.cli.commands:
+            from .verify import create_audit_cli
+
+            app.cli.add_command(create_audit_cli())
+
+    def verify(
+        self,
+        connection: sa.Connection | sa.Engine | orm.Session | None = None,
+        *,
+        check_orphans: bool = True,
+        db: SQLAlchemy | None = None,
+    ):
+        """Verify audit tables, functions, triggers, and configuration against PostgreSQL."""
+        from .verify import verify_audit
+
+        return verify_audit(self, connection, check_orphans=check_orphans, db=db)
 
     def _register_late_model(
         self,
@@ -4077,13 +4094,250 @@ class PostgreSQLAudit:
             self, class_, mapper, validate_columns=False, state=state
         )
 
-    def fetch_activity(self, obj: type[Audit] | Audit | t.Sequence[Audit]):
+    def fetch_activity(
+        self,
+        obj: type[Audit] | Audit | t.Sequence[Audit],
+        *,
+        pk: t.Any = None,
+        verbs: str | t.Iterable[str] | None = None,
+        actor_id: t.Any = None,
+        transaction_id: int | t.Iterable[int] | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        changed_columns: str | t.Iterable[str] | None = None,
+    ):
         def invalid_input(value: object) -> t.NoReturn:
             raise TypeError(
                 "fetch_activity() expects an Audit model class, an Audit instance, "
                 "or a sequence of Audit instances; got "
                 f"{type(value).__name__}"
             )
+
+        def _normalize_pk(
+            cls: type[Audit], mapper: orm.Mapper[t.Any], raw_pk: t.Any
+        ) -> tuple[t.Any, ...]:
+            pk_cols = mapper.primary_key
+            if len(pk_cols) == 1:
+                if isinstance(raw_pk, Mapping) and not isinstance(
+                    pk_cols[0].type, (sa.JSON, JSONB)
+                ):
+                    pass  # Handled by mapping branch below.
+                else:
+                    if isinstance(raw_pk, tuple):
+                        if len(raw_pk) != 1:
+                            raise ValueError(
+                                f"{cls.__name__} expects 1 primary key value, "
+                                f"got {len(raw_pk)}"
+                            )
+                        identity = raw_pk
+                    else:
+                        identity = (raw_pk,)
+                    if identity[0] is None:
+                        raise ValueError(
+                            f"{cls.__name__} primary key value cannot be None"
+                        )
+                    return identity
+
+            if isinstance(raw_pk, Mapping):
+                prop_by_col: dict[sa.ColumnElement[t.Any], str] = {}
+                for prop in mapper.column_attrs:
+                    for col in prop.columns:
+                        prop_by_col[col] = prop.key
+                values: list[t.Any] = []
+                matched_keys: set[str] = set()
+                for col in pk_cols:
+                    prop_key = prop_by_col.get(col)
+                    if prop_key is not None and prop_key in raw_pk:
+                        values.append(raw_pk[prop_key])
+                        matched_keys.add(prop_key)
+                    elif col.name in raw_pk:
+                        values.append(raw_pk[col.name])
+                        matched_keys.add(col.name)
+                    else:
+                        expected = ", ".join(
+                            prop_by_col.get(c, c.name) for c in pk_cols
+                        )
+                        raise ValueError(
+                            f"{cls.__name__} primary key mapping is missing key "
+                            f"{(prop_key or col.name)!r}; expected keys: {expected}"
+                        )
+                extra_keys = set(raw_pk.keys()) - matched_keys
+                if extra_keys:
+                    raise ValueError(
+                        f"{cls.__name__} primary key mapping has unexpected key(s): "
+                        f"{', '.join(sorted(map(str, extra_keys)))}"
+                    )
+                identity = tuple(values)
+            elif isinstance(raw_pk, (tuple, list)):
+                if len(raw_pk) != len(pk_cols):
+                    raise ValueError(
+                        f"{cls.__name__} expects {len(pk_cols)} primary key values, "
+                        f"got {len(raw_pk)}"
+                    )
+                identity = tuple(raw_pk)
+            else:
+                raise TypeError(
+                    f"{cls.__name__} has a composite primary key of {len(pk_cols)} "
+                    "columns; pass a tuple, list, or mapping"
+                )
+            if any(v is None for v in identity):
+                raise ValueError(f"{cls.__name__} primary key values cannot be None")
+            return identity
+
+        def _sti_discriminator_filter(
+            activity_cls: t.Any,
+            cls: type[Audit],
+            mapper: orm.Mapper[t.Any],
+            table: sa.Table,
+        ) -> sa.ColumnElement[bool] | None:
+            if (
+                mapper.inherits is None
+                or mapper.local_table is not mapper.inherits.local_table
+            ):
+                return None
+            poly_on = mapper.polymorphic_on
+            if not isinstance(poly_on, sa.Column) or poly_on.table is not table:
+                return None
+            excluded = _validate_audit_args(cls, mapper, check_columns=False)
+            if poly_on.name in excluded:
+                return None
+            identities = [
+                sub.polymorphic_identity
+                for sub in mapper.self_and_descendants
+                if sub.polymorphic_identity is not None
+            ]
+            if not identities:
+                return None
+            encoded = [
+                sa.func.to_jsonb(
+                    sa.cast(sa.literal(val, type_=poly_on.type), poly_on.type),
+                    type_=JSONB,
+                )
+                for val in identities
+            ]
+            col_name = poly_on.name
+            return sa.or_(
+                activity_cls.changed_data[col_name].in_(encoded),
+                activity_cls.old_data[col_name].in_(encoded),
+            )
+
+        def _to_naive_utc(value: datetime, name: str) -> datetime:
+            if not isinstance(value, datetime):
+                raise TypeError(
+                    f"{name} must be a datetime or None; got {type(value).__name__}"
+                )
+            if value.tzinfo is not None:
+                return value.astimezone(UTC).replace(tzinfo=None)
+            return value
+
+        def _apply_filters(
+            stmt: sa.Select[t.Any], activity_cls: t.Any, transaction_cls: t.Any
+        ):
+            if verbs is not None:
+                if isinstance(verbs, str):
+                    raw_verbs: list[t.Any] = [verbs]
+                elif isinstance(verbs, t.Iterable) and not isinstance(
+                    verbs, (bytes, bytearray)
+                ):
+                    raw_verbs = list(verbs)
+                else:
+                    raise TypeError(
+                        "verbs must be a string or an iterable of strings; "
+                        f"got {type(verbs).__name__}"
+                    )
+                normalized_verbs: list[str] = []
+                for v in raw_verbs:
+                    if not isinstance(v, str):
+                        raise TypeError(
+                            f"verbs elements must be str; got {type(v).__name__}"
+                        )
+                    nv = v.strip().lower()
+                    if nv not in _VALID_ACTIVITY_VERBS:
+                        allowed = ", ".join(sorted(_VALID_ACTIVITY_VERBS))
+                        raise ValueError(
+                            f"Invalid verb {v!r}; expected one of: {allowed}"
+                        )
+                    normalized_verbs.append(nv)
+                if not normalized_verbs:
+                    stmt = stmt.filter(sa.false())
+                elif len(normalized_verbs) == 1:
+                    stmt = stmt.filter(activity_cls.verb == normalized_verbs[0])
+                else:
+                    stmt = stmt.filter(activity_cls.verb.in_(normalized_verbs))
+
+            if actor_id is not None:
+                stmt = stmt.filter(transaction_cls.actor_id == actor_id)
+
+            if transaction_id is not None:
+                if isinstance(transaction_id, bool):
+                    raise TypeError(
+                        "transaction_id must be an int or an iterable of ints; got bool"
+                    )
+                if isinstance(transaction_id, int):
+                    stmt = stmt.filter(activity_cls.transaction_id == transaction_id)
+                elif isinstance(transaction_id, t.Iterable) and not isinstance(
+                    transaction_id, (str, bytes, bytearray)
+                ):
+                    tids = list(transaction_id)
+                    for tid in tids:
+                        if isinstance(tid, bool) or not isinstance(tid, int):
+                            raise TypeError(
+                                "transaction_id elements must be int; "
+                                f"got {type(tid).__name__}"
+                            )
+                    if not tids:
+                        stmt = stmt.filter(sa.false())
+                    elif len(tids) == 1:
+                        stmt = stmt.filter(activity_cls.transaction_id == tids[0])
+                    else:
+                        stmt = stmt.filter(activity_cls.transaction_id.in_(tids))
+                else:
+                    raise TypeError(
+                        "transaction_id must be an int or an iterable of ints; "
+                        f"got {type(transaction_id).__name__}"
+                    )
+
+            if since is not None:
+                stmt = stmt.filter(
+                    activity_cls.issued_at >= _to_naive_utc(since, "since")
+                )
+            if until is not None:
+                stmt = stmt.filter(
+                    activity_cls.issued_at <= _to_naive_utc(until, "until")
+                )
+
+            if changed_columns is not None:
+                if isinstance(changed_columns, str):
+                    raw_cols: list[t.Any] = [changed_columns]
+                elif isinstance(changed_columns, t.Iterable) and not isinstance(
+                    changed_columns, (bytes, bytearray)
+                ):
+                    raw_cols = list(changed_columns)
+                else:
+                    raise TypeError(
+                        "changed_columns must be a string or an iterable of strings; "
+                        f"got {type(changed_columns).__name__}"
+                    )
+                cols: list[str] = []
+                for col in raw_cols:
+                    if not isinstance(col, str):
+                        raise TypeError(
+                            "changed_columns elements must be str; "
+                            f"got {type(col).__name__}"
+                        )
+                    if not col:
+                        raise ValueError(
+                            "changed_columns cannot contain empty column names"
+                        )
+                    cols.append(col)
+                if not cols:
+                    stmt = stmt.filter(sa.false())
+                else:
+                    stmt = stmt.filter(
+                        activity_cls.changed_data.has_any(postgresql.array(cols))
+                    )
+
+            return stmt
 
         def _build_stmt(state: _DatabaseState | None):
             activity_cls = state.activity_cls if state is not None else self.Activity
@@ -4099,46 +4353,58 @@ class PostgreSQLAudit:
                 type_=JSONB,
             ).label("transaction_extra_data")
             return (
-                sa.select(
-                    activity_cls.id,
-                    activity_cls.verb,
-                    activity_cls.table_name,
-                    activity_cls.issued_at.label("activity_timestamp"),
-                    transaction_cls.issued_at.label("transaction_timestamp"),
-                    transaction_cls.client_addr.label("transaction_addr"),
-                    transaction_cls.actor_id.label("transaction_actor"),
-                    activity_cls.old_data,
-                    activity_cls.changed_data,
-                    activity_cls.schema_name,
-                    activity_cls.row_key,
-                    activity_cls.transaction_id,
-                    extra_data_expr,
-                )
-                .select_from(activity_cls)
-                .outerjoin(
-                    transaction_cls,
-                    activity_cls.transaction_id == transaction_cls.id,
-                )
-                .order_by(activity_cls.id.desc())
-            ), activity_cls
+                (
+                    sa.select(
+                        activity_cls.id,
+                        activity_cls.verb,
+                        activity_cls.table_name,
+                        activity_cls.issued_at.label("activity_timestamp"),
+                        transaction_cls.issued_at.label("transaction_timestamp"),
+                        transaction_cls.client_addr.label("transaction_addr"),
+                        transaction_cls.actor_id.label("transaction_actor"),
+                        activity_cls.old_data,
+                        activity_cls.changed_data,
+                        activity_cls.schema_name,
+                        activity_cls.row_key,
+                        activity_cls.transaction_id,
+                        extra_data_expr,
+                    )
+                    .select_from(activity_cls)
+                    .outerjoin(
+                        transaction_cls,
+                        activity_cls.transaction_id == transaction_cls.id,
+                    )
+                    .order_by(activity_cls.id.desc())
+                ),
+                activity_cls,
+                transaction_cls,
+            )
 
         if inspect.isclass(obj):
             if not issubclass(obj, Audit) or not hasattr(obj, "__table__"):
                 invalid_input(obj)
             mapper = sa.inspect(obj)
             state = self._state_for_registry(mapper.class_manager.registry)
-            stmt, activity_cls = _build_stmt(state)
-            class_conditions = [
-                sa.and_(
+            stmt, activity_cls, transaction_cls = _build_stmt(state)
+            identity = _normalize_pk(obj, mapper, pk) if pk is not None else None
+            class_conditions = []
+            for chain_mapper in _mapper_inheritance_chain(mapper):
+                table = t.cast(sa.Table, chain_mapper.local_table)
+                parts: list[sa.ColumnElement[bool]] = [
                     activity_cls.table_name == table.name,
                     activity_cls.schema_name
                     == self._resolve_table_schema(table, state=state),
+                ]
+                if identity is not None:
+                    parts.append(
+                        _has_row_key(activity_cls.row_key, chain_mapper, [identity])
+                    )
+                disc_filter = _sti_discriminator_filter(
+                    activity_cls, obj, mapper, table
                 )
-                for table in (
-                    t.cast(sa.Table, chain_mapper.local_table)
-                    for chain_mapper in _mapper_inheritance_chain(mapper)
-                )
-            ]
+                if disc_filter is not None:
+                    parts.append(disc_filter)
+                class_conditions.append(sa.and_(*parts))
             if not class_conditions:
                 raise TypeError(
                     f"{obj.__name__} has no table of its own; pass one of its "
@@ -4150,6 +4416,10 @@ class PostgreSQLAudit:
                 stmt = stmt.filter(sa.or_(*class_conditions))
 
         else:
+            if pk is not None:
+                raise TypeError(
+                    "pk can only be passed when obj is an Audit model class"
+                )
             if isinstance(obj, (str, bytes, bytearray)):
                 invalid_input(obj)
             if isinstance(obj, t.Sequence):
@@ -4171,7 +4441,7 @@ class PostgreSQLAudit:
                 )
                 if first_state is not None:
                     break
-            stmt, activity_cls = _build_stmt(first_state)
+            stmt, activity_cls, transaction_cls = _build_stmt(first_state)
             conditions = []
             for class_, objs in objects_by_class.items():
                 mapper = sa.inspect(class_)
@@ -4188,22 +4458,26 @@ class PostgreSQLAudit:
                     continue
                 for chain_mapper in _mapper_inheritance_chain(mapper):
                     table = t.cast(sa.Table, chain_mapper.local_table)
-                    conditions.append(
-                        sa.and_(
-                            activity_cls.table_name == table.name,
-                            activity_cls.schema_name
-                            == self._resolve_table_schema(table, state=cls_state),
-                            _has_row_key(
-                                activity_cls.row_key, chain_mapper, identities
-                            ),
-                        )
+                    parts = [
+                        activity_cls.table_name == table.name,
+                        activity_cls.schema_name
+                        == self._resolve_table_schema(table, state=cls_state),
+                        _has_row_key(activity_cls.row_key, chain_mapper, identities),
+                    ]
+                    disc_filter = _sti_discriminator_filter(
+                        activity_cls, class_, mapper, table
                     )
+                    if disc_filter is not None:
+                        parts.append(disc_filter)
+                    conditions.append(sa.and_(*parts))
 
             if not conditions:
-                return stmt.filter(sa.false())
+                return _apply_filters(
+                    stmt.filter(sa.false()), activity_cls, transaction_cls
+                )
             if len(conditions) == 1:
                 stmt = stmt.filter(conditions[0])
             else:
                 stmt = stmt.filter(sa.or_(*conditions))
 
-        return stmt
+        return _apply_filters(stmt, activity_cls, transaction_cls)
