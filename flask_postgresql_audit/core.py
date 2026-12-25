@@ -1,6 +1,7 @@
 import copy
 import inspect
 import ipaddress
+import json
 import logging
 import re
 import threading
@@ -48,7 +49,28 @@ logger = logging.getLogger(__name__)
 
 MIN_POSTGRES_SERVER_VERSION_NUM = 140000
 _ALLOWED_AUDIT_OPTIONS = frozenset({"jsonb_subtract_verbose"})
+_VALID_ACTOR_ONDELETE = frozenset(
+    {"NO ACTION", "RESTRICT", "CASCADE", "SET NULL", "SET DEFAULT"}
+)
 _TX_REF_RE = re.compile(r"^([0-9]+),\(([0-9]+),([0-9]+)\)$")
+_UNSET: t.Any = object()
+
+
+class _TransactionContext:
+    """ContextVar-backed actor, address, and extra_data overrides for a block."""
+
+    __slots__ = ("actor_id", "client_addr", "extra_data")
+
+    def __init__(
+        self,
+        *,
+        actor_id: t.Any = _UNSET,
+        client_addr: t.Any = _UNSET,
+        extra_data: dict[str, t.Any] | None = None,
+    ) -> None:
+        self.actor_id = actor_id
+        self.client_addr = client_addr
+        self.extra_data: dict[str, t.Any] = dict(extra_data) if extra_data else {}
 
 
 def _is_alembic_context_active() -> bool:
@@ -1030,6 +1052,8 @@ class _SessionTransaction:
     def __init__(self) -> None:
         # What was sent last, unless it may have been undone since.
         self.sent: dict[str, t.Any] | None = None
+        self.sent_keep_previous = False
+        self.sent_from_context = False
         self.is_sending = False
         # The type of pga_transaction.native_transaction_id, or None if there is none.
         self.column_type: str | None = None
@@ -1601,6 +1625,8 @@ class _DatabaseState:
         resolved_default_schema: str | None,
         default_schema_resolved: bool,
         actor_cls: type | None,
+        actor_fk: bool,
+        actor_ondelete: str | None,
         transaction_fk: bool,
         kwargs: dict[str, t.Any],
     ) -> None:
@@ -1615,6 +1641,8 @@ class _DatabaseState:
         self.resolved_default_schema = resolved_default_schema
         self.default_schema_resolved = default_schema_resolved
         self.actor_cls = actor_cls
+        self.actor_fk = actor_fk
+        self.actor_ondelete = actor_ondelete
         self.transaction_fk = transaction_fk
         self.kwargs = kwargs
         self.pg_audit_classes: set[type[Audit]] = set()
@@ -1780,8 +1808,11 @@ class PostgreSQLAudit:
         actor_cls: str | None = None,
         actor_id_getter: t.Callable[[], t.Any] = _default_actor_id,
         client_address_getter: t.Callable[[], t.Any] = _default_client_addr,
+        metadata_getter: (t.Callable[[], t.Mapping[str, t.Any] | None] | None) = None,
         schema_name: str | None = None,
         default_schema: str | None = None,
+        actor_fk: bool = True,
+        actor_ondelete: str | None = None,
         transaction_fk: bool = False,
         disable_roles: t.Iterable[str] | None = None,
         **kw,
@@ -1795,6 +1826,26 @@ class PostgreSQLAudit:
                     f"{label} cannot contain embedded double quotes or backslashes "
                     "because alembic_utils cannot safely represent them"
                 )
+        if metadata_getter is not None and not callable(metadata_getter):
+            raise TypeError(
+                f"metadata_getter must be callable or None; got {type(metadata_getter).__name__}"
+            )
+        if not isinstance(actor_fk, bool):
+            raise TypeError(f"actor_fk must be a bool; got {type(actor_fk).__name__}")
+        normalized_actor_ondelete: str | None = None
+        if actor_ondelete is not None:
+            if not isinstance(actor_ondelete, str):
+                raise TypeError(
+                    f"actor_ondelete must be a str or None; got {type(actor_ondelete).__name__}"
+                )
+            normalized_actor_ondelete = " ".join(actor_ondelete.strip().upper().split())
+            if normalized_actor_ondelete not in _VALID_ACTOR_ONDELETE:
+                allowed = ", ".join(sorted(_VALID_ACTOR_ONDELETE))
+                raise ValueError(
+                    f"Invalid actor_ondelete {actor_ondelete!r}; expected one of: {allowed}"
+                )
+            if not actor_fk:
+                raise ValueError("actor_ondelete cannot be set when actor_fk=False")
         if not isinstance(transaction_fk, bool):
             raise TypeError(
                 f"transaction_fk must be a bool; got {type(transaction_fk).__name__}"
@@ -1836,11 +1887,17 @@ class PostgreSQLAudit:
         self._actor_cls = actor_cls
         self.schema_name = schema_name
         self._default_schema_override = default_schema
+        self.actor_fk = actor_fk
+        self.actor_ondelete = normalized_actor_ondelete
         self.transaction_fk = transaction_fk
         self.disable_roles = normalized_disable_roles
 
         self.get_actor_id = actor_id_getter
         self.get_client_addr = client_address_getter
+        self.get_metadata = metadata_getter
+        self._transaction_context_var: ContextVar[_TransactionContext | None] = (
+            ContextVar(f"pg_audit_tx_ctx_{id(self)}", default=None)
+        )
 
         self.options = kw
         self._app_ref: ref[Flask] | None = None
@@ -1880,11 +1937,11 @@ class PostgreSQLAudit:
         self._connection_sessions: WeakKeyDictionary[
             sa.Connection, WeakKeyDictionary[orm.Session, None]
         ] = WeakKeyDictionary()
-        # By transaction table, and whether there is no actor.
-        self._context_statements: dict[tuple[t.Any, bool], sa.Select] = {}
-        # The latest flush of each session, and its actor once that is known.
+        # By transaction table, keep_previous_actor, and whether extra_data is sent.
+        self._context_statements: dict[tuple[t.Any, bool, bool], sa.Select] = {}
+        # The latest flush of each session, and its (values, keep_previous, from_context).
         self._flush_values: WeakKeyDictionary[
-            orm.Session, tuple[ref[t.Any], dict[str, t.Any] | None]
+            orm.Session, tuple[ref[t.Any], tuple[dict[str, t.Any], bool, bool] | None]
         ] = WeakKeyDictionary()
 
     def _validate_server_version(self, raw_version: t.Any) -> None:
@@ -2795,16 +2852,18 @@ class PostgreSQLAudit:
         self._follow_connections(session)
         # Ask for the actor once per flush, and before it, because the getter may use
         # the session. Other databases may not be audited, so they are asked for later.
-        values = None
+        cached = None
         bind = self._transaction_bind(session)
         if (
             bind is not None
             and bind.engine in self._verified_engines
-            and self._is_enabled_for_session(session)
+            and (
+                self._is_enabled_for_session(session) or self.disable_roles is not None
+            )
             and _audit_of(session) in (None, self)
         ):
-            values = self._actor_values()
-        self._flush_values[session] = ref(flush_context), values
+            cached = self._actor_context_values()
+        self._flush_values[session] = ref(flush_context), cached
 
     def receive_after_flush(self, session: orm.Session, flush_context):
         self._flush_values.pop(session, None)
@@ -3008,6 +3067,48 @@ class PostgreSQLAudit:
             for audit_table in (self.Transaction.__table__, self.Activity.__table__)
         )
 
+    @contextmanager
+    def transaction_context(
+        self,
+        actor_id: t.Any = _UNSET,
+        client_addr: t.Any = _UNSET,
+        **extra_data: t.Any,
+    ) -> t.Generator[None, None, None]:
+        """Override actor, client address, and/or extra JSONB metadata for a block.
+
+        Safe across threads and asyncio tasks (backed by a ``ContextVar``). Nested
+        blocks inherit unspecified ``actor_id`` / ``client_addr`` values and merge
+        ``extra_data`` keys on top of enclosing blocks and ``metadata_getter``.
+        """
+        if extra_data:
+            # Fail fast if any keyword argument is not JSON-serializable.
+            json.dumps(extra_data, sort_keys=True)
+        outer = self._transaction_context_var.get()
+        merged_actor = (
+            actor_id
+            if actor_id is not _UNSET
+            else (outer.actor_id if outer is not None else _UNSET)
+        )
+        merged_addr = (
+            client_addr
+            if client_addr is not _UNSET
+            else (outer.client_addr if outer is not None else _UNSET)
+        )
+        merged_extra = dict(outer.extra_data) if outer is not None else {}
+        if extra_data:
+            merged_extra.update(extra_data)
+        token = self._transaction_context_var.set(
+            _TransactionContext(
+                actor_id=merged_actor,
+                client_addr=merged_addr,
+                extra_data=merged_extra,
+            )
+        )
+        try:
+            yield
+        finally:
+            self._transaction_context_var.reset(token)
+
     def _send_actor(
         self,
         connection: sa.Connection,
@@ -3044,14 +3145,39 @@ class PostgreSQLAudit:
             and _transaction_owners.setdefault(transaction, self) is not self
         ):
             return None
-        values = self._session_values(session)
-        if values == current.sent:
+        values, keep_previous, from_context = self._session_values(session)
+        effective_keep_previous = keep_previous and not (
+            current.sent is not None and current.sent_from_context
+        )
+        if (
+            values == current.sent
+            and effective_keep_previous == current.sent_keep_previous
+            and from_context == current.sent_from_context
+        ):
             return values
-        if self._set_context(connection, values, state=state):
+        had_extra_value = (
+            current.sent is not None and current.sent.get("extra_data") is not None
+        )
+        has_source, has_extra_data = self._set_context(
+            connection,
+            values,
+            keep_previous=effective_keep_previous,
+            clear_extra=had_extra_value,
+            state=state,
+        )
+        current.sent_keep_previous = effective_keep_previous
+        current.sent_from_context = from_context
+        if has_source:
             return values
         if is_dml or _is_dml_text(statement):
             # The trigger function from before 1.4.0 does not know the settings.
-            self._write_transaction(connection, values, state=state)
+            self._write_transaction(
+                connection,
+                values,
+                has_source=False,
+                has_extra_data=has_extra_data,
+                state=state,
+            )
             return values
         return None
 
@@ -3073,30 +3199,63 @@ class PostgreSQLAudit:
         finally:
             current.is_sending = was_sending
 
-    def _session_values(self, session: orm.Session) -> dict[str, t.Any]:
-        """Return the actor for the next write of a session."""
-        reference, values = self._flush_values.get(session, (None, None))
+    def _session_values(
+        self, session: orm.Session
+    ) -> tuple[dict[str, t.Any], bool, bool]:
+        """Return ``(values, keep_previous_actor, from_context)`` for the next write."""
+        reference, cached = self._flush_values.get(session, (None, None))
         flush = None if reference is None else reference()
         # SQLAlchemy does not report the end of a flush that has not come this far.
         # bulk_save_objects() and others set _flushing too, but do not report a flush.
         is_flushing = getattr(flush, "transaction", None) is not None and getattr(
             session, "_flushing", True
         )
-        if is_flushing and values is not None:
-            return values
+        if is_flushing and cached is not None:
+            return cached
         # A query in the getter would otherwise write pending objects, without an actor.
         with session.no_autoflush:
-            values = self._actor_values()
+            result = self._actor_context_values()
         if is_flushing and reference is not None:
-            self._flush_values[session] = reference, values
-        return values
+            self._flush_values[session] = reference, result
+        return result
+
+    def _actor_context_values(self) -> tuple[dict[str, t.Any], bool, bool]:
+        ctx = self._transaction_context_var.get()
+        values = self._actor_values()
+        explicit_actor = ctx is not None and ctx.actor_id is not _UNSET
+        keep_previous = values["actor_id"] is None and not explicit_actor
+        return values, keep_previous, explicit_actor
 
     def _actor_values(self) -> dict[str, t.Any]:
-        actor_id = self.get_actor_id()
+        ctx = self._transaction_context_var.get()
+        if ctx is not None and ctx.actor_id is not _UNSET:
+            actor_id = ctx.actor_id
+        else:
+            actor_id = self.get_actor_id()
+        if ctx is not None and ctx.client_addr is not _UNSET:
+            client_addr = ctx.client_addr
+        else:
+            client_addr = self.get_client_addr()
+
+        merged_extra: dict[str, t.Any] = {}
+        if self.get_metadata is not None:
+            meta = self.get_metadata()
+            if meta is not None:
+                if not isinstance(meta, Mapping):
+                    raise TypeError(
+                        "metadata_getter must return a mapping or None; "
+                        f"got {type(meta).__name__}"
+                    )
+                merged_extra.update(meta)
+        if ctx is not None and ctx.extra_data:
+            merged_extra.update(ctx.extra_data)
+        extra_json = json.dumps(merged_extra, sort_keys=True) if merged_extra else None
+
         return {
-            "client_addr": _normalize_client_addr(self.get_client_addr()),
+            "client_addr": _normalize_client_addr(client_addr),
             # The settings of PostgreSQL cannot tell an empty text from no value.
             "actor_id": None if actor_id == "" else actor_id,
+            "extra_data": extra_json,
         }
 
     def _set_context(
@@ -3104,9 +3263,11 @@ class PostgreSQLAudit:
         connection: sa.Connection,
         values: dict[str, t.Any],
         *,
+        keep_previous: bool | None = None,
+        clear_extra: bool = False,
         state: _DatabaseState | None = None,
-    ) -> bool:
-        """Send the actor, and return whether the trigger function can use it.
+    ) -> tuple[bool, bool]:
+        """Send the actor and metadata, returning ``(has_source, has_extra_data)``.
 
         PostgreSQL discards the settings at the end of the transaction, and restores
         the previous ones when a savepoint is rolled back.
@@ -3114,17 +3275,21 @@ class PostgreSQLAudit:
         transaction_cls = (
             state.transaction_cls if state is not None else self.Transaction
         )
-        key = (transaction_cls.__table__, values["actor_id"] is None)
+        if keep_previous is None:
+            keep_previous = values["actor_id"] is None
+        send_extra = clear_extra or values.get("extra_data") is not None
+        key = (transaction_cls.__table__, keep_previous, send_extra)
         statement = self._context_statements.get(key)
         if statement is None:
             statement = self._context_statements[key] = self._context_statement(*key)
-        return bool(
-            connection.execute(
-                statement, values, execution_options=_UNTRANSLATED
-            ).scalar()
-        )
+        row = connection.execute(
+            statement, values, execution_options=_UNTRANSLATED
+        ).one()
+        return bool(row[0]), bool(row[1])
 
-    def _context_statement(self, table: t.Any, anonymous: bool) -> sa.Select:
+    def _context_statement(
+        self, table: t.Any, keep_previous: bool, has_extra_value: bool
+    ) -> sa.Select:
         def set_config(name: str, value: t.Any) -> sa.ColumnElement[str]:
             return sa.func.set_config(f"flask_pga.{name}", value, True, type_=sa.Text)
 
@@ -3132,22 +3297,40 @@ class PostgreSQLAudit:
             value = sa.bindparam(name, type_=table.c[name].type)
             return sa.func.coalesce(sa.cast(value, sa.Text), "")
 
-        settings = (
+        extra_text = sa.func.coalesce(sa.bindparam("extra_data", type_=sa.Text), "")
+        extra_setting = set_config("extra_data", extra_text)
+        actor_settings = (
             set_config("actor_id", text("actor_id"))
             .concat(set_config("client_addr", text("client_addr")))
             .concat(set_config("source", "session"))
         )
-        if anonymous:
+        if keep_previous:
             # For example after a logout: keep the previous actor.
             known = sa.func.current_setting("flask_pga.actor_id", True)
-            settings = sa.case((sa.func.coalesce(known, "") == "", settings))
-        return sa.select(self._has_source_column(table), settings)
+            if has_extra_value:
+                settings = sa.case(
+                    (sa.func.coalesce(known, "") == "", actor_settings),
+                    else_="",
+                ).concat(extra_setting)
+            else:
+                settings = sa.case(
+                    (
+                        sa.func.coalesce(known, "") == "",
+                        actor_settings.concat(extra_setting),
+                    )
+                )
+        else:
+            settings = actor_settings.concat(extra_setting)
+        return sa.select(
+            self._has_column(table, "source"),
+            self._has_column(table, "extra_data"),
+            settings,
+        )
 
-    def _has_source_column(self, table: t.Any | None = None) -> sa.ColumnElement[bool]:
-        """Return whether the migration to 1.4.0 has run.
-
-        It adds the column together with the trigger function that uses the settings.
-        """
+    def _has_column(
+        self, table: t.Any | None, column_name: str
+    ) -> sa.ColumnElement[bool]:
+        """Return whether ``pga_transaction`` already has ``column_name``."""
         if table is None:
             table = self.Transaction.__table__
         pg_class = sa.table(
@@ -3175,11 +3358,15 @@ class PostgreSQLAudit:
                 sa.func.pg_table_is_visible(pg_class.c.oid, type_=sa.Boolean)
                 if table.schema is None
                 else namespace.c.nspname == table.schema,
-                attribute.c.attname == table.c.source.name,
+                attribute.c.attname == table.c[column_name].name,
                 sa.not_(sa.cast(attribute.c.attisdropped, sa.Boolean)),
             )
             .exists()
         )
+
+    def _has_source_column(self, table: t.Any | None = None) -> sa.ColumnElement[bool]:
+        """Return whether the migration to 1.4.0 has run."""
+        return self._has_column(table, "source")
 
     def insert_transaction(self, session: orm.Session):
         """Send the current actor now, and write its row if there is none yet.
@@ -3222,12 +3409,31 @@ class PostgreSQLAudit:
             if self._check_transaction_table(
                 connection, current, session=session, state=state
             ):
-                values = self._session_values(session)
-                has_source = self._set_context(connection, values, state=state)
+                values, keep_previous, from_context = self._session_values(session)
+                effective_keep_previous = keep_previous and not (
+                    current.sent is not None and current.sent_from_context
+                )
+                had_extra_value = (
+                    current.sent is not None
+                    and current.sent.get("extra_data") is not None
+                )
+                has_source, has_extra_data = self._set_context(
+                    connection,
+                    values,
+                    keep_previous=effective_keep_previous,
+                    clear_extra=had_extra_value,
+                    state=state,
+                )
                 self._write_transaction(
-                    connection, values, has_source=has_source, state=state
+                    connection,
+                    values,
+                    has_source=has_source,
+                    has_extra_data=has_extra_data,
+                    state=state,
                 )
                 current.sent = values
+                current.sent_keep_previous = effective_keep_previous
+                current.sent_from_context = from_context
         finally:
             current.is_sending = False
 
@@ -3237,6 +3443,7 @@ class PostgreSQLAudit:
         values: dict[str, t.Any],
         *,
         has_source: bool = False,
+        has_extra_data: bool = False,
         state: _DatabaseState | None = None,
     ) -> None:
         """Write the row of the current transaction, unless the newest one fits."""
@@ -3245,21 +3452,19 @@ class PostgreSQLAudit:
         )
         table = transaction_cls.__table__
 
-        def setting(name: str) -> sa.ColumnElement[str]:
-            value = sa.func.current_setting(f"flask_pga.{name}", True, type_=sa.Text)
-            return sa.func.nullif(value, "", type_=sa.Text)
-
         if has_source:
-            self._write_transaction_cached(connection, table, values)
+            self._write_transaction_cached(
+                connection, table, has_extra_data=has_extra_data
+            )
             return
 
-        # Pre-1.4.0 database without pga_transaction.source: psycopg2 sends no types,
-        # and PostgreSQL compares only equal ones.
+        # Pre-1.4.0 database without pga_transaction.source/extra_data: psycopg2 sends
+        # no types, and PostgreSQL compares only equal ones.
         columns: dict[str, sa.ColumnElement[t.Any]] = {
             name: sa.cast(
-                sa.literal(value, type_=table.c[name].type), table.c[name].type
+                sa.literal(values[name], type_=table.c[name].type), table.c[name].type
             )
-            for name, value in values.items()
+            for name in ("actor_id", "client_addr")
         }
         is_placeholder = sa.true()
         keeps_actor = sa.true() if values["actor_id"] is None else sa.false()
@@ -3315,7 +3520,8 @@ class PostgreSQLAudit:
         self,
         connection: sa.Connection,
         table: t.Any,
-        values: dict[str, t.Any],
+        *,
+        has_extra_data: bool = False,
     ) -> None:
         """Write or reuse the current transaction row via ``flask_pga._tx_ref``.
 
@@ -3328,10 +3534,32 @@ class PostgreSQLAudit:
             value = sa.func.current_setting(f"flask_pga.{name}", True, type_=sa.Text)
             return sa.func.nullif(value, "", type_=sa.Text)
 
+        db_names = (
+            ("actor_id", "client_addr", "extra_data")
+            if has_extra_data
+            else ("actor_id", "client_addr")
+        )
         columns: dict[str, sa.ColumnElement[t.Any]] = {
-            name: sa.cast(setting(name), table.c[name].type) for name in values
+            name: sa.cast(setting(name), table.c[name].type) for name in db_names
         }
         columns["source"] = sa.func.coalesce(setting("source"), "trigger")
+
+        is_empty_expr = sa.and_(
+            table.c.actor_id.is_(None),
+            table.c.client_addr.is_(None),
+            *((table.c.extra_data.is_(None),) if has_extra_data else ()),
+        )
+        matches_expr = sa.and_(
+            sa.cast(table.c.actor_id, sa.Text).is_not_distinct_from(
+                sa.cast(columns["actor_id"], sa.Text)
+            ),
+            table.c.client_addr.is_not_distinct_from(columns["client_addr"]),
+            *(
+                (table.c.extra_data.is_not_distinct_from(columns["extra_data"]),)
+                if has_extra_data
+                else ()
+            ),
+        )
 
         cached_ref, current_source, isolation = connection.execute(
             sa.select(
@@ -3401,19 +3629,9 @@ class PostgreSQLAudit:
                     existing = connection.execute(
                         sa.select(
                             table.c.id,
-                            sa.and_(
-                                table.c.actor_id.is_(None),
-                                table.c.client_addr.is_(None),
-                            ),
+                            is_empty_expr,
                             table.c.source,
-                            sa.and_(
-                                sa.cast(table.c.actor_id, sa.Text).is_not_distinct_from(
-                                    sa.cast(columns["actor_id"], sa.Text)
-                                ),
-                                table.c.client_addr.is_not_distinct_from(
-                                    columns["client_addr"]
-                                ),
-                            ),
+                            matches_expr,
                             table.c.native_transaction_id
                             == sa.func.pg_current_xact_id(),
                         ).where(
@@ -3449,19 +3667,9 @@ class PostgreSQLAudit:
                 sa.select(
                     table.c.id,
                     sa.text("ctid::text"),
-                    sa.and_(
-                        table.c.actor_id.is_(None),
-                        table.c.client_addr.is_(None),
-                    ),
+                    is_empty_expr,
                     table.c.source,
-                    sa.and_(
-                        sa.cast(table.c.actor_id, sa.Text).is_not_distinct_from(
-                            sa.cast(columns["actor_id"], sa.Text)
-                        ),
-                        table.c.client_addr.is_not_distinct_from(
-                            columns["client_addr"]
-                        ),
-                    ),
+                    matches_expr,
                 )
                 .where(_is_current_transaction(table))
                 .order_by(table.c.id.desc())
@@ -3619,6 +3827,16 @@ class PostgreSQLAudit:
                     "PostgreSQLAudit is already initialized on this database "
                     "with a different actor_cls."
                 )
+            if self.actor_fk != state.actor_fk:
+                raise ImproperlyConfigured(
+                    "PostgreSQLAudit is already initialized on this database "
+                    "with a different actor_fk setting."
+                )
+            if self.actor_ondelete != state.actor_ondelete:
+                raise ImproperlyConfigured(
+                    "PostgreSQLAudit is already initialized on this database "
+                    "with a different actor_ondelete setting."
+                )
             if self.transaction_fk != state.transaction_fk:
                 raise ImproperlyConfigured(
                     "PostgreSQLAudit is already initialized on this database "
@@ -3652,6 +3870,8 @@ class PostgreSQLAudit:
                 base,
                 actor_cls=requested_actor,
                 schema_name=self.schema_name,
+                actor_fk=self.actor_fk,
+                actor_ondelete=self.actor_ondelete,
                 **kwargs,
             )
 
@@ -3674,6 +3894,8 @@ class PostgreSQLAudit:
                 resolved_default_schema=self._default_schema_override,
                 default_schema_resolved=self._default_schema_override is not None,
                 actor_cls=requested_actor,
+                actor_fk=self.actor_fk,
+                actor_ondelete=self.actor_ondelete,
                 transaction_fk=self.transaction_fk,
                 kwargs=dict(kwargs),
             )
@@ -3770,6 +3992,14 @@ class PostgreSQLAudit:
             transaction_cls = (
                 state.transaction_cls if state is not None else self.Transaction
             )
+            tx_table_ident = quote_identifier(transaction_cls.__table__.name)
+            extra_data_expr = sa.func.nullif(
+                sa.func.to_jsonb(sa.literal_column(tx_table_ident)).op("->")(
+                    "extra_data"
+                ),
+                sa.cast(sa.literal("null"), JSONB),
+                type_=JSONB,
+            ).label("transaction_extra_data")
             return (
                 sa.select(
                     activity_cls.id,
@@ -3784,6 +4014,7 @@ class PostgreSQLAudit:
                     activity_cls.schema_name,
                     activity_cls.row_key,
                     activity_cls.transaction_id,
+                    extra_data_expr,
                 )
                 .select_from(activity_cls)
                 .outerjoin(

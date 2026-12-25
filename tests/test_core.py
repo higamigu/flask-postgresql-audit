@@ -1462,6 +1462,7 @@ class TestFetchActivityInputsAndProjection:
         assert row.schema_name == "public"
         assert row.row_key == [str(article.id)]
         assert row.transaction_id is not None
+        assert row.transaction_extra_data is None
         assert row._fields == (
             "id",
             "verb",
@@ -1475,6 +1476,7 @@ class TestFetchActivityInputsAndProjection:
             "schema_name",
             "row_key",
             "transaction_id",
+            "transaction_extra_data",
         )
 
     def test_fetch_activity_rejects_invalid_inputs(self, article):
