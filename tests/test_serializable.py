@@ -389,3 +389,84 @@ class TestTransactionForeignKeyOption:
     def test_transaction_fk_rejects_non_bool(self):
         with pytest.raises(TypeError, match="transaction_fk"):
             PostgreSQLAudit(transaction_fk="yes")  # ty: ignore[invalid-argument-type]
+
+    def test_switching_transaction_fk_false_to_true_roundtrips(self, tmp_path):
+        """Enabling transaction_fk=True on an existing DB must generate a named FK
+        whose downgrade() succeeds without manual edits."""
+        schema = audit.schema_name or "public"
+        first_audit = PostgreSQLAudit(
+            schema_name=audit.schema_name,
+            transaction_fk=False,
+        )
+        with migration_project(tmp_path / "m", first_audit) as project:
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "fk_toggle_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                name: Mapped[str]
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            assert (
+                sa.inspect(project.db.engine).get_foreign_keys(
+                    "pga_activity", schema=schema
+                )
+                == []
+            )
+
+            # Switch metadata to transaction_fk=True by adding the named FK
+            # through a fresh audit bound to the same database URL.
+            second_audit = PostgreSQLAudit(
+                schema_name=audit.schema_name,
+                transaction_fk=True,
+            )
+            from flask import Flask
+            from flask_sqlalchemy import SQLAlchemy
+
+            app2 = Flask("fk-toggle-2")
+            app2.config["SQLALCHEMY_DATABASE_URI"] = project.app.config[
+                "SQLALCHEMY_DATABASE_URI"
+            ]
+            db2 = SQLAlchemy(app2)
+
+            class Item2(db2.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "fk_toggle_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                name: Mapped[str]
+
+            orig_db = project.db
+            first_audit.remove_listeners()
+            try:
+                second_audit.init_app(app2, db2)
+                with app2.app_context():
+                    project.db = db2
+                    project.audit = second_audit
+                    rev2 = project.revision("2")
+                    assert "pga_activity_transaction_id_fkey" in rev2
+                    assert "drop_constraint(None" not in rev2
+                    project.upgrade()
+                    project.check()
+                    assert (
+                        len(
+                            sa.inspect(db2.engine).get_foreign_keys(
+                                "pga_activity", schema=schema
+                            )
+                        )
+                        == 1
+                    )
+                    project.downgrade("1")
+                    assert (
+                        sa.inspect(db2.engine).get_foreign_keys(
+                            "pga_activity", schema=schema
+                        )
+                        == []
+                    )
+                    project.upgrade()
+                    project.check()
+            finally:
+                project.db = orig_db
+                project.audit = first_audit
+                second_audit.remove_listeners()
+                with app2.app_context():
+                    db2.engine.dispose()
