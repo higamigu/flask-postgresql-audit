@@ -364,12 +364,36 @@ audit = PostgreSQLAudit(actor_id_getter=actor_id_getter)
 ```
 
 To link transactions to a user model, pass the model's class name as `actor_cls`.
-`actor_id` then becomes a foreign key to that model's primary key, and
-transactions get an `actor` relationship:
+`actor_id` then matches that model's primary key type, adds a foreign key
+(`pga_transaction_actor_id_fkey`) by default, and gives `Transaction` an `actor`
+relationship:
 
 ``` python
 audit = PostgreSQLAudit(actor_cls="User")
 ```
+
+### Deleting actors with `actor_cls` (`actor_fk` and `actor_ondelete`)
+
+With the default `actor_fk=True` and `actor_ondelete=None`, PostgreSQL blocks deleting a
+user who has recorded audit transactions (`IntegrityError`), preserving referential
+integrity for soft-delete applications. If your application hard-deletes users (for
+example, for GDPR erasure), configure the foreign-key policy explicitly:
+
+``` python
+# Option 1: omit the FK constraint; keeps the actor's PK value in pga_transaction
+# after deletion, and wires Transaction.actor as a viewonly relationship (None once deleted).
+audit = PostgreSQLAudit(actor_cls="User", actor_fk=False)
+
+# Option 2: keep the FK with ON DELETE SET NULL (clears actor_id when the user is deleted).
+audit = PostgreSQLAudit(actor_cls="User", actor_fk=True, actor_ondelete="SET NULL")
+```
+
+Allowed values for `actor_ondelete` are `"RESTRICT"`, `"NO ACTION"`, `"SET NULL"`, and
+`"CASCADE"` (case-insensitive; `"CASCADE"` is discouraged because deleting an actor would
+delete their `pga_transaction` rows). Passing `actor_ondelete` with `actor_fk=False`
+raises `ValueError`. Changing `actor_fk` or `actor_ondelete` changes the constraint on
+`pga_transaction`, so generate and apply a migration with `flask db migrate` and
+`flask db upgrade`.
 
 ## Custom Client Address getter
 
@@ -379,6 +403,39 @@ request. Pass `client_address_getter` to change it:
 ``` python
 audit = PostgreSQLAudit(client_address_getter=lambda: "192.0.2.1")
 ```
+
+## Per-Block Transaction Context and Metadata
+
+Use `audit.transaction_context()` to override `actor_id` / `client_addr` and attach
+structured JSONB metadata (`pga_transaction.extra_data`) for a block of code — useful for
+CLI commands, background jobs, migrations, and request tracing:
+
+``` python
+with audit.transaction_context(
+    actor_id="system:nightly-sync",
+    client_addr="10.0.0.5",
+    reason="re-sync from ERP",
+    batch_id=42,
+):
+    db.session.add(Article(name="Synced"))
+    db.session.commit()
+```
+
+-   Backed by a per-instance `contextvars.ContextVar`, so concurrent threads and `asyncio`
+    tasks do not bleed context into one another.
+-   Nested blocks inherit unspecified `actor_id` / `client_addr` values and merge
+    `extra_data` keys on top of enclosing blocks, restoring the outer context even when an
+    exception is raised.
+-   Explicitly passing `actor_id=None` clears the actor for subsequent flushes in the
+    block (unlike a getter returning `None` after a logout, which keeps the transaction's
+    previous actor).
+-   Pass `metadata_getter=callable` to `PostgreSQLAudit(...)` to attach default metadata
+    (such as a request ID or tenant ID) on every write. Keys passed to
+    `audit.transaction_context(**extra_data)` merge on top of `metadata_getter`.
+-   `extra_data` is stored in a nullable JSONB column on `pga_transaction` (deferred on
+    `audit.Transaction`, loaded on demand) and exposed by `audit.fetch_activity()` as
+    `transaction_extra_data`. Changes to `extra_data` mid-transaction start a new
+    `pga_transaction` row, just like actor changes.
 
 ## How Transactions Are Attributed
 
@@ -465,9 +522,10 @@ UPDATE article SET name = 'New name' WHERE id = 1;
 COMMIT;
 ```
 
-`flask_pga.client_addr` works in the same way. The value must be valid for the type of the
-`actor_id` column, and an empty string means that there is no actor. This is not a security
-boundary: everyone who can execute SQL can name any actor.
+`flask_pga.client_addr` and `flask_pga.extra_data` (a JSON object string, since 1.5.0)
+work in the same way. The value must be valid for the type of the column, and an empty
+string means no value. This is not a security boundary: everyone who can execute SQL can
+name any actor.
 
 ## Options
 
@@ -829,10 +887,12 @@ Both use `reorder_migration_ops` (see [Configure Alembic](#2-configure-alembic))
 ### From 1.4.x to 1.5.0
 
 Upgrades from 1.4.x to 1.5.0 can be deployed and migrated in either order. The generated
-migration updates `create_activity()`, adds `audit_trigger_truncate` triggers to audited
-tables (unless `__audit_args__ = {"truncate": False}`), and locks `pga_transaction` before
-`pga_activity` to drop `pga_activity_transaction_id_fkey` after trigger creation unless
-`PostgreSQLAudit(transaction_fk=True)` is set.
+migration adds the nullable `pga_transaction.extra_data` JSONB column, updates
+`create_activity()`, adds `audit_trigger_truncate` triggers to audited tables (unless
+`__audit_args__ = {"truncate": False}`), and locks `pga_transaction` before `pga_activity`
+to drop `pga_activity_transaction_id_fkey` after trigger creation unless
+`PostgreSQLAudit(transaction_fk=True)` is set. `audit.Transaction.extra_data` is deferred
+and `audit.fetch_activity()` reads it safely even before the migration runs.
 
 On busy databases, a migration that both installs triggers and drops the foreign key in
 one transaction can still contend with concurrent transactions that hold locks in the
