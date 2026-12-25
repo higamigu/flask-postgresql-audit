@@ -694,6 +694,123 @@ def test_drop_activity_fk_stays_before_drop_table():
     assert ordered.index(drop_fk) < ordered.index(drop_table)
 
 
+def test_pga_transaction_column_add_and_drop_ordering_around_triggers_and_function():
+    """1.4.x -> 1.5.0 adds extra_data to pga_transaction AFTER triggers and BEFORE
+    ReplaceOp(create_activity); downgrade reverts create_activity BEFORE dropping it."""
+    from alembic_utils.reversible_op import RevertOp
+
+    add_extra = ops.ModifyTableOps(
+        "pga_transaction",
+        ops=[ops.AddColumnOp("pga_transaction", sa.Column("extra_data", sa.JSON))],
+    )
+    drop_extra = ops.ModifyTableOps(
+        "pga_transaction",
+        ops=[ops.DropColumnOp("pga_transaction", "extra_data")],
+    )
+    drop_fk = ops.ModifyTableOps(
+        "pga_activity",
+        ops=[
+            ops.DropConstraintOp(
+                "pga_activity_transaction_id_fkey",
+                "pga_activity",
+                type_="foreignkey",
+            )
+        ],
+    )
+    create_fk = ops.ModifyTableOps(
+        "pga_activity",
+        ops=[
+            ops.CreateForeignKeyOp(
+                "pga_activity_transaction_id_fkey",
+                "pga_activity",
+                "pga_transaction",
+                ["transaction_id"],
+                ["id"],
+            )
+        ],
+    )
+    func = PGFunction(
+        schema="public",
+        signature="create_activity()",
+        definition="RETURNS TRIGGER AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql",
+    )
+    trigger = PGTrigger(
+        schema="public",
+        signature="audit_trigger_truncate",
+        on_entity="public.article",
+        definition=(
+            "AFTER TRUNCATE ON public.article FOR EACH STATEMENT "
+            "EXECUTE FUNCTION public.create_activity()"
+        ),
+    )
+
+    directive = _reorder(
+        upgrade=[add_extra, drop_fk, ReplaceOp(func), CreateOp(trigger)],
+        downgrade=[drop_extra, create_fk, RevertOp(func), DropOp(trigger)],
+    )
+    up = directive.upgrade_ops.ops
+    assert up.index(next(o for o in up if isinstance(o, CreateOp))) < up.index(
+        add_extra
+    )
+    assert up.index(add_extra) < up.index(
+        next(o for o in up if isinstance(o, ReplaceOp))
+    )
+    assert up.index(next(o for o in up if isinstance(o, ReplaceOp))) < up.index(drop_fk)
+
+    down = directive.downgrade_ops.ops
+    assert down.index(next(o for o in down if isinstance(o, DropOp))) < down.index(
+        next(o for o in down if isinstance(o, RevertOp))
+    )
+    assert down.index(next(o for o in down if isinstance(o, RevertOp))) < down.index(
+        drop_extra
+    )
+    assert down.index(drop_extra) < down.index(create_fk)
+
+
+def _downgrade_db_to_1_4_layout(project: Any, prefix: str, tables: tuple[str, ...]):
+    """Put a fresh 1.5.0 migration_project DB into the real 1.4.x layout:
+    no extra_data column, 1.4.x create_activity(), activity FK present, no truncate."""
+    project.execute(f"ALTER TABLE {prefix}pga_transaction DROP COLUMN extra_data")
+    project.execute(
+        f"""
+        CREATE OR REPLACE FUNCTION {prefix}create_activity() RETURNS trigger AS $$
+        DECLARE
+            _tx_id bigint;
+            _actor text := nullif(current_setting('flask_pga.actor_id', true), '');
+            _src text := coalesce(nullif(current_setting('flask_pga.source', true), ''), 'trigger');
+        BEGIN
+            INSERT INTO {prefix}pga_transaction(native_transaction_id, issued_at, actor_id, source)
+            VALUES (pg_current_xact_id(), statement_timestamp() AT TIME ZONE 'UTC', _actor, _src)
+            RETURNING id INTO _tx_id;
+            IF TG_OP = 'UPDATE' THEN
+                INSERT INTO {prefix}pga_activity(schema_name, table_name, relid, issued_at,
+                    native_transaction_id, verb, row_key, old_data, changed_data, transaction_id)
+                SELECT TG_TABLE_SCHEMA, TG_TABLE_NAME, TG_RELID,
+                    statement_timestamp() AT TIME ZONE 'UTC', pg_current_xact_id(),
+                    'update', jsonb_build_array(n.id::text), to_jsonb(o.*), to_jsonb(n.*), _tx_id
+                FROM new_table AS n JOIN old_table AS o ON o.id = n.id;
+            ELSIF TG_OP = 'INSERT' THEN
+                INSERT INTO {prefix}pga_activity(schema_name, table_name, relid, issued_at,
+                    native_transaction_id, verb, row_key, old_data, changed_data, transaction_id)
+                SELECT TG_TABLE_SCHEMA, TG_TABLE_NAME, TG_RELID,
+                    statement_timestamp() AT TIME ZONE 'UTC', pg_current_xact_id(),
+                    'insert', jsonb_build_array(n.id::text), '{{}}'::jsonb, to_jsonb(n.*), _tx_id
+                FROM new_table AS n;
+            END IF;
+            RETURN NULL;
+        END;
+        $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+        """
+    )
+    project.execute(
+        f"ALTER TABLE {prefix}pga_activity "
+        "ADD CONSTRAINT pga_activity_transaction_id_fkey "
+        f"FOREIGN KEY (transaction_id) REFERENCES {prefix}pga_transaction (id)"
+    )
+    for table in tables:
+        project.execute(f"DROP TRIGGER audit_trigger_truncate ON {table}")
+
+
 def test_upgrade_dropping_activity_fk_does_not_deadlock_under_live_writes(tmp_path):
     """Upgrading from a 1.4.x layout (FK present, no truncate trigger) to 1.5.0
     must not deadlock against concurrent audited writes — including writes to an
@@ -731,19 +848,16 @@ def test_upgrade_dropping_activity_fk_does_not_deadlock_under_live_writes(tmp_pa
         project.revision("1")
         project.upgrade()
 
-        # Put DB into 1.4.x state: add the FK back and drop audit_trigger_truncate.
+        # Put DB into real 1.4.x state: no extra_data column, 1.4.x function,
+        # FK present, and no audit_trigger_truncate.
         prefix = local_audit.context["schema_prefix"]
-        project.execute(
-            f"ALTER TABLE {prefix}pga_activity "
-            "ADD CONSTRAINT pga_activity_transaction_id_fkey "
-            f"FOREIGN KEY (transaction_id) REFERENCES {prefix}pga_transaction (id)"
-        )
-        project.execute("DROP TRIGGER audit_trigger_truncate ON live_mig_item")
+        _downgrade_db_to_1_4_layout(project, prefix, ("live_mig_item",))
         project.execute("INSERT INTO live_mig_item (id, name) VALUES (1, 'init')")
         project.execute("INSERT INTO live_mig_optout (id, name) VALUES (1, 'init')")
 
         # Generate the 1.4.x -> 1.5.0 upgrade revision.
-        project.revision("2")
+        rev2_src = project.revision("2")
+        assert "extra_data" in rev2_src
 
         engine = project.db.engine
 
@@ -827,13 +941,9 @@ def test_upgrade_dropping_activity_fk_works_in_autocommit(tmp_path):
         project.upgrade()
 
         prefix = local_audit.context["schema_prefix"]
-        project.execute(
-            f"ALTER TABLE {prefix}pga_activity "
-            "ADD CONSTRAINT pga_activity_transaction_id_fkey "
-            f"FOREIGN KEY (transaction_id) REFERENCES {prefix}pga_transaction (id)"
-        )
-        project.execute("DROP TRIGGER audit_trigger_truncate ON autocommit_mig_item")
-        project.revision("2")
+        _downgrade_db_to_1_4_layout(project, prefix, ("autocommit_mig_item",))
+        rev2_src = project.revision("2")
+        assert "extra_data" in rev2_src
 
         autocommit_engine = project.db.engine.execution_options(
             isolation_level="AUTOCOMMIT"

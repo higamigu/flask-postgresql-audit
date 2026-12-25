@@ -49,11 +49,22 @@ logger = logging.getLogger(__name__)
 
 MIN_POSTGRES_SERVER_VERSION_NUM = 140000
 _ALLOWED_AUDIT_OPTIONS = frozenset({"jsonb_subtract_verbose"})
-_VALID_ACTOR_ONDELETE = frozenset(
-    {"NO ACTION", "RESTRICT", "CASCADE", "SET NULL", "SET DEFAULT"}
-)
+_VALID_ACTOR_ONDELETE = frozenset({"NO ACTION", "RESTRICT", "CASCADE", "SET NULL"})
 _TX_REF_RE = re.compile(r"^([0-9]+),\(([0-9]+),([0-9]+)\)$")
+_JSON_NUL_ESCAPE_RE = re.compile(r"(?<!\\)(?:\\\\)*\\u0000")
 _UNSET: t.Any = object()
+
+
+def _serialize_extra_data(data: Mapping[str, t.Any]) -> str:
+    """Serialize ``extra_data`` for PostgreSQL ``jsonb``, rejecting invalid values."""
+    serialized = json.dumps(data, sort_keys=True, allow_nan=False, ensure_ascii=False)
+    if _JSON_NUL_ESCAPE_RE.search(serialized) is not None:
+        raise ValueError("extra_data cannot contain NUL characters (\\x00)")
+    try:
+        serialized.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("extra_data cannot contain lone UTF-16 surrogates") from exc
+    return serialized
 
 
 class _TransactionContext:
@@ -113,10 +124,11 @@ _READING_NAME = re.compile(
     r"|all|and|any|array|array_agg|as|avg|between|bool_and|bool_or|by|case|cast"
     r"|char|coalesce|concat|count|cube|current_setting|date_trunc|dense_rank"
     r"|distinct|else|except|exists|extract|filter|from|greatest|grouping|having|in"
-    r"|intersect|join|json_agg|jsonb_agg|lateral|least|left|length|like|limit|lower"
+    r"|intersect|join|json_agg|jsonb_agg|jsonb_build_array|jsonb_build_object"
+    r"|jsonb_hash_extended|lateral|least|left|length|like|limit|lower"
     r"|max|min|nextval|not|now|nullif|numeric|offset|on|or|over|partition|rank"
     r"|right|rollup|row|row_number|select|sets|some|string_agg|substring|sum|then"
-    r"|to_char|trim|union|unnest|upper|using|values|varchar|when|where"
+    r"|to_char|to_jsonb|trim|union|unnest|upper|using|values|varchar|when|where"
 )
 # Possessive, because trying every way to split several comments takes exponential time.
 _SQL_SPACE = r"(?:\s|/\*[\s\S]*?\*/|--[^\n]*(?:\n|\Z))*+"
@@ -1052,8 +1064,7 @@ class _SessionTransaction:
     def __init__(self) -> None:
         # What was sent last, unless it may have been undone since.
         self.sent: dict[str, t.Any] | None = None
-        self.sent_keep_previous = False
-        self.sent_from_context = False
+        self.sent_flags: tuple[bool, bool, bool] = (False, False, False)
         self.is_sending = False
         # The type of pga_transaction.native_transaction_id, or None if there is none.
         self.column_type: str | None = None
@@ -1937,11 +1948,12 @@ class PostgreSQLAudit:
         self._connection_sessions: WeakKeyDictionary[
             sa.Connection, WeakKeyDictionary[orm.Session, None]
         ] = WeakKeyDictionary()
-        # By transaction table, keep_previous_actor, and whether extra_data is sent.
-        self._context_statements: dict[tuple[t.Any, bool, bool], sa.Select] = {}
-        # The latest flush of each session, and its (values, keep_previous, from_context).
+        # By transaction table, keep_previous, explicit_actor, explicit_addr.
+        self._context_statements: dict[tuple[t.Any, bool, bool, bool], sa.Select] = {}
+        # The latest flush of each session, and its (values, flags) once known.
         self._flush_values: WeakKeyDictionary[
-            orm.Session, tuple[ref[t.Any], tuple[dict[str, t.Any], bool, bool] | None]
+            orm.Session,
+            tuple[ref[t.Any], tuple[dict[str, t.Any], tuple[bool, bool, bool]] | None],
         ] = WeakKeyDictionary()
 
     def _validate_server_version(self, raw_version: t.Any) -> None:
@@ -3081,8 +3093,8 @@ class PostgreSQLAudit:
         ``extra_data`` keys on top of enclosing blocks and ``metadata_getter``.
         """
         if extra_data:
-            # Fail fast if any keyword argument is not JSON-serializable.
-            json.dumps(extra_data, sort_keys=True)
+            # Fail fast if any keyword argument is not valid PostgreSQL jsonb.
+            _serialize_extra_data(extra_data)
         outer = self._transaction_context_var.get()
         merged_actor = (
             actor_id
@@ -3145,28 +3157,19 @@ class PostgreSQLAudit:
             and _transaction_owners.setdefault(transaction, self) is not self
         ):
             return None
-        values, keep_previous, from_context = self._session_values(session)
-        effective_keep_previous = keep_previous and not (
-            current.sent is not None and current.sent_from_context
-        )
-        if (
-            values == current.sent
-            and effective_keep_previous == current.sent_keep_previous
-            and from_context == current.sent_from_context
-        ):
+        values, flags = self._session_values(session)
+        if values == current.sent and flags == current.sent_flags:
             return values
-        had_extra_value = (
-            current.sent is not None and current.sent.get("extra_data") is not None
-        )
+        keep_previous, explicit_actor, explicit_addr = flags
         has_source, has_extra_data = self._set_context(
             connection,
             values,
-            keep_previous=effective_keep_previous,
-            clear_extra=had_extra_value,
+            keep_previous=keep_previous,
+            explicit_actor=explicit_actor,
+            explicit_addr=explicit_addr,
             state=state,
         )
-        current.sent_keep_previous = effective_keep_previous
-        current.sent_from_context = from_context
+        current.sent_flags = flags
         if has_source:
             return values
         if is_dml or _is_dml_text(statement):
@@ -3201,8 +3204,8 @@ class PostgreSQLAudit:
 
     def _session_values(
         self, session: orm.Session
-    ) -> tuple[dict[str, t.Any], bool, bool]:
-        """Return ``(values, keep_previous_actor, from_context)`` for the next write."""
+    ) -> tuple[dict[str, t.Any], tuple[bool, bool, bool]]:
+        """Return ``(values, (keep_previous, explicit_actor, explicit_addr))``."""
         reference, cached = self._flush_values.get(session, (None, None))
         flush = None if reference is None else reference()
         # SQLAlchemy does not report the end of a flush that has not come this far.
@@ -3219,12 +3222,15 @@ class PostgreSQLAudit:
             self._flush_values[session] = reference, result
         return result
 
-    def _actor_context_values(self) -> tuple[dict[str, t.Any], bool, bool]:
+    def _actor_context_values(
+        self,
+    ) -> tuple[dict[str, t.Any], tuple[bool, bool, bool]]:
         ctx = self._transaction_context_var.get()
         values = self._actor_values()
         explicit_actor = ctx is not None and ctx.actor_id is not _UNSET
+        explicit_addr = ctx is not None and ctx.client_addr is not _UNSET
         keep_previous = values["actor_id"] is None and not explicit_actor
-        return values, keep_previous, explicit_actor
+        return values, (keep_previous, explicit_actor, explicit_addr)
 
     def _actor_values(self) -> dict[str, t.Any]:
         ctx = self._transaction_context_var.get()
@@ -3249,7 +3255,7 @@ class PostgreSQLAudit:
                 merged_extra.update(meta)
         if ctx is not None and ctx.extra_data:
             merged_extra.update(ctx.extra_data)
-        extra_json = json.dumps(merged_extra, sort_keys=True) if merged_extra else None
+        extra_json = _serialize_extra_data(merged_extra) if merged_extra else None
 
         return {
             "client_addr": _normalize_client_addr(client_addr),
@@ -3264,7 +3270,8 @@ class PostgreSQLAudit:
         values: dict[str, t.Any],
         *,
         keep_previous: bool | None = None,
-        clear_extra: bool = False,
+        explicit_actor: bool = False,
+        explicit_addr: bool = False,
         state: _DatabaseState | None = None,
     ) -> tuple[bool, bool]:
         """Send the actor and metadata, returning ``(has_source, has_extra_data)``.
@@ -3276,9 +3283,8 @@ class PostgreSQLAudit:
             state.transaction_cls if state is not None else self.Transaction
         )
         if keep_previous is None:
-            keep_previous = values["actor_id"] is None
-        send_extra = clear_extra or values.get("extra_data") is not None
-        key = (transaction_cls.__table__, keep_previous, send_extra)
+            keep_previous = values["actor_id"] is None and not explicit_actor
+        key = (transaction_cls.__table__, keep_previous, explicit_actor, explicit_addr)
         statement = self._context_statements.get(key)
         if statement is None:
             statement = self._context_statements[key] = self._context_statement(*key)
@@ -3288,8 +3294,17 @@ class PostgreSQLAudit:
         return bool(row[0]), bool(row[1])
 
     def _context_statement(
-        self, table: t.Any, keep_previous: bool, has_extra_value: bool
+        self,
+        table: t.Any,
+        keep_previous: bool,
+        explicit_actor: bool,
+        explicit_addr: bool,
     ) -> sa.Select:
+        def guc(name: str) -> sa.ColumnElement[str]:
+            return sa.func.coalesce(
+                sa.func.current_setting(f"flask_pga.{name}", True, type_=sa.Text), ""
+            )
+
         def set_config(name: str, value: t.Any) -> sa.ColumnElement[str]:
             return sa.func.set_config(f"flask_pga.{name}", value, True, type_=sa.Text)
 
@@ -3299,32 +3314,83 @@ class PostgreSQLAudit:
 
         extra_text = sa.func.coalesce(sa.bindparam("extra_data", type_=sa.Text), "")
         extra_setting = set_config("extra_data", extra_text)
-        actor_settings = (
-            set_config("actor_id", text("actor_id"))
-            .concat(set_config("client_addr", text("client_addr")))
-            .concat(set_config("source", "session"))
+        clear_saved = (
+            set_config("_ctx_active", "")
+            .concat(set_config("_saved_actor_id", ""))
+            .concat(set_config("_saved_client_addr", ""))
+            .concat(set_config("_saved_source", ""))
         )
-        if keep_previous:
-            # For example after a logout: keep the previous actor.
-            known = sa.func.current_setting("flask_pga.actor_id", True)
-            if has_extra_value:
-                settings = sa.case(
-                    (sa.func.coalesce(known, "") == "", actor_settings),
-                    else_="",
-                ).concat(extra_setting)
-            else:
-                settings = sa.case(
-                    (
-                        sa.func.coalesce(known, "") == "",
-                        actor_settings.concat(extra_setting),
-                    )
-                )
+        save_outer = (
+            set_config("_saved_actor_id", guc("actor_id"))
+            .concat(set_config("_saved_client_addr", guc("client_addr")))
+            .concat(set_config("_saved_source", guc("source")))
+            .concat(set_config("_ctx_active", "1"))
+        )
+
+        # Keep save/restore state in PostgreSQL transaction-local settings so
+        # savepoint rollbacks and DDL cannot desynchronize it from the active GUCs.
+        steps: list[sa.ColumnElement[str]]
+        if explicit_actor:
+            step1 = sa.case((guc("_ctx_active") != "1", save_outer), else_="")
+            step2 = (
+                set_config("actor_id", text("actor_id"))
+                .concat(set_config("client_addr", text("client_addr")))
+                .concat(set_config("source", "session"))
+                .concat(extra_setting)
+            )
+            steps = [step1, step2]
+        elif not keep_previous:
+            step1 = (
+                clear_saved.concat(set_config("actor_id", text("actor_id")))
+                .concat(set_config("client_addr", text("client_addr")))
+                .concat(set_config("source", "session"))
+                .concat(extra_setting)
+            )
+            steps = [step1]
+        elif explicit_addr:
+            step1 = sa.case(
+                (guc("_ctx_active") != "1", save_outer),
+                else_=set_config("actor_id", guc("_saved_actor_id")),
+            )
+            step2 = (
+                set_config("client_addr", text("client_addr"))
+                .concat(set_config("source", "session"))
+                .concat(extra_setting)
+            )
+            steps = [step1, step2]
         else:
-            settings = actor_settings.concat(extra_setting)
+            # For example after a logout: keep the previous actor, unless we are
+            # leaving a transaction_context() override and need to restore it.
+            restore_addr = sa.case(
+                (guc("_saved_actor_id") != "", guc("_saved_client_addr")),
+                else_=text("client_addr"),
+            )
+            restore_source = sa.case(
+                (guc("_saved_actor_id") != "", guc("_saved_source")),
+                else_="session",
+            )
+            restore_outer = (
+                set_config("actor_id", guc("_saved_actor_id"))
+                .concat(set_config("client_addr", restore_addr))
+                .concat(set_config("source", restore_source))
+            )
+            default_settings = (
+                set_config("actor_id", text("actor_id"))
+                .concat(set_config("client_addr", text("client_addr")))
+                .concat(set_config("source", "session"))
+            )
+            step1 = sa.case(
+                (guc("_ctx_active") == "1", restore_outer),
+                (guc("actor_id") == "", default_settings),
+                else_="",
+            ).concat(extra_setting)
+            step2 = sa.case((guc("_ctx_active") == "1", clear_saved), else_="")
+            steps = [step1, step2]
+
         return sa.select(
             self._has_column(table, "source"),
             self._has_column(table, "extra_data"),
-            settings,
+            *steps,
         )
 
     def _has_column(
@@ -3409,19 +3475,14 @@ class PostgreSQLAudit:
             if self._check_transaction_table(
                 connection, current, session=session, state=state
             ):
-                values, keep_previous, from_context = self._session_values(session)
-                effective_keep_previous = keep_previous and not (
-                    current.sent is not None and current.sent_from_context
-                )
-                had_extra_value = (
-                    current.sent is not None
-                    and current.sent.get("extra_data") is not None
-                )
+                values, flags = self._session_values(session)
+                keep_previous, explicit_actor, explicit_addr = flags
                 has_source, has_extra_data = self._set_context(
                     connection,
                     values,
-                    keep_previous=effective_keep_previous,
-                    clear_extra=had_extra_value,
+                    keep_previous=keep_previous,
+                    explicit_actor=explicit_actor,
+                    explicit_addr=explicit_addr,
                     state=state,
                 )
                 self._write_transaction(
@@ -3432,8 +3493,7 @@ class PostgreSQLAudit:
                     state=state,
                 )
                 current.sent = values
-                current.sent_keep_previous = effective_keep_previous
-                current.sent_from_context = from_context
+                current.sent_flags = flags
         finally:
             current.is_sending = False
 

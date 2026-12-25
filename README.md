@@ -395,6 +395,13 @@ raises `ValueError`. Changing `actor_fk` or `actor_ondelete` changes the constra
 `pga_transaction`, so generate and apply a migration with `flask db migrate` and
 `flask db upgrade`.
 
+> **Self-deletion note:** If the `User` model itself is audited and a user deletes their
+> own account while logged in as that user, PostgreSQL rejects the commit with a
+> `pga_transaction_actor_id_fkey` violation even with `actor_ondelete="SET NULL"` or
+> `"CASCADE"` (the `AFTER DELETE` trigger inserts a new `pga_transaction` row referencing
+> the deleted user ID). Use `actor_fk=False`, or wrap self-deletion in
+> `with audit.transaction_context(actor_id=None):`.
+
 ## Custom Client Address getter
 
 `client_addr` defaults to Flask's `request.remote_addr`, or `NULL` outside a

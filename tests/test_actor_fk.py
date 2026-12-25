@@ -27,6 +27,8 @@ class TestActorFkValidation:
             PostgreSQLAudit(actor_cls="User", actor_ondelete=123)  # ty: ignore[invalid-argument-type]
         with pytest.raises(ValueError, match="actor_ondelete"):
             PostgreSQLAudit(actor_cls="User", actor_ondelete="IGNORE")
+        with pytest.raises(ValueError, match="actor_ondelete"):
+            PostgreSQLAudit(actor_cls="User", actor_ondelete="SET DEFAULT")
 
     def test_actor_ondelete_rejected_when_actor_fk_false(self):
         with pytest.raises(ValueError, match="actor_ondelete"):
@@ -221,6 +223,48 @@ class TestActorFkBehavior:
                 rows = s.execute(local_audit.fetch_activity(Item)).all()
                 assert len(rows) == 1
                 assert rows[0].transaction_actor is None
+
+    def test_audited_actor_self_deletion_with_set_null_and_transaction_context(
+        self, tmp_path
+    ):
+        """With actor_ondelete='SET NULL', an audited actor can delete their own
+        account by wrapping the delete in transaction_context(actor_id=None)."""
+        current: list[int | None] = [None]
+        local_audit = PostgreSQLAudit(
+            schema_name=audit.schema_name,
+            actor_cls="Account",
+            actor_fk=True,
+            actor_ondelete="SET NULL",
+            actor_id_getter=lambda: current[0],
+        )
+        with migration_project(tmp_path / "m", local_audit) as project:
+
+            class Account(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "acct_selfdel"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                name: Mapped[str]
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+
+            with Session(project.db.engine) as s:
+                s.add(Account(id=1, name="self"))
+                s.commit()
+
+            current[0] = 1
+            with (
+                local_audit.transaction_context(actor_id=None, reason="gdpr-erasure"),
+                Session(project.db.engine) as s,
+            ):
+                s.delete(s.get_one(Account, 1))
+                s.commit()
+
+            with Session(project.db.engine) as s:
+                rows = s.execute(local_audit.fetch_activity(Account)).all()
+                assert rows[0].verb == "delete"
+                assert rows[0].transaction_actor is None
+                assert rows[0].transaction_extra_data == {"reason": "gdpr-erasure"}
 
     def test_actor_fk_and_ondelete_migrations_roundtrip(self, tmp_path):
         """Switching actor_fk True -> False -> True and changing actor_ondelete
