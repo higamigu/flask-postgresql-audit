@@ -393,7 +393,8 @@ Allowed values for `actor_ondelete` are `"RESTRICT"`, `"NO ACTION"`, `"SET NULL"
 delete their `pga_transaction` rows). Passing `actor_ondelete` with `actor_fk=False`
 raises `ValueError`. Changing `actor_fk` or `actor_ondelete` changes the constraint on
 `pga_transaction`, so generate and apply a migration with `flask db migrate` and
-`flask db upgrade`.
+`flask db upgrade`. On busy databases, set `lock_timeout` and retry the migration if
+concurrent transactions contend on locks.
 
 > **Self-deletion note:** If the `User` model itself is audited and a user deletes their
 > own account while logged in as that user, PostgreSQL rejects the commit with a

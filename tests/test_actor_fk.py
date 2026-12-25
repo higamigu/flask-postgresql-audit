@@ -266,6 +266,114 @@ class TestActorFkBehavior:
                 assert rows[0].transaction_actor is None
                 assert rows[0].transaction_extra_data == {"reason": "gdpr-erasure"}
 
+    def test_toggling_actor_fk_locks_actor_table_first_under_live_writes(
+        self, tmp_path
+    ):
+        """Toggling actor_fk on an audited actor model locks the actor table before
+        pga_transaction so it does not deadlock with concurrent actor writes."""
+        import concurrent.futures
+        import threading
+
+        from sqlalchemy.exc import SQLAlchemyError
+
+        first = PostgreSQLAudit(
+            schema_name=audit.schema_name,
+            actor_cls="Account",
+            actor_fk=True,
+            actor_id_getter=lambda: 1,
+        )
+        with migration_project(tmp_path / "m", first) as project:
+
+            class Account(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "acct_live_fk"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                name: Mapped[str]
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            project.execute("INSERT INTO acct_live_fk (id, name) VALUES (1, 'init')")
+
+            app2 = Flask("acct-live-fk-2")
+            app2.config["SQLALCHEMY_DATABASE_URI"] = project.app.config[
+                "SQLALCHEMY_DATABASE_URI"
+            ]
+            db2 = SQLAlchemy(app2)
+
+            class Account2(db2.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "acct_live_fk"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                name: Mapped[str]
+
+            nxt = PostgreSQLAudit(
+                schema_name=audit.schema_name,
+                actor_cls="Account2",
+                actor_fk=False,
+                actor_id_getter=lambda: 1,
+            )
+            orig_db, orig_audit = project.db, project.audit
+            orig_audit.remove_listeners()
+            try:
+                nxt.init_app(app2, db2)
+                with app2.app_context():
+                    project.db = db2
+                    project.audit = nxt
+                    rev2 = project.revision("2")
+                    assert "LOCK TABLE" in rev2
+
+                    engine = db2.engine
+                    for action in (
+                        lambda: project.upgrade(),
+                        lambda: project.downgrade("1"),
+                        lambda: project.upgrade(),
+                    ):
+                        started = threading.Event()
+                        stop = threading.Event()
+                        errors: list[Exception] = []
+
+                        def writer(
+                            idx: int,
+                            _started=started,
+                            _stop=stop,
+                            _errors=errors,
+                            _engine=engine,
+                        ) -> None:
+                            counter = 0
+                            while not _stop.is_set():
+                                try:
+                                    with Session(_engine) as s:
+                                        s.execute(
+                                            sa.text(
+                                                "UPDATE acct_live_fk SET name = :n WHERE id = 1"
+                                            ),
+                                            {"n": f"w{idx}-{counter}"},
+                                        )
+                                        s.commit()
+                                    _started.set()
+                                    counter += 1
+                                except SQLAlchemyError as exc:
+                                    _errors.append(exc)
+                                    return
+
+                        with concurrent.futures.ThreadPoolExecutor(
+                            max_workers=4
+                        ) as executor:
+                            futures = [executor.submit(writer, i) for i in range(4)]
+                            started.wait(timeout=5)
+                            try:
+                                action()
+                            finally:
+                                stop.set()
+                            for fut in futures:
+                                fut.result()
+
+                        assert errors == []
+            finally:
+                project.db, project.audit = orig_db, orig_audit
+                nxt.remove_listeners()
+                with app2.app_context():
+                    db2.engine.dispose()
+
     def test_actor_fk_and_ondelete_migrations_roundtrip(self, tmp_path):
         """Switching actor_fk True -> False -> True and changing actor_ondelete
         all generate clean upgrade/downgrade migrations."""
