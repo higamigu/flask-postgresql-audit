@@ -245,6 +245,85 @@ class TestTransactionContextBlock:
             (None, None, None, "session"),
         ]
 
+    def test_savepoint_rollback_and_ddl_do_not_leak_exited_context(
+        self, row_id, monkeypatch
+    ):
+        monkeypatch.setattr(audit, "get_actor_id", lambda: None)
+        monkeypatch.setattr(audit, "get_client_addr", lambda: None)
+
+        # Savepoint rollback after exiting block (normal flush and insert_transaction)
+        with Session(db.engine) as session:
+            with audit.transaction_context(actor_id="job", reason="x"):
+                session.add(Article(id=row_id, name="v1"))
+                session.flush()
+            sp = session.begin_nested()
+            session.execute(sa.text("SELECT 1"))
+            sp.rollback()
+            session.get_one(Article, row_id).name = "v2"
+            session.flush()
+
+            # Same via DDL resetting Python sent cache + insert_transaction()
+            with audit.transaction_context(actor_id="job2", reason="y"):
+                session.get_one(Article, row_id).name = "v3"
+                session.flush()
+            session.execute(sa.text("CREATE TEMP TABLE pga_ctx_ddl_tmp (x int)"))
+            session.execute(sa.text("DROP TABLE pga_ctx_ddl_tmp"))
+            audit.insert_transaction(session)
+            with contextlib.closing(session.connection().connection.cursor()) as cursor:
+                cursor.execute(f"UPDATE article SET name = 'v4' WHERE id = {row_id}")
+            session.commit()
+
+        assert tx_details(row_id) == [
+            ("job", None, {"reason": "x"}, "session"),
+            (None, None, None, "session"),
+            ("job2", None, {"reason": "y"}, "session"),
+            (None, None, None, "session"),
+        ]
+
+    def test_logout_then_context_block_restores_kept_actor_and_supports_client_addr(
+        self, row_id, monkeypatch
+    ):
+        current_actor: list[str | None] = ["alice"]
+        current_addr: list[str | None] = ["10.0.0.1"]
+        monkeypatch.setattr(audit, "get_actor_id", lambda: current_actor[0])
+        monkeypatch.setattr(audit, "get_client_addr", lambda: current_addr[0])
+
+        with Session(db.engine) as session:
+            # 1. Write as alice
+            session.add(Article(id=row_id, name="v1"))
+            session.flush()
+            # 2. Log out: keeps alice and 10.0.0.1
+            current_actor[0] = None
+            current_addr[0] = None
+            session.get_one(Article, row_id).name = "v2"
+            session.flush()
+            # 3. Override actor in block
+            with audit.transaction_context(actor_id="system", step="override"):
+                session.get_one(Article, row_id).name = "v3"
+                session.flush()
+            # 4. After block: kept actor alice and 10.0.0.1 are restored, extra cleared
+            session.get_one(Article, row_id).name = "v4"
+            session.flush()
+            # 5. Override only client_addr + metadata after logout
+            with audit.transaction_context(client_addr="10.0.0.9", note="proxy"):
+                session.get_one(Article, row_id).name = "v5"
+                session.flush()
+            # 6. Savepoint rollback then exit metadata-only block: no leak
+            sp = session.begin_nested()
+            session.execute(sa.text("SELECT 1"))
+            sp.rollback()
+            session.get_one(Article, row_id).name = "v6"
+            session.commit()
+
+        assert tx_details(row_id) == [
+            ("alice", "10.0.0.1", None, "session"),
+            ("alice", "10.0.0.1", None, "session"),
+            ("system", None, {"step": "override"}, "session"),
+            ("alice", "10.0.0.1", None, "session"),
+            ("alice", "10.0.0.9", {"note": "proxy"}, "session"),
+            ("alice", "10.0.0.1", None, "session"),
+        ]
+
     def test_thread_and_async_isolation(self):
         row_ids = [next(_row_ids) for _ in range(4)]
         engine = db.engine
@@ -343,9 +422,15 @@ class TestTransactionContextBlock:
                     ("insert", "ser-job", {"mode": "serializable"}),
                 ]
 
-    def test_rejects_non_json_serializable_extra_data_eagerly(self):
+    def test_rejects_non_jsonb_serializable_extra_data_eagerly(self):
         with pytest.raises(TypeError), audit.transaction_context(bad=object()):
             pass
+        for bad_val in (float("nan"), float("inf"), "a\x00b", "\ud800"):
+            with pytest.raises(ValueError), audit.transaction_context(bad=bad_val):
+                pass
+        # Literal backslash-u0000 text (not a NUL byte) is valid JSONB.
+        with audit.transaction_context(literal=r"\u0000"):
+            assert audit._actor_values()["extra_data"] == r'{"literal": "\\u0000"}'
 
 
 class TestMetadataGetter:
@@ -388,13 +473,21 @@ class TestMetadataGetter:
                     "reason": "admin",
                 }
 
-    def test_metadata_getter_not_called_on_reads(self, monkeypatch):
+    def test_metadata_getter_not_called_on_reads(self, row_id, monkeypatch):
+        with Session(db.engine) as session:
+            session.add(Article(id=row_id, name="readable"))
+            session.commit()
+
         def fail():
             raise AssertionError("metadata_getter called on read")
 
         monkeypatch.setattr(audit, "get_metadata", fail)
         with Session(db.engine) as session:
             session.execute(sa.text("SELECT 1")).all()
+            session.execute(audit.fetch_activity(Article)).all()
+            item = session.get_one(Article, row_id)
+            rows = session.execute(audit.fetch_activity(item)).all()
+            assert len(rows) == 1
 
     def test_invalid_metadata_getter_and_return_type(self, row_id, monkeypatch):
         with pytest.raises(TypeError, match="metadata_getter"):
