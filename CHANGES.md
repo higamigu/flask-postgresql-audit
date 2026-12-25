@@ -3,7 +3,7 @@
 Here you can see the full list of changes between each Flask-PostgreSQL-Audit
 release.
 
-## Unreleased
+## 1.5.0 (2026-12-25)
 
 -   Extend `fetch_activity()` with primary-key lookup (`pk=...`, supporting single and composite PKs and deleted records without an extra `SELECT`) and optional `verbs`, `actor_id`, `transaction_id`, `since`, `until`, and `changed_columns` filters (#61).
 -   Automatically filter `fetch_activity()` by the polymorphic discriminator when querying a single-table inheritance (STI) subclass or instance, including descendant subclasses across `insert`, `update`, `delete`, and table-wide `truncate` on class queries, while leaving queries on the base STI class unfiltered (#96).
