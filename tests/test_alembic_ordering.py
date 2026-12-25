@@ -612,7 +612,8 @@ def test_drop_activity_fk_is_ordered_after_triggers():
     )
     assert q_ordered[1] is quoted_drop_fk
 
-    # Creating the pga_activity -> pga_transaction FK also locks in writer order.
+    # Creating the pga_activity -> pga_transaction FK also runs after triggers
+    # (and splits from unrelated pga_activity ops) and uses ACCESS EXCLUSIVE lock.
     create_fk = ops.ModifyTableOps(
         "pga_activity",
         ops=[
@@ -625,22 +626,46 @@ def test_drop_activity_fk_is_ordered_after_triggers():
             )
         ],
     )
-    create_directive = cast(
-        Any,
-        SimpleNamespace(
-            upgrade_ops=ops.UpgradeOps(ops=[create_fk]),
-            downgrade_ops=ops.DowngradeOps(ops=[]),
-            imports=set(),
-        ),
+    add_col_and_create_fk = ops.ModifyTableOps(
+        "pga_activity",
+        ops=[
+            ops.AddColumnOp("pga_activity", sa.Column("note", sa.Text)),
+            ops.CreateForeignKeyOp(
+                "pga_activity_transaction_id_fkey",
+                "pga_activity",
+                "pga_transaction",
+                ["transaction_id"],
+                ["id"],
+            ),
+        ],
     )
-    reorder_migration_ops(None, None, [create_directive])
-    c_ordered = create_directive.upgrade_ops.ops
-    assert isinstance(c_ordered[0], ops.ExecuteSQLOp)
-    assert (
-        c_ordered[0].sqltext == "DO $$ BEGIN LOCK TABLE pga_transaction, pga_activity "
-        "IN SHARE ROW EXCLUSIVE MODE; END $$"
-    )
-    assert c_ordered[1] is create_fk
+    for fk_op in (create_fk, add_col_and_create_fk):
+        create_directive = cast(
+            Any,
+            SimpleNamespace(
+                upgrade_ops=ops.UpgradeOps(ops=[fk_op, CreateOp(trigger)]),
+                downgrade_ops=ops.DowngradeOps(ops=[]),
+                imports=set(),
+            ),
+        )
+        reorder_migration_ops(None, None, [create_directive])
+        c_ordered = create_directive.upgrade_ops.ops
+        c_trigger_idx = next(
+            i for i, o in enumerate(c_ordered) if isinstance(o, CreateOp)
+        )
+        c_fk_idx = next(
+            i
+            for i, o in enumerate(c_ordered)
+            if isinstance(o, ops.ModifyTableOps)
+            and any(isinstance(sub, ops.CreateForeignKeyOp) for sub in o.ops)
+        )
+        assert c_fk_idx > c_trigger_idx
+        c_lock_op = c_ordered[c_fk_idx - 1]
+        assert isinstance(c_lock_op, ops.ExecuteSQLOp)
+        assert (
+            c_lock_op.sqltext == "DO $$ BEGIN LOCK TABLE pga_transaction, pga_activity "
+            "IN ACCESS EXCLUSIVE MODE; END $$"
+        )
 
 
 def test_drop_activity_fk_stays_before_drop_table():

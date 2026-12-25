@@ -49,7 +49,13 @@ def activity_model_factory(
         @declared_attr
         def transaction_id(cls):
             if transaction_fk:
-                return mapped_column(sa.BigInteger, sa.ForeignKey(transaction_cls.id))
+                return mapped_column(
+                    sa.BigInteger,
+                    sa.ForeignKey(
+                        transaction_cls.id,
+                        name="pga_activity_transaction_id_fkey",
+                    ),
+                )
             return mapped_column(sa.BigInteger)
 
         @declared_attr

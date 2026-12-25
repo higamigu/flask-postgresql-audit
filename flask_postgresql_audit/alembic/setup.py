@@ -539,66 +539,46 @@ def _operation_bucket(op: ops.MigrateOperation) -> int:
     return 2
 
 
-def _is_activity_fk_drop(op: ops.MigrateOperation) -> bool:
+def _is_activity_fk_subop(sub: ops.MigrateOperation) -> bool:
+    return (
+        isinstance(sub, ops.DropConstraintOp) and sub.constraint_type == "foreignkey"
+    ) or (
+        isinstance(sub, ops.CreateForeignKeyOp)
+        and sub.referent_table == "pga_transaction"
+    )
+
+
+def _is_activity_fk_op(op: ops.MigrateOperation) -> bool:
     return (
         isinstance(op, ops.ModifyTableOps)
         and op.table_name == "pga_activity"
         and bool(op.ops)
-        and all(
-            isinstance(sub, ops.DropConstraintOp)
-            and sub.constraint_type == "foreignkey"
-            for sub in op.ops
-        )
+        and all(_is_activity_fk_subop(sub) for sub in op.ops)
     )
 
 
-def _has_activity_fk_drop(op: ops.MigrateOperation) -> bool:
+def _has_activity_fk_op(op: ops.MigrateOperation) -> bool:
     return (
         isinstance(op, ops.ModifyTableOps)
         and op.table_name == "pga_activity"
-        and any(
-            isinstance(sub, ops.DropConstraintOp)
-            and sub.constraint_type == "foreignkey"
-            for sub in op.ops
-        )
+        and any(_is_activity_fk_subop(sub) for sub in op.ops)
     )
 
 
-def _has_activity_fk_create(op: ops.MigrateOperation) -> bool:
-    return (
-        isinstance(op, ops.ModifyTableOps)
-        and op.table_name == "pga_activity"
-        and any(
-            isinstance(sub, ops.CreateForeignKeyOp)
-            and sub.referent_table == "pga_transaction"
-            for sub in op.ops
-        )
-    )
-
-
-def _split_activity_fk_drops(
+def _split_activity_fk_ops(
     operation_list: list[ops.MigrateOperation],
 ) -> list[ops.MigrateOperation]:
     expanded: list[ops.MigrateOperation] = []
     for op in operation_list:
-        if (
-            isinstance(op, ops.ModifyTableOps)
-            and op.table_name == "pga_activity"
-            and not _has_activity_fk_create(op)
-        ):
-            fk_drops = [
-                sub
-                for sub in op.ops
-                if isinstance(sub, ops.DropConstraintOp)
-                and sub.constraint_type == "foreignkey"
-            ]
-            other_ops = [sub for sub in op.ops if sub not in fk_drops]
-            if fk_drops and other_ops:
+        if isinstance(op, ops.ModifyTableOps) and op.table_name == "pga_activity":
+            fk_ops = [sub for sub in op.ops if _is_activity_fk_subop(sub)]
+            other_ops = [sub for sub in op.ops if not _is_activity_fk_subop(sub)]
+            if fk_ops and other_ops:
                 expanded.append(
                     ops.ModifyTableOps(op.table_name, ops=other_ops, schema=op.schema)
                 )
                 expanded.append(
-                    ops.ModifyTableOps(op.table_name, ops=fk_drops, schema=op.schema)
+                    ops.ModifyTableOps(op.table_name, ops=fk_ops, schema=op.schema)
                 )
                 continue
         expanded.append(op)
@@ -614,19 +594,20 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
         isinstance(op, ops.CreateTableOp) and op.table_name == "pga_activity"
         for op in operation_list
     )
+    delay_activity_fk = not dropping_activity and not creating_activity
     items = (
         operation_list
-        if dropping_activity
-        else _split_activity_fk_drops(operation_list)
+        if not delay_activity_fk
+        else _split_activity_fk_ops(operation_list)
     )
-    # Dropping pga_activity's FK acquires ACCESS EXCLUSIVE on pga_activity and
+    # Dropping or creating pga_activity's FK locks both pga_activity and
     # pga_transaction; running it after CREATE TRIGGER avoids deadlocking with
     # concurrent writers that lock audited tables before the audit tables.
     operations = sorted(
         items,
         key=lambda op: (
             5
-            if (not dropping_activity and _is_activity_fk_drop(op))
+            if (delay_activity_fk and _is_activity_fk_op(op))
             else _operation_bucket(op)
         ),
     )
@@ -637,7 +618,7 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
         for op in reversed(operations)
         if isinstance(op, ops.ModifyTableOps)
         and op.table_name in ("pga_activity", "pga_transaction")
-        and (dropping_activity or not _is_activity_fk_drop(op))
+        and (not delay_activity_fk or not _is_activity_fk_op(op))
     }
     if len(changes) == 2:
         tx_op = changes["pga_transaction"]
@@ -651,20 +632,15 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
             operations.remove(tx_op)
             operations.insert(act_idx, tx_op)
 
-    if not dropping_activity and not creating_activity:
+    if delay_activity_fk:
         locked: list[ops.MigrateOperation] = []
         for op in operations:
-            mode: str | None = None
-            if _has_activity_fk_drop(op):
-                mode = "ACCESS EXCLUSIVE"
-            elif _has_activity_fk_create(op):
-                mode = "SHARE ROW EXCLUSIVE"
-            if mode is not None:
+            if _has_activity_fk_op(op):
                 schema = getattr(op, "schema", None)
                 prefix = f"{quote_identifier(schema, schema=True)}." if schema else ""
                 lock_sql = (
                     f"DO $$ BEGIN LOCK TABLE {prefix}pga_transaction, "
-                    f"{prefix}pga_activity IN {mode} MODE; END $$"
+                    f"{prefix}pga_activity IN ACCESS EXCLUSIVE MODE; END $$"
                 )
                 if not (
                     locked
