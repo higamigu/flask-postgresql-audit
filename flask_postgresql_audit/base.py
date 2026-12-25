@@ -45,6 +45,9 @@ class TransactionBase:
     # NULL for rows from before 1.4.0, whose origin is not known. Deferred, because the
     # column does not exist until the migration has run.
     source: OMap[str] = mapped_column(Text, deferred=True)
+    # Optional JSONB metadata from metadata_getter / audit.transaction_context().
+    # Deferred, because the column does not exist until the 1.5.0 migration has run.
+    extra_data: OMap[dict[str, Any]] = mapped_column(JSONB, deferred=True)
 
     def __repr__(self):
         return (
