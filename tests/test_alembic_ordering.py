@@ -513,3 +513,168 @@ def test_get_pk_values_upgrade_and_downgrade_reorders_composite_keys(
                 connection.execute(
                     sa.text("UPDATE alembic_version SET version_num = '1'")
                 )
+
+
+def test_drop_activity_fk_is_ordered_after_triggers():
+    """Dropping pga_activity_transaction_id_fkey must run after trigger creation
+    so 1.4.x -> 1.5.0 upgrades do not deadlock with concurrent audited writes."""
+    drop_fk = ops.ModifyTableOps(
+        "pga_activity",
+        ops=[
+            ops.DropConstraintOp(
+                "pga_activity_transaction_id_fkey",
+                "pga_activity",
+                type_="foreignkey",
+            )
+        ],
+    )
+    add_col_and_drop_fk = ops.ModifyTableOps(
+        "pga_activity",
+        ops=[
+            ops.AddColumnOp("pga_activity", sa.Column("note", sa.Text)),
+            ops.DropConstraintOp(
+                "pga_activity_transaction_id_fkey",
+                "pga_activity",
+                type_="foreignkey",
+            ),
+        ],
+    )
+    func = PGFunction(
+        schema="public",
+        signature="create_activity()",
+        definition="RETURNS TRIGGER AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql",
+    )
+    trigger = PGTrigger(
+        schema="public",
+        signature="audit_trigger_truncate",
+        on_entity="public.article",
+        definition=(
+            "AFTER TRUNCATE ON public.article FOR EACH STATEMENT "
+            "EXECUTE FUNCTION public.create_activity()"
+        ),
+    )
+
+    for modify_op in (drop_fk, add_col_and_drop_fk):
+        directive = cast(
+            Any,
+            SimpleNamespace(
+                upgrade_ops=ops.UpgradeOps(
+                    ops=[modify_op, ReplaceOp(func), CreateOp(trigger)]
+                ),
+                downgrade_ops=ops.DowngradeOps(ops=[]),
+                imports=set(),
+            ),
+        )
+        reorder_migration_ops(None, None, [directive])
+        ordered = directive.upgrade_ops.ops
+        trigger_idx = next(i for i, o in enumerate(ordered) if isinstance(o, CreateOp))
+        fk_drop_idx = next(
+            i
+            for i, o in enumerate(ordered)
+            if isinstance(o, ops.ModifyTableOps)
+            and any(isinstance(sub, ops.DropConstraintOp) for sub in o.ops)
+        )
+        assert fk_drop_idx > trigger_idx
+
+
+def test_drop_activity_fk_stays_before_drop_table():
+    """When pga_activity itself is dropped, its FK drop must stay before DropTableOp."""
+    drop_fk = ops.ModifyTableOps(
+        "pga_activity",
+        ops=[
+            ops.DropConstraintOp(
+                "pga_activity_transaction_id_fkey",
+                "pga_activity",
+                type_="foreignkey",
+            )
+        ],
+    )
+    drop_table = ops.DropTableOp("pga_activity")
+    directive = cast(
+        Any,
+        SimpleNamespace(
+            upgrade_ops=ops.UpgradeOps(ops=[drop_fk, drop_table]),
+            downgrade_ops=ops.DowngradeOps(ops=[]),
+            imports=set(),
+        ),
+    )
+    reorder_migration_ops(None, None, [directive])
+    ordered = directive.upgrade_ops.ops
+    assert ordered.index(drop_fk) < ordered.index(drop_table)
+
+
+def test_upgrade_dropping_activity_fk_does_not_deadlock_under_live_writes(tmp_path):
+    """Upgrading from a 1.4.x layout (FK present, no truncate trigger) to 1.5.0
+    must not deadlock against concurrent audited writes."""
+    import concurrent.futures
+    import threading
+
+    from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy.orm import Mapped, Session, mapped_column
+
+    from flask_postgresql_audit import Audit, PostgreSQLAudit
+    from tests.app import audit as global_audit
+    from tests.migration_project import migration_project
+
+    local_audit = PostgreSQLAudit(
+        schema_name=global_audit.schema_name,
+        actor_id_getter=lambda: "writer",
+        transaction_fk=False,
+    )
+    with migration_project(tmp_path / "m", local_audit) as project:
+
+        class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+            __tablename__ = "live_mig_item"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            name: Mapped[str]
+
+        project.init_audit()
+        project.revision("1")
+        project.upgrade()
+
+        # Put DB into 1.4.x state: add the FK back and drop audit_trigger_truncate.
+        prefix = local_audit.context["schema_prefix"]
+        project.execute(
+            f"ALTER TABLE {prefix}pga_activity "
+            "ADD CONSTRAINT pga_activity_transaction_id_fkey "
+            f"FOREIGN KEY (transaction_id) REFERENCES {prefix}pga_transaction (id)"
+        )
+        project.execute("DROP TRIGGER audit_trigger_truncate ON live_mig_item")
+        project.execute("INSERT INTO live_mig_item (id, name) VALUES (1, 'init')")
+
+        # Generate the 1.4.x -> 1.5.0 upgrade revision.
+        project.revision("2")
+
+        engine = project.db.engine
+        started = threading.Event()
+        stop = threading.Event()
+        errors: list[Exception] = []
+
+        def writer(idx: int) -> None:
+            counter = 0
+            while not stop.is_set():
+                try:
+                    with Session(engine) as s:
+                        s.execute(
+                            sa.text("UPDATE live_mig_item SET name = :n WHERE id = 1"),
+                            {"n": f"w{idx}-{counter}"},
+                        )
+                        s.commit()
+                    started.set()
+                    counter += 1
+                except SQLAlchemyError as exc:
+                    errors.append(exc)
+                    return
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(writer, i) for i in range(4)]
+            started.wait(timeout=5)
+            try:
+                project.upgrade()
+            finally:
+                stop.set()
+            for fut in futures:
+                fut.result()
+
+        assert errors == []
+        project.downgrade("1")
