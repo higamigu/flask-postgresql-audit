@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import click
 import sqlalchemy as sa
-from flask import current_app
+from flask import current_app, has_app_context
 from flask.cli import with_appcontext
 from sqlalchemy import orm
 
@@ -545,7 +545,9 @@ def verify_audit(
                 "pass a connection or call init_app() first."
             )
         target_app = state.app if state is not None else audit._app
-        if target_app is not None:
+        if has_app_context() and current_app.extensions.get("sqlalchemy") is target_db:
+            engine = target_db.engine
+        elif target_app is not None:
             with target_app.app_context():
                 engine = target_db.engine
         else:
