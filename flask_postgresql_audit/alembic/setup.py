@@ -585,6 +585,13 @@ def _split_activity_fk_ops(
     return expanded
 
 
+def _is_create_activity_entity(target: object) -> bool:
+    return (
+        isinstance(target, PGFunction)
+        and target.signature.split("(", 1)[0].strip().lower() == "create_activity"
+    )
+
+
 def _reorder_ops(operation_list: list[ops.MigrateOperation]):
     dropping_activity = any(
         isinstance(op, ops.DropTableOp) and op.table_name == "pga_activity"
@@ -594,23 +601,71 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
         isinstance(op, ops.CreateTableOp) and op.table_name == "pga_activity"
         for op in operation_list
     )
+    dropping_transaction = any(
+        isinstance(op, ops.DropTableOp) and op.table_name == "pga_transaction"
+        for op in operation_list
+    )
+    creating_transaction = any(
+        isinstance(op, ops.CreateTableOp) and op.table_name == "pga_transaction"
+        for op in operation_list
+    )
+    has_xid8 = any(_op_uses_xid8(op) for op in operation_list)
+    has_drop_table = any(isinstance(op, ops.DropTableOp) for op in operation_list)
     delay_activity_fk = not dropping_activity and not creating_activity
+    delay_tx_modify = (
+        not dropping_transaction
+        and not creating_transaction
+        and not has_xid8
+        and any(
+            isinstance(op, ops.ModifyTableOps) and op.table_name == "pga_transaction"
+            for op in operation_list
+        )
+    )
     items = (
         operation_list
         if not delay_activity_fk
         else _split_activity_fk_ops(operation_list)
     )
-    # Dropping or creating pga_activity's FK locks both pga_activity and
-    # pga_transaction; running it after CREATE TRIGGER avoids deadlocking with
-    # concurrent writers that lock audited tables before the audit tables.
-    operations = sorted(
-        items,
-        key=lambda op: (
-            5
-            if (delay_activity_fk and _is_activity_fk_op(op))
-            else _operation_bucket(op)
-        ),
-    )
+
+    # Keep the migration's lock acquisition order aligned with live writers
+    # (audited tables -> pga_transaction -> pga_activity):
+    # - Run ALTER TABLE pga_transaction after CREATE TRIGGER so adding columns
+    #   (such as extra_data) does not lock pga_transaction before audited tables.
+    # - Keep ReplaceOp(create_activity) right after pga_transaction column
+    #   additions (and before column drops) so AUTOCOMMIT upgrades never expose a
+    #   trigger function referencing a missing column.
+    # - Run pga_activity FK drops/creates after triggers and pga_transaction.
+    def _sort_key(op: ops.MigrateOperation) -> float:
+        if delay_activity_fk and _is_activity_fk_op(op):
+            return 5.0
+        if isinstance(op, RowKeyFunctionOp):
+            return 5.5
+        if delay_tx_modify:
+            if (
+                isinstance(op, ops.ModifyTableOps)
+                and op.table_name == "pga_transaction"
+            ):
+                if has_drop_table and any(
+                    isinstance(sub, ops.DropConstraintOp) for sub in op.ops
+                ):
+                    return 2.0
+                only_drops_columns = bool(op.ops) and all(
+                    isinstance(sub, ops.DropColumnOp) for sub in op.ops
+                )
+                return 4.6 if only_drops_columns else 4.4
+            if isinstance(op, ReplaceOp) and _is_create_activity_entity(
+                getattr(op, "target", None)
+            ):
+                return 4.5
+            if (
+                isinstance(op, ops.ModifyTableOps)
+                and op.table_name == "pga_activity"
+                and not _is_activity_fk_op(op)
+            ):
+                return 4.7
+        return float(_operation_bucket(op))
+
+    operations = sorted(items, key=_sort_key)
     # Writes lock pga_transaction before pga_activity, so locking them in the other
     # order can deadlock with the application.
     changes = {
