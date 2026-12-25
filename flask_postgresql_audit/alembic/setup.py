@@ -23,7 +23,7 @@ from sqlalchemy import Connection, MetaData, text
 from sqlalchemy.orm import Mapper, Session
 
 from ..types import XID8
-from ..utils import postgres_array_literal
+from ..utils import postgres_array_literal, quote_identifier
 from . import entities
 from .constraint import legacy_constraint_op
 from .docstatus import add_docstatus_enum_op, render_docstatus_enum
@@ -618,6 +618,26 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
         ):
             operations.remove(tx_op)
             operations.insert(act_idx, tx_op)
+
+    if not dropping_activity:
+        locked: list[ops.MigrateOperation] = []
+        for op in operations:
+            if _is_activity_fk_drop(op):
+                schema = getattr(op, "schema", None)
+                prefix = f"{quote_identifier(schema, schema=True)}." if schema else ""
+                lock_sql = (
+                    f"LOCK TABLE {prefix}pga_transaction, {prefix}pga_activity "
+                    "IN ACCESS EXCLUSIVE MODE"
+                )
+                if not (
+                    locked
+                    and isinstance(locked[-1], ops.ExecuteSQLOp)
+                    and locked[-1].sqltext == lock_sql
+                ):
+                    locked.append(ops.ExecuteSQLOp(lock_sql))
+            locked.append(op)
+        operations = locked
+
     return operations
 
 
