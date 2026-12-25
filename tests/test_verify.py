@@ -1,0 +1,331 @@
+"""Tests for audit.verify() healthcheck and `flask audit check` CLI (#59)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, ClassVar
+
+import pytest
+from flask import Flask
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.orm import Mapped, Session, mapped_column
+
+from flask_postgresql_audit import (
+    Audit,
+    PostgreSQLAudit,
+    VerificationIssue,
+    VerificationReport,
+)
+from flask_postgresql_audit.core import ImproperlyConfigured
+from tests.app import audit
+from tests.migration_project import migration_project
+
+
+class TestAuditVerify:
+    def test_healthy_installation_passes_verify(self, tmp_path):
+        local_audit = PostgreSQLAudit(schema_name=audit.schema_name)
+        with migration_project(tmp_path / "m", local_audit) as project:
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "verify_item"
+                __audit_args__: ClassVar[dict[str, Any]] = {"exclude": ["secret"]}
+                id: Mapped[int] = mapped_column(primary_key=True)
+                name: Mapped[str]
+                secret: Mapped[str | None]
+
+            class NoTruncateItem(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "verify_notrunc"
+                __audit_args__: ClassVar[dict[str, Any]] = {"truncate": False}
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+
+            with project.db.engine.connect() as conn:
+                report = local_audit.verify(conn)
+            assert isinstance(report, VerificationReport)
+            assert report.ok is True
+            assert bool(report) is True
+            assert report.issues == ()
+            assert report.schema_name == (audit.schema_name or "public")
+            report.raise_for_issues()
+
+            # Also accepts Engine, Session, and no-arg (uses app's db.engine),
+            # and does not invoke metadata_getter (pure read).
+            assert local_audit.verify(project.db.engine).ok
+            local_audit.get_metadata = lambda: (_ for _ in ()).throw(
+                AssertionError("metadata_getter called during verify()")
+            )
+            with Session(project.db.engine) as s:
+                assert local_audit.verify(s).ok
+            assert local_audit.verify().ok
+
+    def test_detects_missing_tables_and_columns_and_wrong_xid8_type(self, tmp_path):
+        local_audit = PostgreSQLAudit(schema_name=audit.schema_name)
+        with migration_project(tmp_path / "m", local_audit) as project:
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "verify_missing_tbl"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            project.init_audit()
+            # Before any migration: tables, functions, and triggers are all missing
+            report = local_audit.verify(project.db.engine)
+            assert not report.ok
+            codes = {(i.code, i.target) for i in report.issues}
+            schema = audit.schema_name or "public"
+            assert ("missing_table", f"{schema}.pga_transaction") in codes
+            assert ("missing_table", f"{schema}.pga_activity") in codes
+            assert any(i.code == "missing_function" for i in report.issues)
+            assert any(i.code == "missing_trigger" for i in report.issues)
+            with pytest.raises(ImproperlyConfigured, match="verification failed"):
+                report.raise_for_issues()
+
+            # Now migrate, then drop extra_data column and check detection
+            project.revision("1")
+            project.upgrade()
+            prefix = local_audit.context["schema_prefix"]
+            project.execute(
+                f"ALTER TABLE {prefix}pga_transaction DROP COLUMN extra_data"
+            )
+            col_report = local_audit.verify(project.db.engine)
+            assert not col_report.ok
+            assert any(
+                i.code == "missing_column" and "extra_data" in i.target
+                for i in col_report.issues
+            )
+
+            # Change native_transaction_id to bigint (legacy pre-1.3.0 state)
+            project.execute(
+                f"ALTER TABLE {prefix}pga_transaction "
+                "ALTER COLUMN native_transaction_id TYPE bigint "
+                "USING native_transaction_id::text::bigint"
+            )
+            type_report = local_audit.verify(project.db.engine)
+            assert any(
+                i.code == "wrong_column_type" and "native_transaction_id" in i.target
+                for i in type_report.issues
+            )
+
+    def test_detects_missing_function_disabled_trigger_and_stale_config(self, tmp_path):
+        local_audit = PostgreSQLAudit(
+            schema_name=audit.schema_name,
+            disable_roles=["audit_admin"],
+        )
+        with migration_project(tmp_path / "m", local_audit) as project:
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "verify_triggers"
+                __audit_args__: ClassVar[dict[str, Any]] = {"exclude": ["secret"]}
+                id: Mapped[int] = mapped_column(primary_key=True)
+                name: Mapped[str]
+                secret: Mapped[str | None]
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            assert local_audit.verify(project.db.engine).ok
+
+            # 1. Disable one trigger
+            project.execute(
+                "ALTER TABLE verify_triggers DISABLE TRIGGER audit_trigger_update"
+            )
+            rep = local_audit.verify(project.db.engine)
+            assert not rep.ok
+            assert any(
+                i.code == "disabled_trigger"
+                and i.target == "public.verify_triggers.audit_trigger_update"
+                for i in rep.issues
+            )
+            project.execute(
+                "ALTER TABLE verify_triggers ENABLE TRIGGER audit_trigger_update"
+            )
+            assert local_audit.verify(project.db.engine).ok
+
+            # 2. Stale exclude list (model config changed without migration)
+            Item.__audit_args__ = {"exclude": ["secret", "name"]}
+            rep = local_audit.verify(project.db.engine)
+            assert not rep.ok
+            stale_targets = {i.target for i in rep.issues if i.code == "stale_trigger"}
+            assert stale_targets == {
+                "public.verify_triggers.audit_trigger_insert",
+                "public.verify_triggers.audit_trigger_update",
+                "public.verify_triggers.audit_trigger_delete",
+            }
+            Item.__audit_args__ = {"exclude": ["secret"]}
+
+            # 3. Stale truncate=False (trigger still installed in DB)
+            Item.__audit_args__ = {"exclude": ["secret"], "truncate": False}
+            rep = local_audit.verify(project.db.engine)
+            assert any(
+                i.code == "stale_trigger"
+                and i.target == "public.verify_triggers.audit_trigger_truncate"
+                for i in rep.issues
+            )
+            Item.__audit_args__ = {"exclude": ["secret"]}
+
+            # 4. Stale disable_roles (audit instance changed without migration)
+            local_audit.disable_roles = ("other_role",)
+            rep = local_audit.verify(project.db.engine)
+            assert len([i for i in rep.issues if i.code == "stale_trigger"]) == 4
+            local_audit.disable_roles = ("audit_admin",)
+            assert local_audit.verify(project.db.engine).ok
+
+            # 5. Missing audit function
+            prefix = local_audit.context["schema_prefix"]
+            project.execute(f"DROP FUNCTION {prefix}jsonb_diff(jsonb, jsonb)")
+            rep = local_audit.verify(project.db.engine)
+            assert any(
+                i.code == "missing_function" and "jsonb_diff" in i.target
+                for i in rep.issues
+            )
+
+    def test_detects_orphaned_triggers_and_respects_check_orphans_flag(self, tmp_path):
+        local_audit = PostgreSQLAudit(schema_name=audit.schema_name)
+        with migration_project(tmp_path / "m", local_audit) as project:
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "verify_keep"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            class FormerAudited(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "verify_orphan"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+
+            # Simulate removing Audit from FormerAudited without migrating
+            app2 = Flask("verify-orphan-app")
+            app2.config["SQLALCHEMY_DATABASE_URI"] = project.app.config[
+                "SQLALCHEMY_DATABASE_URI"
+            ]
+            db2 = SQLAlchemy(app2)
+
+            class Item2(db2.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "verify_keep"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            class FormerAudited2(db2.Model):  # ty: ignore[unsupported-base]
+                __tablename__ = "verify_orphan"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            audit2 = PostgreSQLAudit(schema_name=audit.schema_name)
+            try:
+                audit2.init_app(app2, db2)
+                with app2.app_context():
+                    with_orphans = audit2.verify(db2.engine, check_orphans=True)
+                    assert not with_orphans.ok
+                    orphan_targets = {
+                        i.target
+                        for i in with_orphans.issues
+                        if i.code == "orphan_trigger"
+                    }
+                    assert orphan_targets == {
+                        "public.verify_orphan.audit_trigger_insert",
+                        "public.verify_orphan.audit_trigger_update",
+                        "public.verify_orphan.audit_trigger_delete",
+                        "public.verify_orphan.audit_trigger_truncate",
+                    }
+
+                    without_orphans = audit2.verify(db2.engine, check_orphans=False)
+                    assert without_orphans.ok
+            finally:
+                audit2.remove_listeners()
+                with app2.app_context():
+                    db2.engine.dispose()
+
+    def test_flask_cli_audit_check_command(self, tmp_path):
+        local_audit = PostgreSQLAudit(schema_name=audit.schema_name)
+        with migration_project(tmp_path / "m", local_audit) as project:
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "verify_cli_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            project.init_audit()
+            runner = project.app.test_cli_runner()
+
+            # Unmigrated DB -> exit code 1 + JSON output option
+            res_fail = runner.invoke(args=["audit", "check"])
+            assert res_fail.exit_code == 1
+            assert "missing_table" in res_fail.output
+
+            res_json = runner.invoke(args=["audit", "check", "--json"])
+            assert res_json.exit_code == 1
+            payload = json.loads(res_json.output)
+            assert payload["ok"] is False
+            assert len(payload["issues"]) > 0
+
+            # Migrated DB -> exit code 0
+            project.revision("1")
+            project.upgrade()
+            res_ok = runner.invoke(args=["audit", "check"])
+            assert res_ok.exit_code == 0
+            assert "passed" in res_ok.output.lower()
+
+            res_ok_json = runner.invoke(args=["audit", "check", "--json"])
+            assert res_ok_json.exit_code == 0
+            payload_ok = json.loads(res_ok_json.output)
+            assert payload_ok == {
+                "ok": True,
+                "schema_name": audit.schema_name or "public",
+                "issues": [],
+            }
+
+            # Disabled trigger -> fails with exit code 1
+            project.execute(
+                "ALTER TABLE verify_cli_item DISABLE TRIGGER audit_trigger_delete"
+            )
+            res_disabled = runner.invoke(args=["audit", "check"])
+            assert res_disabled.exit_code == 1
+            assert "disabled_trigger" in res_disabled.output
+            assert isinstance(
+                VerificationIssue("trigger", "disabled_trigger", "x", "y"),
+                VerificationIssue,
+            )
+
+    def test_two_audits_in_separate_schemas_do_not_flag_each_other_as_orphans(
+        self, tmp_path
+    ):
+        audit_a = PostgreSQLAudit(schema_name="audit_a")
+        with migration_project(tmp_path / "m_a", audit_a) as project_a:
+            project_a.execute("CREATE SCHEMA audit_a")
+            project_a.execute("CREATE SCHEMA audit_b")
+
+            class ModelA(project_a.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "verify_sep_a"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            project_a.init_audit()
+            project_a.revision("1")
+            project_a.upgrade()
+
+            app_b = Flask("verify-sep-b")
+            app_b.config["SQLALCHEMY_DATABASE_URI"] = project_a.app.config[
+                "SQLALCHEMY_DATABASE_URI"
+            ]
+            db_b = SQLAlchemy(app_b)
+
+            class ModelB(db_b.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "verify_sep_b"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            audit_b = PostgreSQLAudit(schema_name="audit_b")
+            try:
+                audit_b.init_app(app_b, db_b)
+                with app_b.app_context():
+                    # Create ModelB table + audit_b objects in the same physical DB
+                    db_b.create_all()
+                    with db_b.engine.begin() as conn:
+                        for ent in audit_b.pg_audit_entities:
+                            conn.execute(ent.to_sql_statement_create())
+
+                    assert audit_b.verify(db_b.engine, check_orphans=True).ok
+                assert audit_a.verify(project_a.db.engine, check_orphans=True).ok
+            finally:
+                audit_b.remove_listeners()
+                with app_b.app_context():
+                    db_b.engine.dispose()
