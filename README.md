@@ -643,6 +643,88 @@ An external pooler that shares one server connection between clients after each
 transaction, such as PgBouncer with `pool_mode = transaction`, breaks this: the setting
 can reach another client. Do not disable auditing in `AUTOCOMMIT` mode there.
 
+### Auditing `TRUNCATE`
+
+Since 1.5.0, every audited table also receives an `AFTER TRUNCATE ... FOR EACH STATEMENT`
+trigger (`audit_trigger_truncate`). Because PostgreSQL does not provide transition tables
+for `TRUNCATE`, each truncated table records one `pga_activity` row with
+`verb = 'truncate'`, `row_key = '[]'`, `old_data = '{}'`, and `changed_data = '{}'`.
+
+Opt out per model via `__audit_args__`:
+
+``` python
+class StagingItem(db.Model, Audit):
+    __tablename__ = "staging_item"
+    __audit_args__ = {"truncate": False}
+
+    id = db.Column(db.Integer, primary_key=True)
+```
+
+With inheritance, configure `"truncate"` on the class that owns the table (just like
+`"exclude"`). Changing `"truncate"` adds or drops `audit_trigger_truncate`, so run
+`flask db migrate` and `flask db upgrade`.
+
+### `SERIALIZABLE` isolation and `transaction_fk`
+
+Since 1.5.0, `create_activity()` and `insert_transaction()` cache the current
+transaction's `pga_transaction` row reference in a transaction-local setting verified via
+a direct `Tid Scan`, and `pga_activity.transaction_id` omits the database-level foreign
+key constraint by default (`transaction_fk=False`). This eliminates `SIReadLock`
+contention on `pga_transaction` so concurrent `SERIALIZABLE` transactions modifying
+unrelated audited rows do not suffer spurious serialization failures.
+
+-   The ORM relationships (`audit.Activity.transaction` and
+    `audit.Transaction.activities`) and `audit.fetch_activity()` continue to work as
+    before.
+-   Core table joins (`audit.Activity.__table__.outerjoin(audit.Transaction.__table__, ...)`)
+    should include an explicit `ON` condition
+    (`activity.c.transaction_id == transaction.c.id`).
+-   Retention jobs should delete from `pga_activity` before deleting from
+    `pga_transaction`.
+-   Pass `PostgreSQLAudit(transaction_fk=True)` if you prefer to keep the database-level
+    `pga_activity_transaction_id_fkey` constraint (at the cost of PostgreSQL FK
+    `SIReadLock` contention under concurrent `SERIALIZABLE` writes).
+
+### Hardening
+
+Because `create_activity()` is `SECURITY DEFINER`, you can separate migration ownership
+from the application's runtime role so the application cannot tamper with recorded audit
+rows or disable triggers:
+
+1.  **Run migrations as an owner role** (e.g. `app_owner`) that owns the audited tables,
+    `pga_activity`, `pga_transaction`, and the audit functions.
+2.  **Do not grant table ownership to the application role** (e.g. `app_user`). Without
+    ownership, `ALTER TABLE ... DISABLE TRIGGER` is rejected by PostgreSQL.
+3.  **Grant minimal privileges to the application role**: DML on the audited tables,
+    `USAGE` on the audit schema, and `SELECT` on `pga_activity` and `pga_transaction` (if
+    the app calls `fetch_activity()`). Revoke write privileges on the audit tables:
+
+    ``` sql
+    GRANT USAGE ON SCHEMA audit TO app_user;
+    GRANT SELECT ON audit.pga_activity, audit.pga_transaction TO app_user;
+    REVOKE INSERT, UPDATE, DELETE, TRUNCATE
+        ON audit.pga_activity, audit.pga_transaction
+        FROM app_user, PUBLIC;
+    ```
+
+    If the application calls `audit.insert_transaction()`, also grant `INSERT, UPDATE` on
+    `pga_transaction` (keeping `DELETE, TRUNCATE` revoked).
+4.  **Restrict who can disable auditing with `disable_roles`**: by default, any role can
+    skip audit triggers by setting `flask_pga.enable_audit = false` (or using
+    `audit.disable()`). Pass `disable_roles` to restrict that escape hatch to specific
+    PostgreSQL roles:
+
+    ``` python
+    # Only the audit_admin role may bypass triggers with flask_pga.enable_audit = false.
+    audit = PostgreSQLAudit(disable_roles=["audit_admin"])
+
+    # Or disallow bypassing auditing for all roles:
+    audit = PostgreSQLAudit(disable_roles=[])
+    ```
+
+    Changing `disable_roles` changes the generated trigger `WHEN` clauses, so run
+    `flask db migrate` and `flask db upgrade` after changing it.
+
 ## Enable Alembic Logger
 To see `pg_audit` messages while generating migrations, edit `alembic.ini`
 (`migrations/alembic.ini` with Flask-Migrate). Append `pg_audit` to the existing
@@ -732,6 +814,13 @@ Upgrades from releases before 1.3.0 are different, also when you go directly to 
 release. They require PostgreSQL 14 or newer, and the order of deployment and migration
 depends on the version you are upgrading **from**, so follow only the matching checklist.
 Both use `reorder_migration_ops` (see [Configure Alembic](#2-configure-alembic)).
+
+### From 1.4.x to 1.5.0
+
+Upgrades from 1.4.x to 1.5.0 can be deployed and migrated in either order. The generated
+migration updates `create_activity()`, adds `audit_trigger_truncate` triggers to audited
+tables (unless `__audit_args__ = {"truncate": False}`), and drops
+`pga_activity_transaction_id_fkey` unless `PostgreSQLAudit(transaction_fk=True)` is set.
 
 ### From 1.3.x to 1.4.0
 
