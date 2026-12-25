@@ -3,5 +3,4 @@ REFERENCING
     NEW TABLE AS new_table
     OLD TABLE AS old_table
 FOR EACH STATEMENT
-WHEN (${schema_prefix}get_setting('flask_pga.enable_audit', 'true')::bool)
-EXECUTE PROCEDURE ${schema_prefix}create_activity(${excluded_columns})
+${trigger_when}EXECUTE PROCEDURE ${schema_prefix}create_activity(${excluded_columns})

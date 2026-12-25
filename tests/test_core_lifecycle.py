@@ -420,13 +420,14 @@ class TestLateAuditModels:
                 "audit_trigger_insert",
                 "audit_trigger_update",
                 "audit_trigger_delete",
+                "audit_trigger_truncate",
             }
             registered = {
                 identity
                 for identity in alembic_registry._entities
                 if "late_article" in identity
             }
-            assert len(registered) == 3
+            assert len(registered) == 4
         finally:
             alembic_registry._entities.clear()
             alembic_registry._entities.update(original_entities)
@@ -468,7 +469,7 @@ class TestLateAuditModels:
                 if isinstance(entity, PGTrigger)
                 and "schema_late_article" in entity.identity
             ]
-            assert len(triggers) == 3
+            assert len(triggers) == 4
             assert all(trigger.schema == "probe_other" for trigger in triggers)
         finally:
             alembic_registry._entities.clear()
@@ -517,7 +518,7 @@ class TestLateAuditModels:
                 if isinstance(entity, PGTrigger)
                 and "late_sti_parent" in entity.identity
             ]
-            assert len(triggers) == 3
+            assert len(triggers) == 4
         finally:
             alembic_registry._entities.clear()
             alembic_registry._entities.update(original_entities)
@@ -570,7 +571,7 @@ class TestLateAuditModels:
                 if isinstance(entity, PGTrigger)
                 and "late_joined_child" in entity.identity
             ]
-            assert len(triggers) == 3
+            assert len(triggers) == 4
         finally:
             alembic_registry._entities.clear()
             alembic_registry._entities.update(original_entities)
@@ -615,8 +616,14 @@ class TestLateAuditModels:
                 if isinstance(entity, PGTrigger)
                 and "late_sti_exclude_parent" in entity.identity
             ]
-            assert len(triggers) == 3
-            assert all("'{api_secret}'" in trigger.definition for trigger in triggers)
+            assert len(triggers) == 4
+            row_triggers = [
+                t for t in triggers if t.signature != "audit_trigger_truncate"
+            ]
+            assert len(row_triggers) == 3
+            assert all(
+                "'{api_secret}'" in trigger.definition for trigger in row_triggers
+            )
             from .app import audit as global_audit
 
             engine = sa.create_engine("sqlite://")
@@ -676,8 +683,10 @@ class TestLateAuditModels:
             if isinstance(entity, PGTrigger)
             and "pre_init_sti_exclude_parent" in entity.identity
         ]
-        assert len(triggers) == 3
-        assert all("'{api_secret}'" in trigger.definition for trigger in triggers)
+        assert len(triggers) == 4
+        row_triggers = [t for t in triggers if t.signature != "audit_trigger_truncate"]
+        assert len(row_triggers) == 3
+        assert all("'{api_secret}'" in trigger.definition for trigger in row_triggers)
 
     def test_late_model_invalid_exclude_column_fails_when_configured(self, monkeypatch):
         app = _local_app("late-invalid-exclude")

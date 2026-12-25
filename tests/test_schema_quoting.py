@@ -39,7 +39,7 @@ class TestQuotedSchemaNames:
 
         assert context["schema_name"] == schema_name
         assert context["schema_prefix"] == f"{quoted}."
-        assert f"REVOKE ALL ON {quoted}.pga_activity" in context["revoke_cmd"]
+        assert "revoke_cmd" not in context
 
         rendered = load_template("create_activity.sql").substitute(**context)
         assert f"FUNCTION {quoted}.create_activity()" in rendered
@@ -175,7 +175,7 @@ class TestDefaultSchemaResolution:
                 if isinstance(entity, entities.PGTrigger)
                 and "tenant_article" in entity.identity
             ]
-            assert len(triggers) == 3
+            assert len(triggers) == 4
             assert {trigger.schema for trigger in triggers} == {schema}
 
             with local_app.app_context():
@@ -286,7 +286,7 @@ class TestQuotedSchemaIntegration:
                 for entity in local_audit.pg_audit_entities
                 if isinstance(entity, entities.PGFunction)
             ]
-            assert len(triggers) == 3
+            assert len(triggers) == 4
             assert functions
 
             with local_app.app_context():
