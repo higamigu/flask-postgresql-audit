@@ -251,7 +251,7 @@ The returned statement is a SQLAlchemy `select` object that joins `Activity` and
     -   `since` / `until`: inclusive `datetime` bounds on `pga_activity.issued_at` (timezone-aware datetimes are converted to UTC automatically).
     -   `changed_columns`: a column name or iterable of column names; matches rows whose `changed_data` contains any of those keys (`JSONB ?|`).
 -   **Inheritance**:
-    -   For **single-table inheritance (STI)**, querying an STI subclass (class or instance) automatically filters by that subclass's polymorphic discriminator (including its descendants, across `insert`, `update`, and `delete`), while querying the base STI class returns all activities for the shared table.
+    -   For **single-table inheritance (STI)**, querying an STI subclass (class or instance) automatically filters by that subclass's polymorphic discriminator (including its descendants, across `insert`, `update`, `delete`, and table-wide `truncate` on class queries), while querying the base STI class returns all activities for the shared table. The discriminator filter is skipped if the discriminator column is excluded via `__audit_args__["exclude"]` or if `polymorphic_on` is a SQL expression rather than a column; for hybrid joined-table + single-table hierarchies, only the table owning the discriminator column is filtered.
     -   For **joined-table inheritance**, querying a subclass model or instance includes activity for its own table and every inherited table in its mapper chain.
     -   For **concrete-table inheritance**, it includes only the class's own table.
 
@@ -859,10 +859,11 @@ flask audit check --no-orphans
 flask audit check --json
 ```
 
-`audit.verify()` accepts a SQLAlchemy `Connection`, `Engine`, `Session`, or `None` (uses
-the active app's `db.engine`). Pass `check_orphans=False` to skip orphan-trigger checks,
-or `db=other_db` when a single `PostgreSQLAudit` manages multiple databases. `flask audit
-check` exits with status `0` when healthy and `1` when any issue is found.
+`audit.verify()` accepts a SQLAlchemy `Connection`, `Engine`, `Session`, `scoped_session`
+(such as `db.session`), or `None` (uses the active app's `db.engine`). Pass
+`check_orphans=False` to skip orphan-trigger checks, or `db=other_db` when a single
+`PostgreSQLAudit` manages multiple databases. `flask audit check` exits with status `0`
+when healthy and `1` when any issue is found.
 
 ## Enable Alembic Logger
 To see `pg_audit` messages while generating migrations, edit `alembic.ini`

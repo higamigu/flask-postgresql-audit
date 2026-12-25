@@ -58,14 +58,18 @@ class TestFetchActivityPkLookup:
             assert [r.verb for r in rows] == ["delete", "update", "insert"]
             assert all(r.row_key == [str(row_id)] for r in rows)
 
-            # Single-element tuple and single-key mapping are also accepted.
+            # Single-element tuple, single-element list, and single-key mapping
             tuple_rows = session.execute(
                 audit.fetch_activity(Article, pk=(row_id,))
+            ).all()
+            list_rows = session.execute(
+                audit.fetch_activity(Article, pk=[row_id])
             ).all()
             dict_rows = session.execute(
                 audit.fetch_activity(Article, pk={"id": row_id})
             ).all()
             assert [r.id for r in tuple_rows] == [r.id for r in rows]
+            assert [r.id for r in list_rows] == [r.id for r in rows]
             assert [r.id for r in dict_rows] == [r.id for r in rows]
 
     def test_composite_pk_lookup_by_tuple_and_mapping(self):
@@ -143,11 +147,17 @@ class TestFetchActivityPkLookup:
                 renamed_rows = session.execute(
                     audit.fetch_activity(RenamedPkChild, pk=renamed_id)
                 ).all()
+                renamed_by_child_key = session.execute(
+                    audit.fetch_activity(RenamedPkChild, pk={"child_id": renamed_id})
+                ).all()
                 assert {r.table_name for r in renamed_rows} == {
                     "jti_parent",
                     "jti_renamed_child",
                 }
                 assert len(renamed_rows) == 4
+                assert [r.id for r in renamed_by_child_key] == [
+                    r.id for r in renamed_rows
+                ]
         finally:
             with db.engine.begin() as conn:
                 conn.execute(
@@ -172,6 +182,8 @@ class TestFetchActivityPkLookup:
 
         with pytest.raises(ValueError, match="primary key"):
             audit.fetch_activity(Article, pk=(1, 2))
+        with pytest.raises(ValueError, match="primary key"):
+            audit.fetch_activity(Article, pk=[1, 2])
 
         with pytest.raises(TypeError, match="composite primary key"):
             audit.fetch_activity(CompositeKeyArticle, pk=123)
@@ -359,6 +371,33 @@ class TestFetchActivityFilters:
         finally:
             cleanup_audited_row(User, user_id)
 
+    def test_actor_id_filter_casts_int_and_uuid_on_text_actor_column(self, row_id):
+        import uuid
+
+        uid = uuid.uuid4()
+        with (
+            audit.transaction_context(actor_id=42),
+            Session(db.engine) as session,
+        ):
+            session.add(Article(id=row_id, name="int-actor"))
+            session.commit()
+        with (
+            audit.transaction_context(actor_id=uid),
+            Session(db.engine) as session,
+        ):
+            session.get_one(Article, row_id).name = "uuid-actor"
+            session.commit()
+
+        with Session(db.engine) as session:
+            int_rows = session.execute(
+                audit.fetch_activity(Article, pk=row_id, actor_id=42)
+            ).all()
+            uuid_rows = session.execute(
+                audit.fetch_activity(Article, pk=row_id, actor_id=uid)
+            ).all()
+            assert [r.verb for r in int_rows] == ["insert"]
+            assert [r.verb for r in uuid_rows] == ["update"]
+
     def test_filter_validation_errors(self):
         with pytest.raises(ValueError, match="verb"):
             audit.fetch_activity(Article, verbs="bogus")
@@ -482,6 +521,67 @@ class TestFetchActivitySTIDiscriminator:
                     ("update", ("4",)),
                     ("insert", ("4",)),
                 ]
+
+            # TRUNCATE is visible to STI subclass class queries (not pk/instance queries)
+            with Session(project.db.engine) as s:
+                s.execute(sa.text("TRUNCATE TABLE sti_vehicle"))
+                s.commit()
+
+            with Session(project.db.engine) as s:
+                car_trunc = s.execute(
+                    local_audit.fetch_activity(Car, verbs="truncate")
+                ).all()
+                assert [r.verb for r in car_trunc] == ["truncate"]
+                # pk lookup still excludes table-wide TRUNCATE (row_key='[]')
+                assert (
+                    s.execute(
+                        local_audit.fetch_activity(Car, pk=2, verbs="truncate")
+                    ).all()
+                    == []
+                )
+
+    def test_sti_skips_discriminator_filter_when_base_excludes_discriminator(
+        self, tmp_path
+    ):
+        local_audit = PostgreSQLAudit(
+            schema_name=audit.schema_name,
+            actor_id_getter=lambda: "tester",
+            client_address_getter=lambda: None,
+        )
+        with migration_project(tmp_path / "m", local_audit) as project:
+
+            class Base(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "sti_excl_base"
+                __audit_args__: ClassVar[dict[str, Any]] = {
+                    "exclude": ["kind", "secret"]
+                }
+                id: Mapped[int] = mapped_column(primary_key=True)
+                kind: Mapped[str]
+                name: Mapped[str]
+                secret: Mapped[str | None]
+                __mapper_args__: ClassVar[dict[str, Any]] = {
+                    "polymorphic_on": "kind",
+                    "polymorphic_identity": "base",
+                }
+
+            class Sub(Base):
+                __audit_args__: ClassVar[dict[str, Any]] = {"exclude": ["secret"]}
+                __mapper_args__: ClassVar[dict[str, Any]] = {
+                    "polymorphic_identity": "sub"
+                }
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+
+            with Session(project.db.engine) as s:
+                s.add(Sub(id=1, name="hello", secret="s"))
+                s.commit()
+
+            with Session(project.db.engine) as s:
+                rows = s.execute(local_audit.fetch_activity(Sub)).all()
+                assert len(rows) == 1
+                assert rows[0].verb == "insert"
 
     def test_sti_integer_discriminator_and_type_change_update(self, tmp_path):
         local_audit = PostgreSQLAudit(
