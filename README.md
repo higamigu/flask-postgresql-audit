@@ -674,11 +674,14 @@ contention on `pga_transaction` so concurrent `SERIALIZABLE` transactions modify
 unrelated audited rows do not suffer spurious serialization failures.
 
 -   The ORM relationships (`audit.Activity.transaction` and
-    `audit.Transaction.activities`) and `audit.fetch_activity()` continue to work as
-    before.
--   Core table joins (`audit.Activity.__table__.outerjoin(audit.Transaction.__table__, ...)`)
-    should include an explicit `ON` condition
-    (`activity.c.transaction_id == transaction.c.id`).
+    `audit.Transaction.activities`), `select(audit.Activity).join(audit.Activity.transaction)`,
+    and `audit.fetch_activity()` continue to work as before.
+-   Both ORM entity joins (`select(audit.Activity).join(audit.Transaction)`,
+    `join_from(audit.Activity, audit.Transaction)`) and Core table joins
+    (`audit.Activity.__table__.outerjoin(audit.Transaction.__table__, ...)`) without an
+    explicit `ON` clause will fail when `transaction_fk=False`; pass an explicit `ON`
+    condition (`audit.Activity.transaction_id == audit.Transaction.id`) or join via
+    `audit.Activity.transaction`.
 -   Retention jobs should delete from `pga_activity` before deleting from
     `pga_transaction`.
 -   Pass `PostgreSQLAudit(transaction_fk=True)` if you prefer to keep the database-level
@@ -708,7 +711,13 @@ rows or disable triggers:
     ```
 
     If the application calls `audit.insert_transaction()`, also grant `INSERT, UPDATE` on
-    `pga_transaction` (keeping `DELETE, TRUNCATE` revoked).
+    `pga_transaction` and `USAGE` on its primary-key sequence (keeping `DELETE, TRUNCATE`
+    revoked):
+
+    ``` sql
+    GRANT INSERT, UPDATE ON audit.pga_transaction TO app_user;
+    GRANT USAGE ON SEQUENCE audit.pga_transaction_id_seq TO app_user;
+    ```
 4.  **Restrict who can disable auditing with `disable_roles`**: by default, any role can
     skip audit triggers by setting `flask_pga.enable_audit = false` (or using
     `audit.disable()`). Pass `disable_roles` to restrict that escape hatch to specific
@@ -722,8 +731,10 @@ rows or disable triggers:
     audit = PostgreSQLAudit(disable_roles=[])
     ```
 
-    Changing `disable_roles` changes the generated trigger `WHEN` clauses, so run
-    `flask db migrate` and `flask db upgrade` after changing it.
+    The trigger checks `current_user`, so members of a listed role must switch with
+    `SET ROLE`, and code inside a `SECURITY DEFINER` function is checked as that
+    function's owner. Changing `disable_roles` changes the generated trigger `WHEN`
+    clauses, so run `flask db migrate` and `flask db upgrade` after changing it.
 
 ## Enable Alembic Logger
 To see `pg_audit` messages while generating migrations, edit `alembic.ini`
@@ -820,7 +831,10 @@ Both use `reorder_migration_ops` (see [Configure Alembic](#2-configure-alembic))
 Upgrades from 1.4.x to 1.5.0 can be deployed and migrated in either order. The generated
 migration updates `create_activity()`, adds `audit_trigger_truncate` triggers to audited
 tables (unless `__audit_args__ = {"truncate": False}`), and drops
-`pga_activity_transaction_id_fkey` unless `PostgreSQLAudit(transaction_fk=True)` is set.
+`pga_activity_transaction_id_fkey` after trigger creation unless
+`PostgreSQLAudit(transaction_fk=True)` is set. On busy databases with transactions that
+write to several audited tables in one transaction, set `lock_timeout` and retry the
+migration if it cannot acquire trigger locks promptly.
 
 ### From 1.3.x to 1.4.0
 

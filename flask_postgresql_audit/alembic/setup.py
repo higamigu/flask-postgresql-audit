@@ -539,8 +539,65 @@ def _operation_bucket(op: ops.MigrateOperation) -> int:
     return 2
 
 
+def _is_activity_fk_drop(op: ops.MigrateOperation) -> bool:
+    return (
+        isinstance(op, ops.ModifyTableOps)
+        and op.table_name == "pga_activity"
+        and bool(op.ops)
+        and all(
+            isinstance(sub, ops.DropConstraintOp)
+            and sub.constraint_type == "foreignkey"
+            for sub in op.ops
+        )
+    )
+
+
+def _split_activity_fk_drops(
+    operation_list: list[ops.MigrateOperation],
+) -> list[ops.MigrateOperation]:
+    expanded: list[ops.MigrateOperation] = []
+    for op in operation_list:
+        if isinstance(op, ops.ModifyTableOps) and op.table_name == "pga_activity":
+            fk_drops = [
+                sub
+                for sub in op.ops
+                if isinstance(sub, ops.DropConstraintOp)
+                and sub.constraint_type == "foreignkey"
+            ]
+            other_ops = [sub for sub in op.ops if sub not in fk_drops]
+            if fk_drops and other_ops:
+                expanded.append(
+                    ops.ModifyTableOps(op.table_name, ops=other_ops, schema=op.schema)
+                )
+                expanded.append(
+                    ops.ModifyTableOps(op.table_name, ops=fk_drops, schema=op.schema)
+                )
+                continue
+        expanded.append(op)
+    return expanded
+
+
 def _reorder_ops(operation_list: list[ops.MigrateOperation]):
-    operations = sorted(operation_list, key=_operation_bucket)
+    dropping_activity = any(
+        isinstance(op, ops.DropTableOp) and op.table_name == "pga_activity"
+        for op in operation_list
+    )
+    items = (
+        operation_list
+        if dropping_activity
+        else _split_activity_fk_drops(operation_list)
+    )
+    # Dropping pga_activity's FK acquires ACCESS EXCLUSIVE on pga_activity and
+    # pga_transaction; running it after CREATE TRIGGER avoids deadlocking with
+    # concurrent writers that lock audited tables before the audit tables.
+    operations = sorted(
+        items,
+        key=lambda op: (
+            5
+            if (not dropping_activity and _is_activity_fk_drop(op))
+            else _operation_bucket(op)
+        ),
+    )
     # Writes lock pga_transaction before pga_activity, so locking them in the other
     # order can deadlock with the application.
     changes = {
@@ -548,6 +605,7 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
         for op in reversed(operations)
         if isinstance(op, ops.ModifyTableOps)
         and op.table_name in ("pga_activity", "pga_transaction")
+        and (dropping_activity or not _is_activity_fk_drop(op))
     }
     if len(changes) == 2:
         tx_op = changes["pga_transaction"]

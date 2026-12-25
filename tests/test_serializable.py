@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import itertools
 
 import pytest
@@ -304,6 +305,31 @@ class TestTransactionCacheSafety:
         assert len(rows) == 1
         assert rows[0][0] is not None
         assert rows[0][0] == rows[0][1]
+
+    def test_driver_cursor_reset_all_keeps_actor_in_read_committed(self, row_id):
+        """A raw driver-cursor RESET ALL clears _tx_ref; in READ COMMITTED the
+        non-serializable fallback still recovers the session's transaction row."""
+        with Session(db.engine) as session:
+            session.add(Article(id=row_id, name="before_reset"))
+            session.flush()
+            with contextlib.closing(session.connection().connection.cursor()) as cursor:
+                cursor.execute("RESET ALL")
+            session.get_one(Article, row_id).name = "after_reset"
+            session.commit()
+        assert actors(row_id) == ["test_actor", "test_actor"]
+
+    def test_insert_transaction_attributes_earlier_row_without_tx_ref_in_read_committed(
+        self, row_id
+    ):
+        """If an older trigger wrote a placeholder row without setting _tx_ref,
+        insert_transaction() in READ COMMITTED still finds and attributes it."""
+        with db.engine.begin() as conn:
+            conn.execute(sa.insert(Article.__table__).values(id=row_id, name="direct"))
+            # Simulate a pre-1.5.0 trigger that did not set flask_pga._tx_ref.
+            conn.execute(sa.text("SELECT set_config('flask_pga._tx_ref', '', true)"))
+            with Session(conn) as session:
+                audit.insert_transaction(session)
+        assert actors(row_id) == ["test_actor"]
 
 
 class TestTransactionForeignKeyOption:
