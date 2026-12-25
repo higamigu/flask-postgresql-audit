@@ -1818,10 +1818,10 @@ class PostgreSQLAudit:
                     )
                 if not role:
                     raise ValueError("disable_roles cannot contain empty role names")
-                if '"' in role or "\\" in role:
+                if any(ch in role for ch in ('"', "\\", ":", "%")):
                     raise ValueError(
-                        "disable_roles cannot contain embedded double quotes or "
-                        "backslashes"
+                        "disable_roles cannot contain embedded double quotes, "
+                        "backslashes, colons, or percent signs"
                     )
             normalized_disable_roles = tuple(sorted(set(roles)))
         unknown_options = set(kw) - _ALLOWED_AUDIT_OPTIONS
@@ -2982,7 +2982,7 @@ class PostgreSQLAudit:
             self._is_unsynced(connection)
         ):
             self._sync_connections(session, [connection])
-        if session is None or not is_enabled:
+        if session is None or (not is_enabled and self.disable_roles is None):
             return current.sent
         return self._send_actor(connection, session, current, statement, is_dml=is_dml)
 
@@ -3196,7 +3196,9 @@ class PostgreSQLAudit:
         if (
             bind is None
             or bind.dialect.name != "postgresql"
-            or not self._is_enabled_for_session(session)
+            or (
+                not self._is_enabled_for_session(session) and self.disable_roles is None
+            )
         ):
             return
         connection = session.connection(bind_arguments={"bind": bind})
@@ -3325,10 +3327,49 @@ class PostgreSQLAudit:
         }
         columns["source"] = sa.func.coalesce(setting("source"), "trigger")
 
-        cached_ref, current_source = connection.execute(
-            sa.select(setting("_tx_ref"), columns["source"]),
+        cached_ref, current_source, isolation = connection.execute(
+            sa.select(
+                setting("_tx_ref"),
+                columns["source"],
+                sa.func.current_setting("transaction_isolation", type_=sa.Text),
+            ),
             execution_options=_UNTRANSLATED,
         ).one()
+
+        def _reuse_or_upgrade(
+            row_id: int,
+            row_ctid: str,
+            is_empty: bool,
+            existing_source: str | None,
+            matches_context: bool,
+        ) -> bool:
+            if (
+                is_empty
+                and existing_source == "trigger"
+                and current_source == "session"
+            ):
+                new_ctid = connection.execute(
+                    sa.update(table)
+                    .where(
+                        sa.text("ctid = CAST(:ctid AS tid)").bindparams(ctid=row_ctid),
+                        table.c.id == row_id,
+                    )
+                    .values(**columns)
+                    .returning(sa.text("ctid::text")),
+                    execution_options=_UNTRANSLATED,
+                ).scalar_one()
+                connection.execute(
+                    sa.text(f"SET LOCAL flask_pga._tx_ref = '{row_id},{new_ctid}'"),
+                    execution_options=_UNTRANSLATED,
+                )
+                return True
+            if matches_context:
+                connection.execute(
+                    sa.text(f"SET LOCAL flask_pga._tx_ref = '{row_id},{row_ctid}'"),
+                    execution_options=_UNTRANSLATED,
+                )
+                return True
+            return False
 
         match = _TX_REF_RE.match(cached_ref) if isinstance(cached_ref, str) else None
         if match is not None:
@@ -3380,45 +3421,55 @@ class PostgreSQLAudit:
                         existing is not None
                         and existing[0] == cached_id
                         and existing[4]
-                    ):
-                        is_empty, existing_source, matches_context = (
+                        and _reuse_or_upgrade(
+                            cached_id,
+                            cached_ctid,
                             existing[1],
                             existing[2],
                             existing[3],
                         )
-                        if (
-                            is_empty
-                            and existing_source == "trigger"
-                            and current_source == "session"
-                        ):
-                            new_ctid = connection.execute(
-                                sa.update(table)
-                                .where(
-                                    sa.text("ctid = CAST(:ctid AS tid)").bindparams(
-                                        ctid=cached_ctid
-                                    ),
-                                    table.c.id == cached_id,
-                                )
-                                .values(**columns)
-                                .returning(sa.text("ctid::text")),
-                                execution_options=_UNTRANSLATED,
-                            ).scalar_one()
-                            connection.execute(
-                                sa.text(
-                                    f"SET LOCAL flask_pga._tx_ref = "
-                                    f"'{cached_id},{new_ctid}'"
-                                ),
-                                execution_options=_UNTRANSLATED,
-                            )
-                            return
-                        if matches_context:
-                            return
+                    ):
+                        return
                 finally:
                     if prev_seqscan in ("on", "off") and prev_seqscan != "off":
                         connection.execute(
                             sa.text(f"SET LOCAL enable_seqscan = {prev_seqscan}"),
                             execution_options=_UNTRANSLATED,
                         )
+        elif isolation != "serializable":
+            # Outside SERIALIZABLE, recover rows written before the 1.5.0 trigger
+            # migration or after a driver-level RESET ALL.
+            fallback = connection.execute(
+                sa.select(
+                    table.c.id,
+                    sa.text("ctid::text"),
+                    sa.and_(
+                        table.c.actor_id.is_(None),
+                        table.c.client_addr.is_(None),
+                    ),
+                    table.c.source,
+                    sa.and_(
+                        sa.cast(table.c.actor_id, sa.Text).is_not_distinct_from(
+                            sa.cast(columns["actor_id"], sa.Text)
+                        ),
+                        table.c.client_addr.is_not_distinct_from(
+                            columns["client_addr"]
+                        ),
+                    ),
+                )
+                .where(_is_current_transaction(table))
+                .order_by(table.c.id.desc())
+                .limit(1),
+                execution_options=_UNTRANSLATED,
+            ).first()
+            if fallback is not None and _reuse_or_upgrade(
+                int(fallback[0]),
+                fallback[1],
+                fallback[2],
+                fallback[3],
+                fallback[4],
+            ):
+                return
 
         row = connection.execute(
             postgresql.insert(table)

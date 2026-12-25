@@ -70,6 +70,27 @@ BEGIN
                 newest := NULL;
             END IF;
         END IF;
+    ELSIF current_setting('transaction_isolation') <> 'serializable' THEN
+        -- Outside SERIALIZABLE, recover rows written before a driver-level RESET ALL
+        -- or by an older trigger without scanning pga_transaction under SERIALIZABLE.
+        SELECT t.ctid INTO cached_ctid
+        FROM ${schema_prefix}pga_transaction AS t
+        WHERE t.native_transaction_id = pg_current_xact_id()
+            AND t.issued_at >= (now() AT TIME ZONE 'UTC')
+        ORDER BY t.id DESC
+        LIMIT 1;
+        IF cached_ctid IS NOT NULL THEN
+            SELECT * INTO newest
+            FROM ${schema_prefix}pga_transaction AS t
+            WHERE t.ctid = cached_ctid;
+            IF newest.id IS NOT NULL THEN
+                PERFORM set_config(
+                    'flask_pga._tx_ref',
+                    newest.id::text || ',' || cached_ctid::text,
+                    true
+                );
+            END IF;
+        END IF;
     END IF;
 
     IF newest.id IS NOT NULL THEN
