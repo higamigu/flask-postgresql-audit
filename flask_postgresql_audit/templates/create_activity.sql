@@ -91,6 +91,10 @@ BEGIN
                 );
             END IF;
         END IF;
+    ELSE
+        -- Keep the pga_transaction -> pga_activity lock order under SERIALIZABLE
+        -- even when the generic plan for INSERT INTO pga_activity opens it first.
+        LOCK TABLE ${schema_prefix}pga_transaction IN ROW EXCLUSIVE MODE;
     END IF;
 
     IF newest.id IS NOT NULL THEN

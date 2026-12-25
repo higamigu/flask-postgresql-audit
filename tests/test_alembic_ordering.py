@@ -578,8 +578,8 @@ def test_drop_activity_fk_is_ordered_after_triggers():
         lock_op = ordered[fk_drop_idx - 1]
         assert isinstance(lock_op, ops.ExecuteSQLOp)
         assert (
-            lock_op.sqltext
-            == "LOCK TABLE pga_transaction, pga_activity IN ACCESS EXCLUSIVE MODE"
+            lock_op.sqltext == "DO $$ BEGIN LOCK TABLE pga_transaction, pga_activity "
+            "IN ACCESS EXCLUSIVE MODE; END $$"
         )
 
     # Custom/quoted schema gets properly quoted table names in LOCK TABLE.
@@ -607,11 +607,40 @@ def test_drop_activity_fk_is_ordered_after_triggers():
     q_ordered = quoted_directive.upgrade_ops.ops
     assert isinstance(q_ordered[0], ops.ExecuteSQLOp)
     assert (
-        q_ordered[0].sqltext
-        == 'LOCK TABLE "Audit-Log".pga_transaction, "Audit-Log".pga_activity '
-        "IN ACCESS EXCLUSIVE MODE"
+        q_ordered[0].sqltext == 'DO $$ BEGIN LOCK TABLE "Audit-Log".pga_transaction, '
+        '"Audit-Log".pga_activity IN ACCESS EXCLUSIVE MODE; END $$'
     )
     assert q_ordered[1] is quoted_drop_fk
+
+    # Creating the pga_activity -> pga_transaction FK also locks in writer order.
+    create_fk = ops.ModifyTableOps(
+        "pga_activity",
+        ops=[
+            ops.CreateForeignKeyOp(
+                "pga_activity_transaction_id_fkey",
+                "pga_activity",
+                "pga_transaction",
+                ["transaction_id"],
+                ["id"],
+            )
+        ],
+    )
+    create_directive = cast(
+        Any,
+        SimpleNamespace(
+            upgrade_ops=ops.UpgradeOps(ops=[create_fk]),
+            downgrade_ops=ops.DowngradeOps(ops=[]),
+            imports=set(),
+        ),
+    )
+    reorder_migration_ops(None, None, [create_directive])
+    c_ordered = create_directive.upgrade_ops.ops
+    assert isinstance(c_ordered[0], ops.ExecuteSQLOp)
+    assert (
+        c_ordered[0].sqltext == "DO $$ BEGIN LOCK TABLE pga_transaction, pga_activity "
+        "IN SHARE ROW EXCLUSIVE MODE; END $$"
+    )
+    assert c_ordered[1] is create_fk
 
 
 def test_drop_activity_fk_stays_before_drop_table():
@@ -745,3 +774,60 @@ def test_upgrade_dropping_activity_fk_does_not_deadlock_under_live_writes(tmp_pa
         assert "audit_trigger_truncate" not in rev3_src
         run_under_writers(("live_mig_optout",))
         project.downgrade("2")
+
+
+def test_upgrade_dropping_activity_fk_works_in_autocommit(tmp_path):
+    """The generated 1.4.x -> 1.5.0 upgrade must succeed on an AUTOCOMMIT engine."""
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy.orm import Mapped, mapped_column
+
+    from flask_postgresql_audit import Audit, PostgreSQLAudit
+    from tests.app import audit as global_audit
+    from tests.migration_project import migration_project
+
+    local_audit = PostgreSQLAudit(
+        schema_name=global_audit.schema_name,
+        transaction_fk=False,
+    )
+    with migration_project(tmp_path / "m", local_audit) as project:
+
+        class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+            __tablename__ = "autocommit_mig_item"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            name: Mapped[str]
+
+        project.init_audit()
+        project.revision("1")
+        project.upgrade()
+
+        prefix = local_audit.context["schema_prefix"]
+        project.execute(
+            f"ALTER TABLE {prefix}pga_activity "
+            "ADD CONSTRAINT pga_activity_transaction_id_fkey "
+            f"FOREIGN KEY (transaction_id) REFERENCES {prefix}pga_transaction (id)"
+        )
+        project.execute("DROP TRIGGER audit_trigger_truncate ON autocommit_mig_item")
+        project.revision("2")
+
+        autocommit_engine = project.db.engine.execution_options(
+            isolation_level="AUTOCOMMIT"
+        )
+        with autocommit_engine.connect() as conn:
+            cfg = Config()
+            cfg.set_main_option("script_location", str(project.directory))
+            cfg.attributes["connection"] = conn
+            cfg.attributes["target_metadata"] = project.db.metadata
+            cfg.attributes["include_schemas"] = project.include_schemas
+            cfg.attributes["include_name"] = project._include_name
+            command.upgrade(cfg, "head")
+            command.downgrade(cfg, "1")
+            command.upgrade(cfg, "head")
+
+        schema = local_audit.schema_name or "public"
+        assert (
+            sa.inspect(project.db.engine).get_foreign_keys(
+                "pga_activity", schema=schema
+            )
+            == []
+        )
