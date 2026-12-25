@@ -222,9 +222,40 @@ activities = db.session.execute(stmt).all()
 # Query activity for multiple instances
 stmt = audit.fetch_activity([article1, article2])
 activities = db.session.execute(stmt).all()
+
+# Query by model class and primary key (works even after the row is deleted)
+stmt = audit.fetch_activity(Article, pk=42)
+stmt = audit.fetch_activity(Article, pk={"id": 42})
+
+# Combine optional filters (all return a standard SQLAlchemy Select)
+from datetime import datetime, timezone
+
+stmt = audit.fetch_activity(
+    Article,
+    verbs=["update", "delete"],
+    actor_id="user-123",
+    transaction_id=1001,
+    since=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    until=datetime(2026, 12, 31, tzinfo=timezone.utc),
+    changed_columns=["name", "status"],
+).limit(50)
 ```
 
-The returned statement is a SQLAlchemy `select` object that joins `Activity` and `Transaction` tables, ordered by activity ID descending. It selects `id`, `verb`, `table_name`, the activity and transaction timestamps, transaction address and actor, `old_data`, and `changed_data`, with `schema_name`, `row_key`, and `transaction_id` appended as additional columns at the end. Row keys are computed from primary key values, so newly flushed, detached, expired, and deleted instances can be queried without reloading. Composite primary-key values are ordered by database column name in both stored `row_key` values and `fetch_activity(instance)` lookups, independent of physical or model column order. The model must declare the same primary key as its database table. For joined-table inheritance, querying a subclass model or instance includes activity for its own table and every inherited table in its mapper chain. For concrete-table inheritance, it includes only the class's own table. Passing a string, bytes, a non-`Audit` model or instance, or a sequence containing non-`Audit` values raises `TypeError`. You can further customize or execute this statement.
+The returned statement is a SQLAlchemy `select` object that joins `Activity` and `Transaction` tables, ordered by activity ID descending. It selects `id`, `verb`, `table_name`, the activity and transaction timestamps, transaction address and actor, `old_data`, and `changed_data`, with `schema_name`, `row_key`, `transaction_id`, and `transaction_extra_data` appended as additional columns at the end.
+
+-   **Primary-key lookups (`pk=...`)**: pass `pk` with a model class to fetch history for a specific row (including deleted records) without first loading an ORM instance. Composite primary keys accept either a tuple/list in SQLAlchemy `mapper.primary_key` order or a `{column: value}` mapping.
+-   **Filters**:
+    -   `verbs`: a single verb or iterable of verbs (`"insert"`, `"update"`, `"delete"`, `"truncate"`).
+    -   `actor_id`: exact match on `pga_transaction.actor_id`.
+    -   `transaction_id`: a single transaction ID or iterable of IDs.
+    -   `since` / `until`: inclusive `datetime` bounds on `pga_activity.issued_at` (timezone-aware datetimes are converted to UTC automatically).
+    -   `changed_columns`: a column name or iterable of column names; matches rows whose `changed_data` contains any of those keys (`JSONB ?|`).
+-   **Inheritance**:
+    -   For **single-table inheritance (STI)**, querying an STI subclass (class or instance) automatically filters by that subclass's polymorphic discriminator (including its descendants, across `insert`, `update`, and `delete`), while querying the base STI class returns all activities for the shared table.
+    -   For **joined-table inheritance**, querying a subclass model or instance includes activity for its own table and every inherited table in its mapper chain.
+    -   For **concrete-table inheritance**, it includes only the class's own table.
+
+Row keys are computed from primary key values, so newly flushed, detached, expired, and deleted instances can be queried without reloading. Composite primary-key values are ordered by database column name in both stored `row_key` values and `fetch_activity(instance)` lookups, independent of physical or model column order. The model must declare the same primary key as its database table. Passing a string, bytes, a non-`Audit` model or instance, or a sequence containing non-`Audit` values raises `TypeError`. You can further customize or execute this statement.
 
 ## Different Schema
 You can isolate `pg_audit` objects entirely to a different schema by doing
@@ -804,6 +835,34 @@ rows or disable triggers:
     `SET ROLE`, and code inside a `SECURITY DEFINER` function is checked as that
     function's owner. Changing `disable_roles` changes the generated trigger `WHEN`
     clauses, so run `flask db migrate` and `flask db upgrade` after changing it.
+
+### Verifying Audit Setup (`audit.verify()` and `flask audit check`)
+
+To detect missing migrations, disabled triggers, stale `exclude` / `truncate` /
+`disable_roles` trigger definitions, or orphaned audit triggers on tables that no longer
+inherit `Audit`, call `audit.verify()` in Python or run the `flask audit check` CLI
+command:
+
+``` python
+report = audit.verify(db.session.connection())
+if not report.ok:
+    for issue in report.issues:
+        print(issue.code, issue.target, issue.message)
+
+# Or raise ImproperlyConfigured on any issue:
+report.raise_for_issues()
+```
+
+```
+flask audit check
+flask audit check --no-orphans
+flask audit check --json
+```
+
+`audit.verify()` accepts a SQLAlchemy `Connection`, `Engine`, `Session`, or `None` (uses
+the active app's `db.engine`). Pass `check_orphans=False` to skip orphan-trigger checks,
+or `db=other_db` when a single `PostgreSQLAudit` manages multiple databases. `flask audit
+check` exits with status `0` when healthy and `1` when any issue is found.
 
 ## Enable Alembic Logger
 To see `pg_audit` messages while generating migrations, edit `alembic.ini`
