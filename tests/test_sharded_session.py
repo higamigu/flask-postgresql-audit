@@ -112,7 +112,12 @@ def recorded_actors(connection: sa.Connection) -> list[str | None]:
     return list(
         connection.scalars(
             sa.select(transactions.c.actor_id)
-            .select_from(activities.outerjoin(transactions))
+            .select_from(
+                activities.outerjoin(
+                    transactions,
+                    activities.c.transaction_id == transactions.c.id,
+                )
+            )
             .where(
                 activities.c.native_transaction_id == sa.func.pg_current_xact_id(),
                 activities.c.table_name == "article",

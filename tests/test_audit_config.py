@@ -225,8 +225,12 @@ class TestAuditArgsValidation:
         model = self._model({"exclude": ["password_hash"]})
         audit = PostgreSQLAudit(schema_name="public")
         triggers = alembic_setup._trigger_entities_for_model(audit, model)
-        assert len(triggers) == 3
-        assert all("'{password_hash}'" in trigger.definition for trigger in triggers)
+        assert len(triggers) == 4
+        row_triggers = [t for t in triggers if t.signature != "audit_trigger_truncate"]
+        assert len(row_triggers) == 3
+        assert all(
+            "'{password_hash}'" in trigger.definition for trigger in row_triggers
+        )
 
     @pytest.mark.parametrize("type_", [set, frozenset])
     def test_exclude_as_a_set_has_a_stable_order(self, type_):
@@ -280,7 +284,9 @@ class TestAuditArgsValidation:
         orm.configure_mappers()
         audit = PostgreSQLAudit(schema_name="public")
         triggers = alembic_setup._trigger_entities_for_model(audit, Model)
-        assert all("'{secret_db}'" in trigger.definition for trigger in triggers)
+        row_triggers = [t for t in triggers if t.signature != "audit_trigger_truncate"]
+        assert len(row_triggers) == 3
+        assert all("'{secret_db}'" in trigger.definition for trigger in row_triggers)
 
         Model.__audit_args__ = {"exclude": ["secret"]}
         with pytest.raises(core.ImproperlyConfigured, match="unknown.*secret"):

@@ -9,33 +9,38 @@ DECLARE
     context ${schema_prefix}pga_transaction;
     newest ${schema_prefix}pga_transaction;
     audit_transaction_id bigint;
+    cached_ref text;
+    cached_id bigint;
+    cached_ctid tid;
 BEGIN
-    -- Once per statement, because it is slow for every row. fetch_activity() expects
-    -- the same order as get_pk_values().
-    key_columns := ARRAY(
-        SELECT a.attname::text
-        FROM pg_index AS i
-            JOIN pg_attribute AS a ON a.attrelid = i.indrelid
-                AND a.attnum = ANY(i.indkey[0:i.indnkeyatts - 1])
-        WHERE i.indrelid = TG_RELID
-            AND i.indisprimary
-        ORDER BY a.attname
-    );
+    IF TG_OP <> 'TRUNCATE' THEN
+        -- Once per statement, because it is slow for every row. fetch_activity() expects
+        -- the same order as get_pk_values().
+        key_columns := ARRAY(
+            SELECT a.attname::text
+            FROM pg_index AS i
+                JOIN pg_attribute AS a ON a.attrelid = i.indrelid
+                    AND a.attnum = ANY(i.indkey[0:i.indnkeyatts - 1])
+            WHERE i.indrelid = TG_RELID
+                AND i.indisprimary
+            ORDER BY a.attname
+        );
 
-    -- Transition tables have no values for virtual generated columns. Only json, json[]
-    -- and types that are not built in can contain values that jsonb rejects.
-    SELECT
-        coalesce(array_agg(a.attname::text) FILTER (WHERE a.attgenerated = 'v'), '{}'),
-        coalesce(
-            bool_or(a.atttypid IN ('json'::regtype, 'json[]'::regtype)
-                OR a.atttypid >= 16384),
-            false)
-    INTO virtual_columns, may_contain_json
-    FROM pg_attribute AS a
-    WHERE a.attrelid = TG_RELID
-        AND a.attnum > 0
-        AND NOT a.attisdropped;
-    excluded_columns := excluded_columns || virtual_columns;
+        -- Transition tables have no values for virtual generated columns. Only json, json[]
+        -- and types that are not built in can contain values that jsonb rejects.
+        SELECT
+            coalesce(array_agg(a.attname::text) FILTER (WHERE a.attgenerated = 'v'), '{}'),
+            coalesce(
+                bool_or(a.atttypid IN ('json'::regtype, 'json[]'::regtype)
+                    OR a.atttypid >= 16384),
+                false)
+        INTO virtual_columns, may_contain_json
+        FROM pg_attribute AS a
+        WHERE a.attrelid = TG_RELID
+            AND a.attnum > 0
+            AND NOT a.attisdropped;
+        excluded_columns := excluded_columns || virtual_columns;
+    END IF;
 
     -- Sessions send these settings. After the transaction they are empty, not NULL.
     context.actor_id := nullif(current_setting('flask_pga.actor_id', true), '');
@@ -43,30 +48,57 @@ BEGIN
     context.source := coalesce(
         nullif(current_setting('flask_pga.source', true), ''), 'trigger');
 
-    SELECT * INTO newest
-    FROM ${schema_prefix}pga_transaction AS t
-    WHERE t.native_transaction_id = pg_current_xact_id()
-        AND t.issued_at >= (now() AT TIME ZONE 'UTC')
-    ORDER BY t.id DESC
-    LIMIT 1;
+    -- Look up the transaction's latest pga_transaction row by its cached ctid (Tid Scan)
+    -- instead of scanning pga_transaction by native_transaction_id, avoiding SIReadLock
+    -- conflicts under SERIALIZABLE isolation while rejecting forged settings.
+    cached_ref := nullif(current_setting('flask_pga._tx_ref', true), '');
+    IF cached_ref ~ '^[0-9]+,\([0-9]+,[0-9]+\)\Z' THEN
+        BEGIN
+            cached_id := split_part(cached_ref, ',', 1)::bigint;
+            cached_ctid := substr(cached_ref, strpos(cached_ref, ',') + 1)::tid;
+        EXCEPTION WHEN data_exception THEN
+            cached_id := NULL;
+            cached_ctid := NULL;
+        END;
+        IF cached_ctid IS NOT NULL THEN
+            SELECT * INTO newest
+            FROM ${schema_prefix}pga_transaction AS t
+            WHERE t.ctid = cached_ctid;
+            IF newest.id IS DISTINCT FROM cached_id
+                OR newest.native_transaction_id IS DISTINCT FROM pg_current_xact_id()
+            THEN
+                newest := NULL;
+            END IF;
+        END IF;
+    END IF;
 
-    IF newest.source = 'trigger' AND context.source <> 'trigger'
-        AND newest.actor_id IS NULL AND newest.client_addr IS NULL
-    THEN
-        -- A session has joined a transaction with earlier direct writes.
-        UPDATE ${schema_prefix}pga_transaction AS t
-        SET actor_id = context.actor_id,
-            client_addr = context.client_addr,
-            source = context.source
-        WHERE t.id = newest.id;
-        audit_transaction_id := newest.id;
-    ELSIF (context.source = 'trigger'
-            AND context.actor_id IS NULL AND context.client_addr IS NULL)
-        -- As text, because the type may have no operator in the search_path.
-        OR (newest.actor_id::text IS NOT DISTINCT FROM context.actor_id::text
-            AND newest.client_addr IS NOT DISTINCT FROM context.client_addr)
-    THEN
-        audit_transaction_id := newest.id;
+    IF newest.id IS NOT NULL THEN
+        IF newest.source = 'trigger' AND context.source <> 'trigger'
+            AND newest.actor_id IS NULL AND newest.client_addr IS NULL
+        THEN
+            -- A session has joined a transaction with earlier direct writes.
+            UPDATE ${schema_prefix}pga_transaction AS t
+            SET actor_id = context.actor_id,
+                client_addr = context.client_addr,
+                source = context.source
+            WHERE t.ctid = cached_ctid
+                AND t.id = newest.id
+            RETURNING t.ctid INTO cached_ctid;
+            PERFORM set_config(
+                'flask_pga._tx_ref',
+                newest.id::text || ',' || cached_ctid::text,
+                true
+            );
+            audit_transaction_id := newest.id;
+        ELSIF (newest.source IS DISTINCT FROM 'trigger'
+                AND context.source = 'trigger'
+                AND context.actor_id IS NULL AND context.client_addr IS NULL)
+            -- As text, because the type may have no operator in the search_path.
+            OR (newest.actor_id::text IS NOT DISTINCT FROM context.actor_id::text
+                AND newest.client_addr IS NOT DISTINCT FROM context.client_addr)
+        THEN
+            audit_transaction_id := newest.id;
+        END IF;
     END IF;
     -- If this is still NULL, each statement below adds a row for its activities.
 
@@ -153,7 +185,7 @@ BEGIN
                 context.source
             WHERE audit_transaction_id IS NULL
                 AND EXISTS (SELECT FROM activities)
-            RETURNING id
+            RETURNING id, set_config('flask_pga._tx_ref', id::text || ',' || ctid::text, true)
         )
         INSERT INTO ${schema_prefix}pga_activity(
             schema_name, table_name, relid, issued_at, native_transaction_id,
@@ -209,7 +241,7 @@ BEGIN
                 context.source
             WHERE audit_transaction_id IS NULL
                 AND EXISTS (SELECT FROM activities)
-            RETURNING id
+            RETURNING id, set_config('flask_pga._tx_ref', id::text || ',' || ctid::text, true)
         )
         INSERT INTO ${schema_prefix}pga_activity(
             schema_name, table_name, relid, issued_at, native_transaction_id,
@@ -265,7 +297,7 @@ BEGIN
                 context.source
             WHERE audit_transaction_id IS NULL
                 AND EXISTS (SELECT FROM activities)
-            RETURNING id
+            RETURNING id, set_config('flask_pga._tx_ref', id::text || ',' || ctid::text, true)
         )
         INSERT INTO ${schema_prefix}pga_activity(
             schema_name, table_name, relid, issued_at, native_transaction_id,
@@ -282,6 +314,39 @@ BEGIN
             activities.changed_data,
             coalesce(audit_transaction_id, (SELECT id FROM added))
         FROM activities;
+    ELSIF TG_OP = 'TRUNCATE' THEN
+        IF audit_transaction_id IS NULL THEN
+            INSERT INTO ${schema_prefix}pga_transaction(
+                native_transaction_id, issued_at, actor_id, client_addr, source)
+            VALUES (
+                pg_current_xact_id(),
+                statement_timestamp() AT TIME ZONE 'UTC',
+                context.actor_id,
+                context.client_addr,
+                context.source
+            )
+            RETURNING id, ctid INTO audit_transaction_id, cached_ctid;
+            PERFORM set_config(
+                'flask_pga._tx_ref',
+                audit_transaction_id::text || ',' || cached_ctid::text,
+                true
+            );
+        END IF;
+        INSERT INTO ${schema_prefix}pga_activity(
+            schema_name, table_name, relid, issued_at, native_transaction_id,
+            verb, row_key, old_data, changed_data, transaction_id)
+        VALUES (
+            TG_TABLE_SCHEMA,
+            TG_TABLE_NAME,
+            TG_RELID,
+            statement_timestamp() AT TIME ZONE 'UTC',
+            pg_current_xact_id(),
+            'truncate',
+            '[]'::jsonb,
+            '{}'::jsonb,
+            '{}'::jsonb,
+            audit_transaction_id
+        );
     END IF;
     RETURN NULL;
 END;
@@ -291,6 +356,8 @@ SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 -- Without this, the statements are planned again on every call.
 SET plan_cache_mode = force_generic_plan
+-- Force Tid Scan on ctid lookups (and Index Scan on optional FK checks) even on small tables.
+SET enable_seqscan = off
 -- The recorded text must not depend on the session that writes.
 SET timezone = 'UTC'
 SET datestyle = 'ISO, MDY'

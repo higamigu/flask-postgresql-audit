@@ -100,6 +100,10 @@ def _trigger_entity(signature: str, **context):
     if requires_quoted_trigger(schema, table):
         trigger_class = QuotedPGTrigger
         context["table_name"] = quoted_table_name(schema, table)
+    context.setdefault(
+        "trigger_when",
+        f"WHEN ({context['schema_prefix']}get_setting('flask_pga.enable_audit', 'true')::bool)\n",
+    )
     sql = parse_template(f"{signature}.sql", **context)
     return _audit_entity(
         trigger_class(
@@ -121,6 +125,10 @@ def trigger_insert_factory(**context):
 
 def trigger_update_factory(**context):
     return _trigger_entity("audit_trigger_update", **context)
+
+
+def trigger_truncate_factory(**context):
+    return _trigger_entity("audit_trigger_truncate", **context)
 
 
 def get_pk_values(**context):

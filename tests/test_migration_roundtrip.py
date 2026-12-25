@@ -103,7 +103,7 @@ class TestQuotedTableTriggers:
                     )
                     del registry._entities[identity]
             source = project.revision("3")
-            assert source.split("def downgrade")[0].count("op.drop_entity(") == 3
+            assert source.split("def downgrade")[0].count("op.drop_entity(") == 4
             project.upgrade()
             assert project.scalars(AUDIT_TRIGGERS) == []
             project.downgrade("base")
@@ -569,7 +569,9 @@ class TestExplicitDefaultSchema:
 
     @pytest.fixture(params=[None, "User"], ids=["no-actor-model", "actor-model"])
     def project(self, request, tmp_path):
-        audit = PostgreSQLAudit(schema_name="public", actor_cls=request.param)
+        audit = PostgreSQLAudit(
+            schema_name="public", actor_cls=request.param, transaction_fk=True
+        )
         with migration_project(tmp_path / "migrations", audit) as project:
 
             class User(project.db.Model):  # ty: ignore[unsupported-base]
