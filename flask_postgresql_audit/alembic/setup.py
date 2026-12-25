@@ -552,12 +552,40 @@ def _is_activity_fk_drop(op: ops.MigrateOperation) -> bool:
     )
 
 
+def _has_activity_fk_drop(op: ops.MigrateOperation) -> bool:
+    return (
+        isinstance(op, ops.ModifyTableOps)
+        and op.table_name == "pga_activity"
+        and any(
+            isinstance(sub, ops.DropConstraintOp)
+            and sub.constraint_type == "foreignkey"
+            for sub in op.ops
+        )
+    )
+
+
+def _has_activity_fk_create(op: ops.MigrateOperation) -> bool:
+    return (
+        isinstance(op, ops.ModifyTableOps)
+        and op.table_name == "pga_activity"
+        and any(
+            isinstance(sub, ops.CreateForeignKeyOp)
+            and sub.referent_table == "pga_transaction"
+            for sub in op.ops
+        )
+    )
+
+
 def _split_activity_fk_drops(
     operation_list: list[ops.MigrateOperation],
 ) -> list[ops.MigrateOperation]:
     expanded: list[ops.MigrateOperation] = []
     for op in operation_list:
-        if isinstance(op, ops.ModifyTableOps) and op.table_name == "pga_activity":
+        if (
+            isinstance(op, ops.ModifyTableOps)
+            and op.table_name == "pga_activity"
+            and not _has_activity_fk_create(op)
+        ):
             fk_drops = [
                 sub
                 for sub in op.ops
@@ -580,6 +608,10 @@ def _split_activity_fk_drops(
 def _reorder_ops(operation_list: list[ops.MigrateOperation]):
     dropping_activity = any(
         isinstance(op, ops.DropTableOp) and op.table_name == "pga_activity"
+        for op in operation_list
+    )
+    creating_activity = any(
+        isinstance(op, ops.CreateTableOp) and op.table_name == "pga_activity"
         for op in operation_list
     )
     items = (
@@ -619,15 +651,20 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
             operations.remove(tx_op)
             operations.insert(act_idx, tx_op)
 
-    if not dropping_activity:
+    if not dropping_activity and not creating_activity:
         locked: list[ops.MigrateOperation] = []
         for op in operations:
-            if _is_activity_fk_drop(op):
+            mode: str | None = None
+            if _has_activity_fk_drop(op):
+                mode = "ACCESS EXCLUSIVE"
+            elif _has_activity_fk_create(op):
+                mode = "SHARE ROW EXCLUSIVE"
+            if mode is not None:
                 schema = getattr(op, "schema", None)
                 prefix = f"{quote_identifier(schema, schema=True)}." if schema else ""
                 lock_sql = (
-                    f"LOCK TABLE {prefix}pga_transaction, {prefix}pga_activity "
-                    "IN ACCESS EXCLUSIVE MODE"
+                    f"DO $$ BEGIN LOCK TABLE {prefix}pga_transaction, "
+                    f"{prefix}pga_activity IN {mode} MODE; END $$"
                 )
                 if not (
                     locked
