@@ -51,7 +51,7 @@ class TestAuditVerify:
             assert report.schema_name == (audit.schema_name or "public")
             report.raise_for_issues()
 
-            # Also accepts Engine, Session, and no-arg (uses app's db.engine),
+            # Also accepts Engine, Session, scoped_session (db.session), and no-arg,
             # and does not invoke metadata_getter (pure read).
             assert local_audit.verify(project.db.engine).ok
             local_audit.get_metadata = lambda: (_ for _ in ()).throw(
@@ -59,6 +59,7 @@ class TestAuditVerify:
             )
             with Session(project.db.engine) as s:
                 assert local_audit.verify(s).ok
+            assert local_audit.verify(project.db.session).ok
             assert local_audit.verify().ok
 
     def test_detects_missing_tables_and_columns_and_wrong_xid8_type(self, tmp_path):
@@ -127,19 +128,59 @@ class TestAuditVerify:
             project.upgrade()
             assert local_audit.verify(project.db.engine).ok
 
-            # 1. Disable one trigger
+            # 1. Disable one trigger, and set another to REPLICA-only (tgenabled='R')
             project.execute(
                 "ALTER TABLE verify_triggers DISABLE TRIGGER audit_trigger_update"
+            )
+            project.execute(
+                "ALTER TABLE verify_triggers ENABLE REPLICA TRIGGER audit_trigger_insert"
             )
             rep = local_audit.verify(project.db.engine)
             assert not rep.ok
             assert any(
                 i.code == "disabled_trigger"
                 and i.target == "public.verify_triggers.audit_trigger_update"
+                and "'D'" in i.message
+                for i in rep.issues
+            )
+            assert any(
+                i.code == "disabled_trigger"
+                and i.target == "public.verify_triggers.audit_trigger_insert"
+                and "'R'" in i.message
                 for i in rep.issues
             )
             project.execute(
                 "ALTER TABLE verify_triggers ENABLE TRIGGER audit_trigger_update"
+            )
+            project.execute(
+                "ALTER TABLE verify_triggers ENABLE ALWAYS TRIGGER audit_trigger_insert"
+            )
+            assert local_audit.verify(project.db.engine).ok
+
+            # 1b. Tampered WHEN clause (e.g. WHEN (false)) is caught when disable_roles=None
+            prefix = local_audit.context["schema_prefix"]
+            project.execute("DROP TRIGGER audit_trigger_delete ON verify_triggers")
+            project.execute(
+                f"CREATE TRIGGER audit_trigger_delete AFTER DELETE ON verify_triggers "
+                "REFERENCING OLD TABLE AS old_table FOR EACH STATEMENT "
+                f"WHEN (false) EXECUTE FUNCTION {prefix}create_activity('{{secret}}')"
+            )
+            orig_roles = local_audit.disable_roles
+            local_audit.disable_roles = None
+            rep_when = local_audit.verify(project.db.engine)
+            assert any(
+                i.code == "stale_trigger"
+                and i.target == "public.verify_triggers.audit_trigger_delete"
+                for i in rep_when.issues
+            )
+            local_audit.disable_roles = orig_roles
+            project.execute("DROP TRIGGER audit_trigger_delete ON verify_triggers")
+            project.execute(
+                f"CREATE TRIGGER audit_trigger_delete AFTER DELETE ON verify_triggers "
+                "REFERENCING OLD TABLE AS old_table FOR EACH STATEMENT "
+                f"WHEN ({prefix}get_setting('flask_pga.enable_audit', 'true')::bool "
+                "OR NOT (current_user = ANY (ARRAY['audit_admin']::name[]))) "
+                f"EXECUTE FUNCTION {prefix}create_activity('{{secret}}')"
             )
             assert local_audit.verify(project.db.engine).ok
 
@@ -172,14 +213,70 @@ class TestAuditVerify:
             local_audit.disable_roles = ("audit_admin",)
             assert local_audit.verify(project.db.engine).ok
 
-            # 5. Missing audit function
-            prefix = local_audit.context["schema_prefix"]
+            # 5. Missing audit function & missing core mapped column (e.g. changed_data)
             project.execute(f"DROP FUNCTION {prefix}jsonb_diff(jsonb, jsonb)")
+            project.execute(
+                f"ALTER TABLE {prefix}pga_activity DROP COLUMN changed_data"
+            )
             rep = local_audit.verify(project.db.engine)
             assert any(
                 i.code == "missing_function" and "jsonb_diff" in i.target
                 for i in rep.issues
             )
+            assert any(
+                i.code == "missing_column" and "changed_data" in i.target
+                for i in rep.issues
+            )
+
+    def test_disable_roles_with_bracket_and_long_name_and_cli_clash_warning(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        from flask_postgresql_audit import core
+
+        monkeypatch.setattr(core.logger, "disabled", False)
+        long_role = "r" * 70
+        bracket_role = "team]ops"
+        local_audit = PostgreSQLAudit(
+            schema_name=audit.schema_name,
+            disable_roles=[bracket_role, long_role],
+        )
+        with migration_project(tmp_path / "m", local_audit) as project:
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "verify_special_roles"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            # Pre-register a conflicting 'audit' CLI command before init_app
+            @project.app.cli.command("audit")
+            def custom_audit():
+                pass
+
+            with caplog.at_level("WARNING", logger="flask_postgresql_audit.core"):
+                project.init_audit()
+            assert any(
+                "already defines a CLI command named 'audit'" in rec.message
+                for rec in caplog.records
+            )
+
+            project.revision("1")
+            project.upgrade()
+            assert local_audit.verify(project.db.engine).ok
+
+    def test_verify_db_kwarg_works_from_another_apps_context(self, tmp_path):
+        local_audit = PostgreSQLAudit(schema_name=audit.schema_name)
+        with migration_project(tmp_path / "m", local_audit) as project:
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "verify_multidb"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+
+            other_app = Flask("other-ctx-app")
+            with other_app.app_context():
+                assert local_audit.verify(db=project.db).ok
 
     def test_detects_orphaned_triggers_and_respects_check_orphans_flag(self, tmp_path):
         local_audit = PostgreSQLAudit(schema_name=audit.schema_name)
