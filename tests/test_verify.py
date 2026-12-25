@@ -6,6 +6,7 @@ import json
 from typing import Any, ClassVar
 
 import pytest
+import sqlalchemy as sa
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy.orm import Mapped, Session, mapped_column
@@ -277,6 +278,77 @@ class TestAuditVerify:
             other_app = Flask("other-ctx-app")
             with other_app.app_context():
                 assert local_audit.verify(db=project.db).ok
+
+    def test_shared_db_two_apps_verifies_active_app_database(self, tmp_path):
+        """When two Flask apps share one SQLAlchemy db and one PostgreSQLAudit
+        pointing at different databases, verify() and `flask audit check` must
+        inspect the active app's database rather than whichever app ran init_app last."""
+        import uuid
+
+        local_audit = PostgreSQLAudit(schema_name=audit.schema_name)
+        with migration_project(tmp_path / "m", local_audit) as project:
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "verify_twoapps_item"
+                id: Mapped[int] = mapped_column(primary_key=True)
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+
+            # Create a second, empty database on the same PostgreSQL server
+            migrated_uri = project.app.config["SQLALCHEMY_DATABASE_URI"]
+            empty_db_name = f"pga_verify_empty_{uuid.uuid4().hex[:10]}"
+            admin_url = sa.engine.make_url(migrated_uri).set(database="postgres")
+            empty_url = sa.engine.make_url(migrated_uri).set(database=empty_db_name)
+            admin_engine = sa.create_engine(admin_url, isolation_level="AUTOCOMMIT")
+            with admin_engine.connect() as conn:
+                conn.execute(sa.text(f'CREATE DATABASE "{empty_db_name}"'))
+
+            empty_app = Flask("verify-empty-app")
+            empty_app.config["SQLALCHEMY_DATABASE_URI"] = empty_url.render_as_string(
+                hide_password=False
+            )
+            try:
+                # Register the empty app SECOND so state.app points to empty_app
+                project.db.init_app(empty_app)
+                local_audit.init_app(empty_app, project.db)
+
+                # Inside migrated app's context, verify() checks migrated DB (ok)
+                with project.app.app_context():
+                    assert local_audit.verify().ok
+                # Inside empty app's context, verify() checks empty DB (fails)
+                with empty_app.app_context():
+                    assert not local_audit.verify().ok
+
+                # Run CLI on BOTH apps without an outer app context
+                # (popping migration_project's context via a fresh context-free runner)
+                res_migrated = project.app.test_cli_runner().invoke(
+                    args=["audit", "check"]
+                )
+                assert res_migrated.exit_code == 0
+
+                # Test empty_app CLI from a thread with NO active Flask app context
+                import concurrent.futures
+
+                def invoke_cli(target_app: Flask):
+                    return target_app.test_cli_runner().invoke(args=["audit", "check"])
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                    r_mig = ex.submit(invoke_cli, project.app).result()
+                    r_emp = ex.submit(invoke_cli, empty_app).result()
+                assert r_mig.exit_code == 0
+                assert r_emp.exit_code == 1
+            finally:
+                with empty_app.app_context():
+                    project.db.engine.dispose()
+                with admin_engine.connect() as conn:
+                    conn.execute(
+                        sa.text(
+                            f'DROP DATABASE IF EXISTS "{empty_db_name}" WITH (FORCE)'
+                        )
+                    )
+                admin_engine.dispose()
 
     def test_detects_orphaned_triggers_and_respects_check_orphans_flag(self, tmp_path):
         local_audit = PostgreSQLAudit(schema_name=audit.schema_name)

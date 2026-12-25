@@ -15,6 +15,7 @@ from tests.app import (
     Article,
     CompositeKeyArticle,
     JtiChild,
+    JtiParent,
     RenamedPkChild,
     User,
     audit,
@@ -193,6 +194,9 @@ class TestFetchActivityPkLookup:
 
         with pytest.raises(ValueError, match="primary key"):
             audit.fetch_activity(CompositeKeyArticle, pk={"a": 1})
+        # Descendant JTI column name must not be accepted on the parent class
+        with pytest.raises(ValueError, match="primary key"):
+            audit.fetch_activity(JtiParent, pk={"child_id": 1})
 
 
 class TestFetchActivityFilters:

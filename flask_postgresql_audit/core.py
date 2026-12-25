@@ -4161,11 +4161,13 @@ class PostgreSQLAudit:
                 for prop in mapper.column_attrs:
                     for col in prop.columns:
                         prop_by_col[col] = prop.key
+                mapper_tables = set(mapper.tables)
                 values: list[t.Any] = []
                 matched_keys: set[str] = set()
                 for col in pk_cols:
-                    # Include equivalent PK columns across joined-table inheritance
-                    # (e.g. RenamedPkChild.child_id equivalent to JtiParent.id).
+                    # Include equivalent PK columns on tables belonging to this
+                    # mapper (e.g. RenamedPkChild.child_id -> JtiParent.id),
+                    # excluding descendant tables not mapped by this class.
                     equiv_cols: list[sa.ColumnElement[t.Any]] = [col]
                     seen_cols: set[sa.ColumnElement[t.Any]] = {col}
                     idx = 0
@@ -4178,6 +4180,8 @@ class PostgreSQLAudit:
                                 equiv_cols.append(eq)
                     candidate_keys: list[str] = []
                     for c in equiv_cols:
+                        if getattr(c, "table", None) not in mapper_tables:
+                            continue
                         pk_prop = prop_by_col.get(c)
                         if pk_prop is not None and pk_prop not in candidate_keys:
                             candidate_keys.append(pk_prop)
