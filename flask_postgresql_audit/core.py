@@ -3243,12 +3243,15 @@ class PostgreSQLAudit:
             client_addr = ctx.client_addr
             # When overriding only client_addr while an actor is logged in, record
             # the outer client_addr so a subsequent logout restores it instead of
-            # keeping the block's override.
-            outer_client_addr = (
-                self.get_client_addr()
-                if ctx.actor_id is _UNSET and normalized_actor is not None
-                else None
-            )
+            # keeping the block's override. Ignore getter failures here so an
+            # explicit override still works outside a request.
+            if ctx.actor_id is _UNSET and normalized_actor is not None:
+                try:
+                    outer_client_addr = self.get_client_addr()
+                except Exception:  # noqa: BLE001
+                    outer_client_addr = None
+            else:
+                outer_client_addr = None
         else:
             client_addr = self.get_client_addr()
             outer_client_addr = None

@@ -617,30 +617,49 @@ def _transaction_fk_lock_sql(op: ops.MigrateOperation) -> str | None:
         if tx_schema
         else "pga_transaction"
     )
-    if create_fks:
-        ref_tables: list[str] = []
-        for fk in create_fks:
-            ref_schema = getattr(fk, "referent_schema", None)
-            ref = (
-                f"{quote_identifier(ref_schema, schema=True)}."
-                f"{quote_identifier(fk.referent_table)}"
-                if ref_schema
-                else quote_identifier(fk.referent_table)
-            )
-            if ref not in ref_tables:
-                ref_tables.append(ref)
-        targets = ", ".join([*ref_tables, tx_ref])
-        return f"DO $$ BEGIN LOCK TABLE {targets} IN ACCESS EXCLUSIVE MODE; END $$"
-    con_name = quote_sql_literal(str(drop_fks[0].constraint_name))
+    new_refs: list[str] = []
+    for fk in create_fks:
+        ref_schema = fk.kw.get("referent_schema") or getattr(
+            fk, "referent_schema", None
+        )
+        ref = (
+            f"{quote_identifier(ref_schema, schema=True)}."
+            f"{quote_identifier(fk.referent_table)}"
+            if ref_schema
+            else quote_identifier(fk.referent_table)
+        )
+        if ref not in new_refs:
+            new_refs.append(ref)
+
+    # Create-only only needs SHARE ROW EXCLUSIVE on the referenced actor table
+    # (so concurrent SELECTs/logins are not blocked during FK validation).
+    if new_refs and not drop_fks:
+        targets = ", ".join(new_refs)
+        return (
+            f"DO $$ BEGIN LOCK TABLE {targets} IN SHARE ROW EXCLUSIVE MODE; "
+            f"LOCK TABLE {tx_ref} IN ACCESS EXCLUSIVE MODE; END $$"
+        )
+
+    # Drop-only or drop+create (e.g. actor_ondelete or actor_cls change): lock
+    # new referent(s) first, then every old referent looked up via pg_constraint,
+    # then pga_transaction. Avoid "%" so offline --sql rendering never doubles it.
+    con_names = ", ".join(quote_sql_literal(str(fk.constraint_name)) for fk in drop_fks)
     tx_regclass = quote_sql_literal(tx_ref)
+    lock_new = (
+        f"LOCK TABLE {', '.join(new_refs)} IN ACCESS EXCLUSIVE MODE; "
+        if new_refs
+        else ""
+    )
     return (
         "DO $$ DECLARE _ref regclass; BEGIN "
-        "SELECT confrelid INTO _ref FROM pg_catalog.pg_constraint "
+        f"{lock_new}"
+        "FOR _ref IN "
+        "SELECT DISTINCT confrelid FROM pg_catalog.pg_constraint "
         f"WHERE conrelid = {tx_regclass}::regclass "
-        f"AND conname = {con_name} AND contype = 'f'; "
-        "IF _ref IS NOT NULL THEN "
-        "EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', _ref); "
-        "END IF; "
+        f"AND conname IN ({con_names}) AND contype = 'f' "
+        "ORDER BY confrelid LOOP "
+        "EXECUTE 'LOCK TABLE ' || _ref::text || ' IN ACCESS EXCLUSIVE MODE'; "
+        "END LOOP; "
         f"LOCK TABLE {tx_ref} IN ACCESS EXCLUSIVE MODE; END $$"
     )
 
