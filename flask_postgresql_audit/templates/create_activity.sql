@@ -45,6 +45,7 @@ BEGIN
     -- Sessions send these settings. After the transaction they are empty, not NULL.
     context.actor_id := nullif(current_setting('flask_pga.actor_id', true), '');
     context.client_addr := nullif(current_setting('flask_pga.client_addr', true), '');
+    context.extra_data := nullif(current_setting('flask_pga.extra_data', true), '')::jsonb;
     context.source := coalesce(
         nullif(current_setting('flask_pga.source', true), ''), 'trigger');
 
@@ -100,11 +101,13 @@ BEGIN
     IF newest.id IS NOT NULL THEN
         IF newest.source = 'trigger' AND context.source <> 'trigger'
             AND newest.actor_id IS NULL AND newest.client_addr IS NULL
+            AND newest.extra_data IS NULL
         THEN
             -- A session has joined a transaction with earlier direct writes.
             UPDATE ${schema_prefix}pga_transaction AS t
             SET actor_id = context.actor_id,
                 client_addr = context.client_addr,
+                extra_data = context.extra_data,
                 source = context.source
             WHERE t.ctid = cached_ctid
                 AND t.id = newest.id
@@ -117,10 +120,12 @@ BEGIN
             audit_transaction_id := newest.id;
         ELSIF (newest.source IS DISTINCT FROM 'trigger'
                 AND context.source = 'trigger'
-                AND context.actor_id IS NULL AND context.client_addr IS NULL)
+                AND context.actor_id IS NULL AND context.client_addr IS NULL
+                AND context.extra_data IS NULL)
             -- As text, because the type may have no operator in the search_path.
             OR (newest.actor_id::text IS NOT DISTINCT FROM context.actor_id::text
-                AND newest.client_addr IS NOT DISTINCT FROM context.client_addr)
+                AND newest.client_addr IS NOT DISTINCT FROM context.client_addr
+                AND newest.extra_data IS NOT DISTINCT FROM context.extra_data)
         THEN
             audit_transaction_id := newest.id;
         END IF;
@@ -201,12 +206,13 @@ BEGIN
         ),
         added AS (
             INSERT INTO ${schema_prefix}pga_transaction(
-                native_transaction_id, issued_at, actor_id, client_addr, source)
+                native_transaction_id, issued_at, actor_id, client_addr, extra_data, source)
             SELECT
                 pg_current_xact_id(),
                 statement_timestamp() AT TIME ZONE 'UTC',
                 context.actor_id,
                 context.client_addr,
+                context.extra_data,
                 context.source
             WHERE audit_transaction_id IS NULL
                 AND EXISTS (SELECT FROM activities)
@@ -257,12 +263,13 @@ BEGIN
         ),
         added AS (
             INSERT INTO ${schema_prefix}pga_transaction(
-                native_transaction_id, issued_at, actor_id, client_addr, source)
+                native_transaction_id, issued_at, actor_id, client_addr, extra_data, source)
             SELECT
                 pg_current_xact_id(),
                 statement_timestamp() AT TIME ZONE 'UTC',
                 context.actor_id,
                 context.client_addr,
+                context.extra_data,
                 context.source
             WHERE audit_transaction_id IS NULL
                 AND EXISTS (SELECT FROM activities)
@@ -313,12 +320,13 @@ BEGIN
         ),
         added AS (
             INSERT INTO ${schema_prefix}pga_transaction(
-                native_transaction_id, issued_at, actor_id, client_addr, source)
+                native_transaction_id, issued_at, actor_id, client_addr, extra_data, source)
             SELECT
                 pg_current_xact_id(),
                 statement_timestamp() AT TIME ZONE 'UTC',
                 context.actor_id,
                 context.client_addr,
+                context.extra_data,
                 context.source
             WHERE audit_transaction_id IS NULL
                 AND EXISTS (SELECT FROM activities)
@@ -342,12 +350,13 @@ BEGIN
     ELSIF TG_OP = 'TRUNCATE' THEN
         IF audit_transaction_id IS NULL THEN
             INSERT INTO ${schema_prefix}pga_transaction(
-                native_transaction_id, issued_at, actor_id, client_addr, source)
+                native_transaction_id, issued_at, actor_id, client_addr, extra_data, source)
             VALUES (
                 pg_current_xact_id(),
                 statement_timestamp() AT TIME ZONE 'UTC',
                 context.actor_id,
                 context.client_addr,
+                context.extra_data,
                 context.source
             )
             RETURNING id, ctid INTO audit_transaction_id, cached_ctid;

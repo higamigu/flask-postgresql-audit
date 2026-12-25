@@ -77,6 +77,8 @@ def transaction_model_factory(
     actor_cls: type | None = None,
     transaction_base: type[TransactionBase] = TransactionBase,
     schema_name: str | None = None,
+    actor_fk: bool = True,
+    actor_ondelete: str | None = None,
     **kwargs,
 ):
     if actor_cls:
@@ -95,11 +97,30 @@ def transaction_model_factory(
         @declared_attr
         def actor_id(cls) -> OMap[t.Any]:
             if actor_cls:
-                return mapped_column(actor_pk.type, ForeignKey(actor_pk))
+                if actor_fk:
+                    return mapped_column(
+                        actor_pk.type,
+                        ForeignKey(
+                            actor_pk,
+                            name="pga_transaction_actor_id_fkey",
+                            ondelete=actor_ondelete,
+                        ),
+                    )
+                return mapped_column(actor_pk.type)
             return mapped_column(sa.Text)
 
         if actor_cls:
-            actor = relationship(actor_cls, viewonly=True)
+
+            @declared_attr
+            def actor(cls):
+                if actor_fk:
+                    return relationship(actor_cls, viewonly=True)
+                return relationship(
+                    actor_cls,
+                    primaryjoin=lambda: cls.__table__.c.actor_id == actor_pk,
+                    foreign_keys=lambda: [cls.__table__.c.actor_id],
+                    viewonly=True,
+                )
 
         @declared_attr.directive
         @classmethod
