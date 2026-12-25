@@ -23,7 +23,7 @@ from sqlalchemy import Connection, MetaData, text
 from sqlalchemy.orm import Mapper, Session
 
 from ..types import XID8
-from ..utils import postgres_array_literal, quote_identifier
+from ..utils import postgres_array_literal, quote_identifier, quote_sql_literal
 from . import entities
 from .constraint import legacy_constraint_op
 from .docstatus import add_docstatus_enum_op, render_docstatus_enum
@@ -592,6 +592,59 @@ def _is_create_activity_entity(target: object) -> bool:
     )
 
 
+def _transaction_fk_lock_sql(op: ops.MigrateOperation) -> str | None:
+    """Lock referenced actor table(s) before pga_transaction when altering FKs.
+
+    Audited writes to the actor table lock the actor table before pga_transaction,
+    whereas ALTER TABLE pga_transaction ADD/DROP CONSTRAINT locks in the reverse
+    order and can deadlock with live writers.
+    """
+    if not isinstance(op, ops.ModifyTableOps) or op.table_name != "pga_transaction":
+        return None
+    create_fks = [sub for sub in op.ops if isinstance(sub, ops.CreateForeignKeyOp)]
+    drop_fks = [
+        sub
+        for sub in op.ops
+        if isinstance(sub, ops.DropConstraintOp)
+        and sub.constraint_type == "foreignkey"
+        and sub.constraint_name
+    ]
+    if not create_fks and not drop_fks:
+        return None
+    tx_schema = getattr(op, "schema", None)
+    tx_ref = (
+        f"{quote_identifier(tx_schema, schema=True)}.pga_transaction"
+        if tx_schema
+        else "pga_transaction"
+    )
+    if create_fks:
+        ref_tables: list[str] = []
+        for fk in create_fks:
+            ref_schema = getattr(fk, "referent_schema", None)
+            ref = (
+                f"{quote_identifier(ref_schema, schema=True)}."
+                f"{quote_identifier(fk.referent_table)}"
+                if ref_schema
+                else quote_identifier(fk.referent_table)
+            )
+            if ref not in ref_tables:
+                ref_tables.append(ref)
+        targets = ", ".join([*ref_tables, tx_ref])
+        return f"DO $$ BEGIN LOCK TABLE {targets} IN ACCESS EXCLUSIVE MODE; END $$"
+    con_name = quote_sql_literal(str(drop_fks[0].constraint_name))
+    tx_regclass = quote_sql_literal(tx_ref)
+    return (
+        "DO $$ DECLARE _ref regclass; BEGIN "
+        "SELECT confrelid INTO _ref FROM pg_catalog.pg_constraint "
+        f"WHERE conrelid = {tx_regclass}::regclass "
+        f"AND conname = {con_name} AND contype = 'f'; "
+        "IF _ref IS NOT NULL THEN "
+        "EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', _ref); "
+        "END IF; "
+        f"LOCK TABLE {tx_ref} IN ACCESS EXCLUSIVE MODE; END $$"
+    )
+
+
 def _reorder_ops(operation_list: list[ops.MigrateOperation]):
     dropping_activity = any(
         isinstance(op, ops.DropTableOp) and op.table_name == "pga_activity"
@@ -687,22 +740,25 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
             operations.remove(tx_op)
             operations.insert(act_idx, tx_op)
 
-    if delay_activity_fk:
+    if delay_activity_fk or (not creating_transaction and not dropping_transaction):
         locked: list[ops.MigrateOperation] = []
         for op in operations:
-            if _has_activity_fk_op(op):
+            lock_sql: str | None = None
+            if delay_activity_fk and _has_activity_fk_op(op):
                 schema = getattr(op, "schema", None)
                 prefix = f"{quote_identifier(schema, schema=True)}." if schema else ""
                 lock_sql = (
                     f"DO $$ BEGIN LOCK TABLE {prefix}pga_transaction, "
                     f"{prefix}pga_activity IN ACCESS EXCLUSIVE MODE; END $$"
                 )
-                if not (
-                    locked
-                    and isinstance(locked[-1], ops.ExecuteSQLOp)
-                    and locked[-1].sqltext == lock_sql
-                ):
-                    locked.append(ops.ExecuteSQLOp(lock_sql))
+            elif not creating_transaction and not dropping_transaction:
+                lock_sql = _transaction_fk_lock_sql(op)
+            if lock_sql is not None and not (
+                locked
+                and isinstance(locked[-1], ops.ExecuteSQLOp)
+                and locked[-1].sqltext == lock_sql
+            ):
+                locked.append(ops.ExecuteSQLOp(lock_sql))
             locked.append(op)
         operations = locked
 

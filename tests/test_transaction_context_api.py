@@ -324,6 +324,33 @@ class TestTransactionContextBlock:
             ("alice", "10.0.0.1", None, "session"),
         ]
 
+    @pytest.mark.parametrize("override_addr", ["9.9.9.9", None], ids=["ip", "none"])
+    def test_client_addr_override_while_logged_in_does_not_leak_after_logout(
+        self, row_id, monkeypatch, override_addr
+    ):
+        current_actor: list[str | None] = ["alice"]
+        current_addr: list[str | None] = ["10.0.0.1"]
+        monkeypatch.setattr(audit, "get_actor_id", lambda: current_actor[0])
+        monkeypatch.setattr(audit, "get_client_addr", lambda: current_addr[0])
+
+        with Session(db.engine) as session:
+            session.add(Article(id=row_id, name="v1"))
+            session.flush()
+            with audit.transaction_context(client_addr=override_addr):
+                session.get_one(Article, row_id).name = "v2"
+                session.flush()
+            # Exit block AND log out in the same transaction
+            current_actor[0] = None
+            current_addr[0] = None
+            session.get_one(Article, row_id).name = "v3"
+            session.commit()
+
+        assert tx_details(row_id) == [
+            ("alice", "10.0.0.1", None, "session"),
+            ("alice", override_addr, None, "session"),
+            ("alice", "10.0.0.1", None, "session"),
+        ]
+
     def test_thread_and_async_isolation(self):
         row_ids = [next(_row_ids) for _ in range(4)]
         engine = db.engine

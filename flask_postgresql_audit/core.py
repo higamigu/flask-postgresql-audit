@@ -3238,10 +3238,20 @@ class PostgreSQLAudit:
             actor_id = ctx.actor_id
         else:
             actor_id = self.get_actor_id()
+        normalized_actor = None if actor_id == "" else actor_id
         if ctx is not None and ctx.client_addr is not _UNSET:
             client_addr = ctx.client_addr
+            # When overriding only client_addr while an actor is logged in, record
+            # the outer client_addr so a subsequent logout restores it instead of
+            # keeping the block's override.
+            outer_client_addr = (
+                self.get_client_addr()
+                if ctx.actor_id is _UNSET and normalized_actor is not None
+                else None
+            )
         else:
             client_addr = self.get_client_addr()
+            outer_client_addr = None
 
         merged_extra: dict[str, t.Any] = {}
         if self.get_metadata is not None:
@@ -3259,8 +3269,9 @@ class PostgreSQLAudit:
 
         return {
             "client_addr": _normalize_client_addr(client_addr),
+            "outer_client_addr": _normalize_client_addr(outer_client_addr),
             # The settings of PostgreSQL cannot tell an empty text from no value.
-            "actor_id": None if actor_id == "" else actor_id,
+            "actor_id": normalized_actor,
             "extra_data": extra_json,
         }
 
@@ -3340,13 +3351,37 @@ class PostgreSQLAudit:
             )
             steps = [step1, step2]
         elif not keep_previous:
-            step1 = (
-                clear_saved.concat(set_config("actor_id", text("actor_id")))
-                .concat(set_config("client_addr", text("client_addr")))
-                .concat(set_config("source", "session"))
-                .concat(extra_setting)
-            )
-            steps = [step1]
+            if explicit_addr:
+                outer_addr_text = sa.func.coalesce(
+                    sa.cast(
+                        sa.bindparam(
+                            "outer_client_addr", type_=table.c["client_addr"].type
+                        ),
+                        sa.Text,
+                    ),
+                    "",
+                )
+                step1 = (
+                    set_config("_saved_actor_id", text("actor_id"))
+                    .concat(set_config("_saved_client_addr", outer_addr_text))
+                    .concat(set_config("_saved_source", "session"))
+                    .concat(set_config("_ctx_active", "1"))
+                )
+                step2 = (
+                    set_config("actor_id", text("actor_id"))
+                    .concat(set_config("client_addr", text("client_addr")))
+                    .concat(set_config("source", "session"))
+                    .concat(extra_setting)
+                )
+                steps = [step1, step2]
+            else:
+                step1 = (
+                    clear_saved.concat(set_config("actor_id", text("actor_id")))
+                    .concat(set_config("client_addr", text("client_addr")))
+                    .concat(set_config("source", "session"))
+                    .concat(extra_setting)
+                )
+                steps = [step1]
         elif explicit_addr:
             step1 = sa.case(
                 (guc("_ctx_active") != "1", save_outer),
