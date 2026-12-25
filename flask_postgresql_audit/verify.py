@@ -126,23 +126,42 @@ def _extract_when_clause(triggerdef: str) -> str | None:
 def _when_matches_disable_roles(
     triggerdef: str, disable_roles: tuple[str, ...] | None
 ) -> bool:
+    from .core import _stored_name
+
     when_clause = _extract_when_clause(triggerdef)
     if disable_roles is None:
-        return when_clause is not None and "CURRENT_USER" not in when_clause.upper()
+        if when_clause is None:
+            return False
+        upper = when_clause.upper()
+        return (
+            "CURRENT_USER" not in upper
+            and "GET_SETTING" in upper
+            and "flask_pga.enable_audit" in when_clause
+        )
     if not disable_roles:
         return when_clause is None
-    if when_clause is None or "CURRENT_USER" not in when_clause.upper():
+    if when_clause is None:
         return False
+    upper = when_clause.upper()
+    if (
+        "CURRENT_USER" not in upper
+        or "GET_SETTING" not in upper
+        or "flask_pga.enable_audit" not in when_clause
+    ):
+        return False
+    # Match greedily to the closing "]" of ARRAY[...] so role names containing
+    # "]" are not truncated.
     array_match = re.search(
-        r"ARRAY\s*\[(.*?)\]", when_clause, re.IGNORECASE | re.DOTALL
+        r"ARRAY\s*\[(?P<roles>.*)\]", when_clause, re.IGNORECASE | re.DOTALL
     )
     if array_match is None:
         return False
     parsed_roles = {
         m.group(1).replace("''", "'")
-        for m in _QUOTED_NAME_LITERAL_RE.finditer(array_match.group(1))
+        for m in _QUOTED_NAME_LITERAL_RE.finditer(array_match.group("roles"))
     }
-    return parsed_roles == set(disable_roles)
+    expected_roles = {_stored_name(role) for role in disable_roles}
+    return parsed_roles == expected_roles
 
 
 def _resolve_audit_schema_on_connection(
@@ -212,16 +231,30 @@ def _verify_on_connection(
         if attname is not None:
             cols[attname] = coltype
 
-    required_columns: dict[str, dict[str, str | None]] = {
-        "pga_transaction": {
+    transaction_cls = state.transaction_cls if state is not None else audit.Transaction
+    activity_cls = state.activity_cls if state is not None else audit.Activity
+    tx_expected_types: dict[str, str | None] = {
+        col.name: None for col in transaction_cls.__table__.columns
+    }
+    tx_expected_types.update(
+        {
             "native_transaction_id": "xid8",
             "source": None,
             "extra_data": "jsonb",
-        },
-        "pga_activity": {
+        }
+    )
+    act_expected_types: dict[str, str | None] = {
+        col.name: None for col in activity_cls.__table__.columns
+    }
+    act_expected_types.update(
+        {
             "native_transaction_id": "xid8",
             "row_key": "jsonb",
-        },
+        }
+    )
+    required_columns: dict[str, dict[str, str | None]] = {
+        "pga_transaction": tx_expected_types,
+        "pga_activity": act_expected_types,
     }
     for tbl_name, expected_cols in required_columns.items():
         target_tbl = f"{audit_schema}.{tbl_name}"
@@ -382,7 +415,12 @@ def _verify_on_connection(
                     )
                 )
                 continue
-            if row.enabled == "D":
+            if row.enabled in ("D", "R"):
+                reason = (
+                    "disabled (tgenabled = 'D')"
+                    if row.enabled == "D"
+                    else "enabled for replica sessions only (tgenabled = 'R')"
+                )
                 issues.append(
                     VerificationIssue(
                         category="trigger",
@@ -390,7 +428,7 @@ def _verify_on_connection(
                         target=target_trig,
                         message=(
                             f"Audit trigger {trig_name!r} on {tbl_schema}.{tbl_name} "
-                            "is disabled (tgenabled = 'D')."
+                            f"is {reason} and will not fire in normal sessions."
                         ),
                     )
                 )
@@ -480,13 +518,15 @@ def _verify_on_connection(
 
 def verify_audit(
     audit: PostgreSQLAudit,
-    connection: sa.Connection | sa.Engine | orm.Session | None = None,
+    connection: (
+        sa.Connection | sa.Engine | orm.Session | orm.scoped_session[t.Any] | None
+    ) = None,
     *,
     check_orphans: bool = True,
     db: SQLAlchemy | None = None,
 ) -> VerificationReport:
     """Inspect PostgreSQL catalogs and report missing, disabled, stale, or orphaned audit objects."""
-    from .core import ImproperlyConfigured, _database_states
+    from .core import ImproperlyConfigured, _database_states, _resolve_session
 
     if db is not None:
         state = _database_states.get(db)
@@ -504,7 +544,13 @@ def verify_audit(
                 "PostgreSQLAudit is not initialized with a SQLAlchemy database; "
                 "pass a connection or call init_app() first."
             )
-        with target_db.engine.connect() as conn:
+        target_app = state.app if state is not None else audit._app
+        if target_app is not None:
+            with target_app.app_context():
+                engine = target_db.engine
+        else:
+            engine = target_db.engine
+        with engine.connect() as conn:
             return _verify_on_connection(
                 audit, conn, state=state, check_orphans=check_orphans
             )
@@ -518,20 +564,32 @@ def verify_audit(
             return _verify_on_connection(
                 audit, conn, state=state, check_orphans=check_orphans
             )
-    if isinstance(connection, orm.Session):
+    if isinstance(connection, (orm.Session, orm.scoped_session)):
+        resolved_session = _resolve_session(connection)
         return _verify_on_connection(
-            audit, connection.connection(), state=state, check_orphans=check_orphans
+            audit,
+            resolved_session.connection(),
+            state=state,
+            check_orphans=check_orphans,
         )
     raise TypeError(
-        "verify() expects a SQLAlchemy Connection, Engine, Session, or None; "
+        "verify() expects a SQLAlchemy Connection, Engine, Session, scoped_session, or None; "
         f"got {type(connection).__name__}"
     )
+
+
+class _AuditCLIGroup(click.Group):
+    """Click group marker for the package's built-in ``flask audit`` commands."""
 
 
 def create_audit_cli() -> click.Group:
     """Create the ``flask audit`` Click command group."""
 
-    @click.group("audit", help="Inspect and verify PostgreSQL audit setup.")
+    @click.group(
+        "audit",
+        cls=_AuditCLIGroup,
+        help="Inspect and verify PostgreSQL audit setup.",
+    )
     def audit_cli() -> None:
         pass
 

@@ -4058,14 +4058,26 @@ class PostgreSQLAudit:
             state.listeners_attached = True
 
         app.extensions["postgresql-audit"] = self
-        if "audit" not in app.cli.commands:
+        existing_cli = app.cli.commands.get("audit")
+        if existing_cli is None:
             from .verify import create_audit_cli
 
             app.cli.add_command(create_audit_cli())
+        else:
+            from .verify import _AuditCLIGroup
+
+            if not isinstance(existing_cli, _AuditCLIGroup):
+                logger.warning(
+                    "Flask app %r already defines a CLI command named 'audit'; "
+                    "skipping registration of 'flask audit check'.",
+                    app.name,
+                )
 
     def verify(
         self,
-        connection: sa.Connection | sa.Engine | orm.Session | None = None,
+        connection: (
+            sa.Connection | sa.Engine | orm.Session | orm.scoped_session[t.Any] | None
+        ) = None,
         *,
         check_orphans: bool = True,
         db: SQLAlchemy | None = None,
@@ -4123,13 +4135,19 @@ class PostgreSQLAudit:
                 ):
                     pass  # Handled by mapping branch below.
                 else:
-                    if isinstance(raw_pk, tuple):
+                    if isinstance(raw_pk, tuple) or (
+                        isinstance(raw_pk, list)
+                        and not isinstance(
+                            pk_cols[0].type,
+                            (postgresql.ARRAY, sa.ARRAY, sa.JSON, JSONB),
+                        )
+                    ):
                         if len(raw_pk) != 1:
                             raise ValueError(
                                 f"{cls.__name__} expects 1 primary key value, "
                                 f"got {len(raw_pk)}"
                             )
-                        identity = raw_pk
+                        identity = tuple(raw_pk)
                     else:
                         identity = (raw_pk,)
                     if identity[0] is None:
@@ -4146,20 +4164,38 @@ class PostgreSQLAudit:
                 values: list[t.Any] = []
                 matched_keys: set[str] = set()
                 for col in pk_cols:
-                    prop_key = prop_by_col.get(col)
-                    if prop_key is not None and prop_key in raw_pk:
-                        values.append(raw_pk[prop_key])
-                        matched_keys.add(prop_key)
-                    elif col.name in raw_pk:
-                        values.append(raw_pk[col.name])
-                        matched_keys.add(col.name)
+                    # Include equivalent PK columns across joined-table inheritance
+                    # (e.g. RenamedPkChild.child_id equivalent to JtiParent.id).
+                    equiv_cols: list[sa.ColumnElement[t.Any]] = [col]
+                    seen_cols: set[sa.ColumnElement[t.Any]] = {col}
+                    idx = 0
+                    while idx < len(equiv_cols):
+                        cur = equiv_cols[idx]
+                        idx += 1
+                        for eq in mapper._equivalent_columns.get(cur, ()):
+                            if eq not in seen_cols:
+                                seen_cols.add(eq)
+                                equiv_cols.append(eq)
+                    candidate_keys: list[str] = []
+                    for c in equiv_cols:
+                        pk_prop = prop_by_col.get(c)
+                        if pk_prop is not None and pk_prop not in candidate_keys:
+                            candidate_keys.append(pk_prop)
+                        c_name = getattr(c, "name", None)
+                        if isinstance(c_name, str) and c_name not in candidate_keys:
+                            candidate_keys.append(c_name)
+                    found_key = next((k for k in candidate_keys if k in raw_pk), None)
+                    if found_key is not None:
+                        values.append(raw_pk[found_key])
+                        matched_keys.add(found_key)
                     else:
                         expected = ", ".join(
                             prop_by_col.get(c, c.name) for c in pk_cols
                         )
                         raise ValueError(
                             f"{cls.__name__} primary key mapping is missing key "
-                            f"{(prop_key or col.name)!r}; expected keys: {expected}"
+                            f"{(prop_by_col.get(col) or col.name)!r}; "
+                            f"expected keys: {expected}"
                         )
                 extra_keys = set(raw_pk.keys()) - matched_keys
                 if extra_keys:
@@ -4198,7 +4234,8 @@ class PostgreSQLAudit:
             poly_on = mapper.polymorphic_on
             if not isinstance(poly_on, sa.Column) or poly_on.table is not table:
                 return None
-            excluded = _validate_audit_args(cls, mapper, check_columns=False)
+            owner = _table_owners(mapper).get(table, cls)
+            excluded = _excluded_columns(owner, cls)
             if poly_on.name in excluded:
                 return None
             identities = [
@@ -4219,6 +4256,7 @@ class PostgreSQLAudit:
             return sa.or_(
                 activity_cls.changed_data[col_name].in_(encoded),
                 activity_cls.old_data[col_name].in_(encoded),
+                activity_cls.verb == "truncate",
             )
 
         def _to_naive_utc(value: datetime, name: str) -> datetime:
@@ -4266,7 +4304,17 @@ class PostgreSQLAudit:
                     stmt = stmt.filter(activity_cls.verb.in_(normalized_verbs))
 
             if actor_id is not None:
-                stmt = stmt.filter(transaction_cls.actor_id == actor_id)
+                actor_col = transaction_cls.__table__.c.actor_id
+                actor_type = actor_col.type
+                actor_val = (
+                    str(actor_id)
+                    if isinstance(actor_type, sa.String)
+                    and not isinstance(actor_id, str)
+                    else actor_id
+                )
+                stmt = stmt.filter(
+                    transaction_cls.actor_id == sa.literal(actor_val, type_=actor_type)
+                )
 
             if transaction_id is not None:
                 if isinstance(transaction_id, bool):
