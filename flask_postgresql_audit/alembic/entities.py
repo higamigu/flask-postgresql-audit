@@ -5,7 +5,12 @@ from alembic_utils.pg_function import PGFunction
 from alembic_utils.pg_trigger import PGTrigger
 
 from ..utils import parse_template, quote_sql_literal
-from .trigger import QuotedPGTrigger, quoted_table_name, requires_quoted_trigger
+from .trigger import (
+    QuotedPGTrigger,
+    _has_colon_argument,
+    quoted_table_name,
+    requires_quoted_trigger,
+)
 
 AUDIT_ENTITY_MARKER = "_pg_audit_entity"
 
@@ -96,15 +101,17 @@ def audit_row_to_jsonb_factory(**context):
 
 def _trigger_entity(signature: str, **context):
     schema, table = context["table_schema"], context["table_name"]
-    trigger_class = PGTrigger
-    if requires_quoted_trigger(schema, table):
-        trigger_class = QuotedPGTrigger
+    quote_table = requires_quoted_trigger(schema, table)
+    if quote_table:
         context["table_name"] = quoted_table_name(schema, table)
     context.setdefault(
         "trigger_when",
         f"WHEN ({context['schema_prefix']}get_setting('flask_pga.enable_audit', 'true')::bool)\n",
     )
     sql = parse_template(f"{signature}.sql", **context)
+    trigger_class = PGTrigger
+    if quote_table or _has_colon_argument(sql["definition"]):
+        trigger_class = QuotedPGTrigger
     return _audit_entity(
         trigger_class(
             schema=schema,

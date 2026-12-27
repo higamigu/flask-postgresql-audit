@@ -12,6 +12,7 @@ import sqlalchemy as sa
 from flask import current_app, has_app_context
 from flask.cli import with_appcontext
 from sqlalchemy import orm
+from sqlalchemy.exc import SQLAlchemyError
 
 from .alembic.entities import AUDIT_FUNCTION_SIGNATURES
 from .alembic.trigger import AUDIT_TRIGGER_NAMES
@@ -114,6 +115,22 @@ def _decode_trigger_args(tgargs: bytes | memoryview | None, tgnargs: int) -> lis
 def _expected_exclude_arg(exclude: t.Sequence[str]) -> str:
     literal = postgres_array_literal(exclude)
     return literal[1:-1].replace("''", "'")
+
+
+def _trigger_exclude_matches(
+    connection: sa.Connection, actual_arg: str, expected_exclude: t.Sequence[str]
+) -> bool:
+    if actual_arg == _expected_exclude_arg(expected_exclude):
+        return True
+    try:
+        with connection.begin_nested():
+            actual_exclude = connection.scalar(
+                sa.text("SELECT CAST(:argument AS text[])"),
+                {"argument": actual_arg},
+            )
+    except SQLAlchemyError:
+        return False
+    return actual_exclude == list(expected_exclude)
 
 
 def _extract_when_clause(triggerdef: str) -> str | None:
@@ -449,7 +466,7 @@ def _verify_on_connection(
             if trig_name != "audit_trigger_truncate":
                 args = _decode_trigger_args(row.tgargs, row.tgnargs)
                 actual_arg = args[0] if args else ""
-                if actual_arg != expected_arg:
+                if not _trigger_exclude_matches(connection, actual_arg, exclude):
                     issues.append(
                         VerificationIssue(
                             category="trigger",
