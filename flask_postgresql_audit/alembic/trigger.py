@@ -1,9 +1,8 @@
-"""Audit triggers on tables whose names must be quoted.
+"""Audit triggers that need quoted identifiers or colon-safe SQL rendering.
 
-``alembic_utils`` renders the table of a ``PGTrigger`` without quotes, so its DDL
-fails for names such as ``Tenant.article`` or ``public.MixedCase``. Generated
-migrations import ``QuotedPGTrigger`` for those tables only; every other table keeps
-using ``PGTrigger``.
+``alembic_utils`` renders table names without quotes and repeatedly escapes colons
+when it reconstructs trigger definitions. Generated migrations use ``QuotedPGTrigger``
+for either case; ordinary triggers keep using ``PGTrigger``.
 """
 
 import re
@@ -27,6 +26,10 @@ AUDIT_TRIGGER_NAMES = (
 _PLAIN_IDENTIFIER = re.compile(r"[a-z_][a-z0-9_$]*")
 _NAME = r'"(?:[^"]|"")+"|[^\s".]+'
 _TRIGGER_TABLE = re.compile(rf"\sON\s+(?P<schema>{_NAME})\.(?P<table>{_NAME})")
+_CREATE_ACTIVITY_ARGUMENT = re.compile(
+    r"\bcreate_activity\s*\(\s*'(?P<argument>(?:''|[^'])*)'",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def requires_quoted_trigger(schema: str, table: str) -> bool:
@@ -43,10 +46,15 @@ def quoted_table_name(schema: str, table: str) -> str:
     return ".".join('"' + name.replace('"', '""') + '"' for name in (schema, table))
 
 
+def _has_colon_argument(definition: str) -> bool:
+    match = _CREATE_ACTIVITY_ARGUMENT.search(definition)
+    return match is not None and ":" in match["argument"]
+
+
 # ReplaceableEntity is listed as a base because alembic_utils only discovers its
 # direct subclasses outside its own package.
 class QuotedPGTrigger(PGTrigger, ReplaceableEntity):
-    """An audit trigger whose ``definition`` contains the quoted table name."""
+    """An audit trigger with quoted identifiers or a colon-bearing argument."""
 
     @property
     def identity(self) -> str:
@@ -62,8 +70,16 @@ class QuotedPGTrigger(PGTrigger, ReplaceableEntity):
         return quoted_table_name(self.schema, table).replace(":", r"\:")
 
     def to_sql_statement_create(self):
-        # PGTrigger escapes colons each time a definition is loaded, also when a
-        # migration contains one that is already escaped.
+        # PGTrigger already qualifies ordinary table names. Keep that rendering
+        # for colon-bearing arguments, then normalize its SQLAlchemy escapes.
+        table = self.on_entity.removeprefix(f"{self.schema}.")
+        if not requires_quoted_trigger(self.schema, table):
+            statement = super().to_sql_statement_create()
+            definition = re.sub(r"\\+:", ":", statement.text).replace(":", r"\:")
+            return text(definition)
+
+        # Quoted identifiers cannot safely pass through PGTrigger's parser.
+        # Normalize colons even when the definition was already escaped.
         definition = re.sub(r"\\+:", ":", self.definition).replace(":", r"\:")
         return text(f'CREATE TRIGGER "{self.signature}" {definition}')
 
@@ -81,7 +97,7 @@ class QuotedPGTrigger(PGTrigger, ReplaceableEntity):
 
     @classmethod
     def from_database(cls, sess: Session, schema: str) -> "list[QuotedPGTrigger]":
-        """Return this package's triggers on tables that need quoting."""
+        """Return package triggers that need custom rendering."""
         rows = sess.execute(
             text(
                 """
@@ -108,6 +124,7 @@ class QuotedPGTrigger(PGTrigger, ReplaceableEntity):
             )
             for table_schema, table, name, sql in rows
             if requires_quoted_trigger(table_schema, table)
+            or _has_colon_argument(sql.partition(f"TRIGGER {name} ")[2])
         ]
 
 

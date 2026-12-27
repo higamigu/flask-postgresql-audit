@@ -3,6 +3,7 @@
 import re
 import threading
 import time
+from typing import ClassVar
 
 import pytest
 import sqlalchemy as sa
@@ -124,6 +125,31 @@ class TestQuotedTableTriggers:
         triggers = [e for e in app_audit.pg_audit_entities if isinstance(e, PGTrigger)]
         assert triggers
         assert {type(trigger) for trigger in triggers} == {PGTrigger}
+
+    def test_excluded_column_names_with_colons_roundtrip(self, tmp_path):
+        with migration_project(tmp_path / "migrations") as project:
+
+            class ColonExcluded(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "colon_excluded"
+                __audit_args__: ClassVar[dict[str, list[str]]] = {
+                    "exclude": ["secret:field"]
+                }
+                id: Mapped[int] = mapped_column(primary_key=True)
+                name: Mapped[str]
+                secret: Mapped[str | None] = mapped_column("secret:field")
+
+            project.init_audit()
+            source = project.revision("1")
+            assert "QuotedPGTrigger" in source
+            project.upgrade()
+            project.check()
+            assert project.audit.verify().ok
+
+            session = project.db.session
+            session.add(ColonExcluded(id=1, name="visible", secret="hidden"))
+            session.commit()
+            row = session.execute(project.audit.fetch_activity(ColonExcluded)).one()
+            assert row.changed_data == {"id": 1, "name": "visible"}
 
     def test_other_triggers_in_quoted_schemas_are_left_alone(self, tmp_path):
         with migration_project(tmp_path / "migrations") as project:
