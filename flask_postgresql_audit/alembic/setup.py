@@ -20,7 +20,9 @@ from alembic_utils.replaceable_entity import (
 )
 from alembic_utils.reversible_op import CreateOp, DropOp, ReplaceOp, RevertOp
 from sqlalchemy import Connection, MetaData, text
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Mapper, Session
+from sqlalchemy.schema import AddConstraint
 
 from ..types import XID8
 from ..utils import postgres_array_literal, quote_identifier, quote_sql_literal
@@ -592,8 +594,10 @@ def _is_create_activity_entity(target: object) -> bool:
     )
 
 
-def _transaction_fk_lock_sql(op: ops.MigrateOperation) -> str | None:
-    """Lock referenced actor table(s) before pga_transaction when altering FKs.
+def _transaction_fk_lock(op: ops.MigrateOperation) -> tuple[str, str] | None:
+    """Return declarations and statements that lock the tables for a DO block.
+
+    Lock referenced actor table(s) before pga_transaction when altering FKs.
 
     Audited writes to the actor table lock the actor table before pga_transaction,
     whereas ALTER TABLE pga_transaction ADD/DROP CONSTRAINT locks in the reverse
@@ -635,9 +639,9 @@ def _transaction_fk_lock_sql(op: ops.MigrateOperation) -> str | None:
     # (so concurrent SELECTs/logins are not blocked during FK validation).
     if new_refs and not drop_fks:
         targets = ", ".join(new_refs)
-        return (
-            f"DO $$ BEGIN LOCK TABLE {targets} IN SHARE ROW EXCLUSIVE MODE; "
-            f"LOCK TABLE {tx_ref} IN ACCESS EXCLUSIVE MODE; END $$"
+        return "", (
+            f"LOCK TABLE {targets} IN SHARE ROW EXCLUSIVE MODE; "
+            f"LOCK TABLE {tx_ref} IN ACCESS EXCLUSIVE MODE; "
         )
 
     # Drop-only or drop+create (e.g. actor_ondelete or actor_cls change): lock
@@ -650,8 +654,7 @@ def _transaction_fk_lock_sql(op: ops.MigrateOperation) -> str | None:
         if new_refs
         else ""
     )
-    return (
-        "DO $$ DECLARE _ref regclass; BEGIN "
+    return "DECLARE _ref regclass; ", (
         f"{lock_new}"
         "FOR _ref IN "
         "SELECT DISTINCT confrelid FROM pg_catalog.pg_constraint "
@@ -660,8 +663,60 @@ def _transaction_fk_lock_sql(op: ops.MigrateOperation) -> str | None:
         "ORDER BY confrelid LOOP "
         "EXECUTE 'LOCK TABLE ' || _ref::text || ' IN ACCESS EXCLUSIVE MODE'; "
         "END LOOP; "
-        f"LOCK TABLE {tx_ref} IN ACCESS EXCLUSIVE MODE; END $$"
+        f"LOCK TABLE {tx_ref} IN ACCESS EXCLUSIVE MODE; "
     )
+
+
+def _is_foreign_key_drop(op: ops.MigrateOperation) -> bool:
+    return isinstance(op, ops.DropConstraintOp) and op.constraint_type == "foreignkey"
+
+
+def _change_foreign_keys(
+    op: ops.ModifyTableOps, lock: tuple[str, str]
+) -> list[ops.MigrateOperation]:
+    """Lock the tables in the same statement that changes a foreign key.
+
+    On a connection in ``AUTOCOMMIT`` mode, a lock ends with the statement that takes it,
+    and ALTER TABLE locks the tables in the other order than live writers.
+    """
+    declare, lock_sql = lock
+
+    def statement(*alter_table: str) -> ops.ExecuteSQLOp:
+        body = "".join(f"{sql}; " for sql in alter_table)
+        sql = f"DO $$ {declare}BEGIN {lock_sql}{body}END $$"
+        # Alembic executes this as text(), where a name after a colon is a parameter.
+        return ops.ExecuteSQLOp(re.sub(r"(?<!:):(?!:)", r"\:", sql))
+
+    drops = [sub for sub in op.ops if _is_foreign_key_drop(sub)]
+    creates = [sub for sub in op.ops if isinstance(sub, ops.CreateForeignKeyOp)]
+    others = [sub for sub in op.ops if sub not in drops and sub not in creates]
+    if any(t.cast(ops.DropConstraintOp, sub).constraint_name is None for sub in drops):
+        return [statement(), op]
+    table = quote_identifier(op.table_name)
+    if op.schema:
+        table = f"{quote_identifier(op.schema, schema=True)}.{table}"
+    drop_sql = [
+        f"ALTER TABLE {table} DROP CONSTRAINT "
+        + quote_identifier(str(t.cast(ops.DropConstraintOp, sub).constraint_name))
+        for sub in drops
+    ]
+    create_sql = [
+        str(AddConstraint(sub.to_constraint()).compile(dialect=_ddl_dialect)).strip()
+        for sub in creates
+    ]
+    if not others:
+        return [statement(*drop_sql, *create_sql)]
+    changes: list[ops.MigrateOperation] = [
+        statement(*drop_sql),
+        ops.ModifyTableOps(op.table_name, ops=others, schema=op.schema),
+    ]
+    if create_sql:
+        changes.append(statement(*create_sql))
+    return changes
+
+
+# Only the driver doubles percent signs.
+_ddl_dialect = postgresql.dialect(paramstyle="named")
 
 
 def _reorder_ops(operation_list: list[ops.MigrateOperation]):
@@ -762,23 +817,23 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
     if delay_activity_fk or (not creating_transaction and not dropping_transaction):
         locked: list[ops.MigrateOperation] = []
         for op in operations:
-            lock_sql: str | None = None
+            lock: tuple[str, str] | None = None
             if delay_activity_fk and _has_activity_fk_op(op):
                 schema = getattr(op, "schema", None)
                 prefix = f"{quote_identifier(schema, schema=True)}." if schema else ""
-                lock_sql = (
-                    f"DO $$ BEGIN LOCK TABLE {prefix}pga_transaction, "
-                    f"{prefix}pga_activity IN ACCESS EXCLUSIVE MODE; END $$"
+                lock = (
+                    "",
+                    (
+                        f"LOCK TABLE {prefix}pga_transaction, "
+                        f"{prefix}pga_activity IN ACCESS EXCLUSIVE MODE; "
+                    ),
                 )
             elif not creating_transaction and not dropping_transaction:
-                lock_sql = _transaction_fk_lock_sql(op)
-            if lock_sql is not None and not (
-                locked
-                and isinstance(locked[-1], ops.ExecuteSQLOp)
-                and locked[-1].sqltext == lock_sql
-            ):
-                locked.append(ops.ExecuteSQLOp(lock_sql))
-            locked.append(op)
+                lock = _transaction_fk_lock(op)
+            if lock is None:
+                locked.append(op)
+            else:
+                locked += _change_foreign_keys(t.cast(ops.ModifyTableOps, op), lock)
         operations = locked
 
     return operations
