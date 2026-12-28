@@ -1387,7 +1387,8 @@ db.Model.registry.map_imperatively(Invoice, invoice)
 To audit such a class with the `Audit` mixin, map it before `audit.init_app()`.
 Otherwise, its changes are not recorded. A declarative model with `__table__` can use
 `DocumentStaging` if the table already has all staging columns except `revision_*`, and
-the model maps them by the names that `DocumentStaging` uses.
+the model maps them by the names that `DocumentStaging` uses. The definitions of the
+table apply, so give its `docstatus` column a default of `Docstatus.DRAFT`.
 
 The listener does not use the `actor_id_getter` given to `PostgreSQLAudit`. It
 defaults to `flask_login.current_user.id`; for anything else, pass the getter here
