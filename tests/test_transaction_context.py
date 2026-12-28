@@ -16,6 +16,7 @@ from sqlalchemy.exc import (
     DBAPIError,
     IntegrityError,
     InternalError,
+    OperationalError,
     ProgrammingError,
 )
 from sqlalchemy.ext.horizontal_shard import ShardedSession
@@ -706,6 +707,17 @@ class TestWritesWithAnActor:
         assert audit.pg_audit_enabled
         assert "division by zero" in caplog.text
 
+    def test_block_that_begins_on_a_lost_connection(self):
+        """The application may connect again after this error."""
+        with Session(db.engine) as session:
+            pid = session.scalar(sa.select(sa.func.pg_backend_pid()))
+            with db.engine.connect() as admin:
+                admin.execute(sa.select(sa.func.pg_terminate_backend(pid)))
+            with pytest.raises(OperationalError), audit.disable(session):
+                pytest.fail("the connection is lost")
+            session.invalidate()
+        assert audit.pg_audit_enabled
+
     def test_block_that_ends_in_a_failed_transaction(self):
         """The caller knows about this error already."""
         with (
@@ -1249,6 +1261,9 @@ class TestStreamedResults:
         ("SELECT CAST(a AS timestamp(3)) FROM b", False),
         ("SELECT a AS b, f(1)", True),
         ("SELECT a.alias f(1)", True),
+        ("SELECT -- the same as\n f(1)", True),
+        ("SELECT -- the same as\r f(1)", True),
+        ("SELECT -- see pg_catalog.\n sign(1)", True),
         ("SET LOCAL x = 1; SELECT f(1)", True),
         ("SELECT a.b FROM a WHERE a.b IN (1) AND (a.c = 1 OR (a.d))", False),
         ("SELECT count(*), max(a), now() FROM a", False),
@@ -1305,6 +1320,18 @@ def test_statements_that_may_write(sql, expected):
         ("DO $$ BEGIN PERFORM 1; COMMIT; END $$", True),
         ("DO $$ BEGIN PERFORM 1; /* a /* b */ c */ COMMIT; END $$", True),
         ("DO 'BEGIN PERFORM 1; -- a\nCOMMIT; END'", True),
+        ("DO 'BEGIN PERFORM ''--''; RESET ALL; END'", True),
+        ("DO 'BEGIN PERFORM ''/*''; COMMIT; END'", True),
+        ("DO 'BEGIN PERFORM ''--''; /* a */ COMMIT; END'", True),
+        (r"DO E'BEGIN PERFORM \'--\'; /* a */ COMMIT; END'", True),
+        (r"DO E'BEGIN PERFORM 1; -- a\nCOMMIT; END'", True),
+        (r"DO E'BEGIN PERFORM \x27--\x27; COMMIT; END'", True),
+        (r"DO E'BEGIN PERFORM \'\'; -- a\n COMMIT /* a */; xEND'", True),
+        (r"DO E'BEGIN PERFORM \x27/*\47; /**/ COMMIT /**/; xEND'", True),
+        (r"DO E'BEGIN PERFORM \u0027/*\U00000027; /**/ COMMIT /**/; xEND'", True),
+        (r"DO E'BEGIN PERFORM 1; /**/\tCOMMIT /**/; xEND'", True),
+        (r"DO E'BEGIN PERFORM 1;\n\tCOMMIT; xEND'", True),
+        (r"SELECT E'\UFFFFFFFF -- a'", False),
         ("SELECT 1", False),
         ("SELECT 1 /* ; COMMIT */", False),
         ("SELECT 1 /* a /* b */ ; COMMIT */", False),

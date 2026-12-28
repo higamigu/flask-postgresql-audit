@@ -4,6 +4,7 @@ import ipaddress
 import json
 import logging
 import re
+import sys
 import threading
 import typing as t
 from collections.abc import Mapping
@@ -112,6 +113,12 @@ _SQL_QUOTED = re.compile(
 )
 _SQL_COMMENT_MARK = re.compile(r"/\*|\*/")
 _SQL_LITERAL_START = re.compile(r"[eE]?'|\$[^$]*+\$")
+_SQL_ESCAPE = re.compile(
+    r"\\(?:[xuU](?P<hex>(?<=x)[\da-fA-F]{1,2}|(?<=u)[\da-fA-F]{4}|(?<=U)[\da-fA-F]{8})"
+    r"|(?P<octal>[0-7]{1,3})|(?P<char>.))|''",
+    re.DOTALL,
+)
+_SQL_CONTROL_ESCAPES = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 _DML_KEYWORDS = frozenset(
     {"insert", "update", "delete", "merge", "truncate", "copy", "call", "do"}
 )
@@ -121,9 +128,10 @@ _DML_KEYWORDS = frozenset(
 _WRITE_KEYWORD = re.compile(
     r"\b(?:insert|update|delete|merge|truncate|copy|call|do|execute)\b", re.IGNORECASE
 )
-# A name after AS is a type, or an alias with a list of columns.
+# A name after AS is a type, or an alias with a list of columns. The prefix must be on the
+# same line, because the line before may be a comment that ends with this word.
 _FUNCTION_CALL = re.compile(
-    r"(?:(?P<catalog>\bpg_catalog\s*\.\s*)|(?P<schema>\.)\s*|(?P<alias>\bas\s+))?"
+    r"(?:(?P<catalog>\bpg_catalog[ \t]*\.[ \t]*)|(?P<schema>\.)\s*|(?P<alias>\bas[ \t]+))?"
     r'(?P<name>(?<![\w$])[\w$]++|")\s*\(',
     re.IGNORECASE,
 )
@@ -858,24 +866,45 @@ def _strip_sql_literals_and_comments(sql: str) -> str:
     return "".join(_SQL_PLACEHOLDERS.get(kind, text) for kind, text in _split_sql(sql))
 
 
-def _strip_sql_comments(sql: str, *, in_literals: bool = True) -> str:
-    """Remove comments, also from literals, because one can be the body of a DO block."""
-    parts: list[str] = []
-    for kind, text in _split_sql(sql):
-        if kind == "comment":
-            text = " "
-        elif kind == "literal" and in_literals:
-            start = t.cast(re.Match[str], _SQL_LITERAL_START.match(text)).end()
-            text = text[:start] + _strip_sql_comments(text[start:], in_literals=False)
-        parts.append(text)
-    return "".join(parts)
+def _unescape_sql(match: re.Match[str]) -> str:
+    if match[0] == "''":
+        return "'"
+    if (char := match["char"]) is not None:
+        return _SQL_CONTROL_ESCAPES.get(char, char)
+    if (octal := match["octal"]) is not None:
+        return chr(int(octal, 8))
+    # PostgreSQL rejects a larger number.
+    return chr(min(int(match["hex"], 16), sys.maxunicode))
+
+
+def _literal_value(literal: str) -> str:
+    start = t.cast(re.Match[str], _SQL_LITERAL_START.match(literal))[0]
+    value = literal[len(start) :].removesuffix(start.lstrip("eE"))
+    if start.startswith("$"):
+        return value
+    if start == "'":
+        return value.replace("''", "'")
+    return _SQL_ESCAPE.sub(_unescape_sql, value)
+
+
+def _strip_sql_comments(sql: str) -> str:
+    return "".join(" " if kind == "comment" else text for kind, text in _split_sql(sql))
 
 
 def _ends_settings(sql: str) -> bool:
     """Return whether a statement may undo the settings that were sent before it."""
-    if "/*" in sql or "--" in sql:
-        sql = _strip_sql_comments(sql)
-    return _ENDS_SETTINGS.search(sql) is not None
+    if not any(mark in sql for mark in ("/*", "--", "\\")):
+        return _ENDS_SETTINGS.search(sql) is not None
+    # A literal can be the body of a DO block, which may have comments of its own.
+    literals = (
+        f"DO {_literal_value(text)}"
+        for kind, text in _split_sql(sql)
+        if kind == "literal"
+    )
+    return any(
+        _ENDS_SETTINGS.search(_strip_sql_comments(text)) is not None
+        for text in (sql, *literals)
+    )
 
 
 def _skip_sql_parens(tokens: list[str], index: int) -> int:
@@ -2703,10 +2732,12 @@ class PostgreSQLAudit:
         for connection in connections:
             try:
                 self._disable_connection(connection, session)
-            except (DBAPIError, InvalidRequestError) as exc:
+            except (DBAPIError, PendingRollbackError) as exc:
                 # A failed transaction accepts no writes. Rolling it back gets here
                 # again for a savepoint, or to after_begin otherwise.
-                if _makes_transaction_fail(exc):
+                if isinstance(exc, DBAPIError) and (
+                    _sqlstate(exc) != _IN_FAILED_TRANSACTION
+                ):
                     errors.append(exc)
         _raise_first(errors)
 
