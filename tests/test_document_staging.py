@@ -15,8 +15,10 @@ from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
     configure_mappers,
+    declared_attr,
     mapped_column,
     relationship,
+    synonym,
 )
 from sqlalchemy.orm import registry as orm_registry
 from sqlalchemy.orm.instrumentation import manager_of_class
@@ -579,14 +581,25 @@ def map_dataclass(registry):
     return DataDocument, lambda: DataDocument(docstatus=Docstatus.DRAFT)
 
 
-def map_child(registry, parent, *, joined: bool, **options):
+def map_dataclass_with_slots(registry):
+    @dataclass(eq=False, slots=True)
+    class SlotsDocument(DocumentStaging):
+        created_by: Any = None  # ty: ignore[incompatible-attribute-override]
+
+    registry.map_imperatively(
+        SlotsDocument, sa.Table("m", registry.metadata, key_column())
+    )
+    return SlotsDocument, SlotsDocument
+
+
+def map_child(registry, parent, *, joined: bool, staging: bool = True, **options):
     parent_table = sa.Table(
         "p", registry.metadata, key_column(), sa.Column("kind", sa.String)
     )
     registry.map_imperatively(
         parent, parent_table, polymorphic_on="kind", polymorphic_identity="p"
     )
-    child = new_class(parent, DocumentStaging)
+    child = new_class(parent, DocumentStaging) if staging else new_class(parent)
     table = (
         sa.Table("m", registry.metadata, key_column(sa.ForeignKey("p.id")))
         if joined
@@ -603,6 +616,16 @@ def map_grandchild(registry):
     grandchild = new_class(child)
     registry.map_imperatively(grandchild, inherits=child, polymorphic_identity="g")
     return grandchild, grandchild
+
+
+def map_child_of_joined_parent(registry):
+    """The join of the parent has been read before the table gets new columns."""
+    parent, _ = map_child(
+        registry, new_class(PlainDocument), joined=True, staging=False
+    )
+    child = new_class(parent, DocumentStaging)
+    registry.map_imperatively(child, inherits=parent, polymorphic_identity="g")
+    return child, child
 
 
 def map_separately(registry, **options):
@@ -633,12 +656,15 @@ def map_simply(registry, *columns, **options):
         map_simply,
         lambda registry: map_simply(registry, sa.Column("submitted_by", sa.String)),
         lambda registry: map_simply(
-            registry, exclude_properties=["submitted_by", "docstatus"]
+            registry, exclude_properties=["submitted_by", "docstatus", "revision_id"]
         ),
+        lambda registry: map_simply(registry, include_properties=["id"]),
         map_dataclass,
+        map_dataclass_with_slots,
         lambda registry: map_child(registry, new_class(PlainDocument), joined=False),
         lambda registry: map_child(registry, new_class(PlainDocument), joined=True),
         map_grandchild,
+        map_child_of_joined_parent,
         map_separately,
         lambda registry: map_separately(registry, concrete=True),
     ],
@@ -646,10 +672,13 @@ def map_simply(registry, *columns, **options):
         "simple",
         "own column",
         "excluded",
+        "not included",
         "dataclass",
+        "dataclass with slots",
         "single table",
         "joined table",
         "grandchild",
+        "child of joined parent",
         "separate table",
         "concrete table",
     ],
@@ -726,6 +755,83 @@ def test_declarative_model_without_a_status_column(value):
     Base.registry.configure()
     assert "docstatus" not in Base.metadata.tables["no_status"].c
     assert NoStatus.docstatus is value
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    [
+        declared_attr(lambda cls: mapped_column(sa.String(50))),
+        declared_attr.directive(lambda cls: mapped_column(sa.String(50))),
+        mapped_column(sa.String(50)),
+        sa.Column(sa.String(50)),
+        synonym("author"),
+        lambda self: "somebody",
+    ],
+    ids=["declared_attr", "directive", "mapped_column", "column", "synonym", "method"],
+)
+def test_imperative_mapping_does_not_ignore_a_definition(attribute):
+    """Only a declarative mapping can use it. Otherwise, the actor would be lost."""
+    mixin = new_class(DocumentStaging, created_by=attribute)
+    registry = orm_registry()
+    with pytest.raises(ArgumentError, match="created_by"):
+        registry.map_imperatively(
+            new_class(mixin), sa.Table("m", registry.metadata, key_column())
+        )
+
+    registry = orm_registry()
+    class_ = new_class(mixin)
+    table = sa.Table(
+        "m", registry.metadata, key_column(), sa.Column("created_by", sa.String(50))
+    )
+    registry.map_imperatively(class_, table)
+    assert class_.created_by.property.columns == [table.c.created_by]
+
+
+def test_columns_of_the_revision_must_be_mapped():
+    with pytest.raises(ArgumentError, match="revision_id"):
+        map_simply(
+            orm_registry(),
+            sa.Column("revision_id", sa.Integer),
+            exclude_properties=["revision_id"],
+        )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"properties": {"status": "docstatus"}},
+        {"column_prefix": "_"},
+        {"include_properties": ["id"]},
+        {"exclude_properties": ["docstatus"]},
+    ],
+    ids=str,
+)
+def test_declarative_table_without_a_mapped_status(options):
+    """This was possible before 1.5.1."""
+
+    class Base(DeclarativeBase):
+        pass
+
+    table = sa.Table(
+        "m",
+        Base.metadata,
+        key_column(),
+        sa.Column("docstatus", sa.Enum(Docstatus)),
+        *(sa.Column(name, sa.String) for name in ("created_by", "submitted_by")),
+        *(sa.Column(name, sa.String) for name in ("created_on", "submitted_on")),
+        *(sa.Column(name, sa.String) for name in ("cancelled_by", "cancelled_on")),
+    )
+    options = dict(options)
+    if "properties" in options:
+        options["properties"] = {"status": table.c.docstatus}
+
+    class TableModel(Base, DocumentStaging):
+        __table__ = table  # ty: ignore[incompatible-attribute-override]
+        __tablename__ = "m"
+        __mapper_args__ = options
+
+    Base.registry.configure()
+    assert sa.inspect(TableModel).local_table is table
 
 
 def test_unknown_style_of_mapping_is_rejected(monkeypatch):

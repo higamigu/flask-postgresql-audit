@@ -1361,7 +1361,8 @@ attach_listener()
 
 A class that is mapped imperatively works as well. `map_imperatively()` adds the
 staging columns that the table does not have. If the table has one of them, it must be
-mapped by the name that `DocumentStaging` uses:
+mapped by the name that `DocumentStaging` uses. To change the definition of a staging
+column, add it to the table, not to the class:
 
 ```python
 import sqlalchemy as sa
