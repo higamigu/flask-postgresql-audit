@@ -1,6 +1,8 @@
+import itertools
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 import sqlalchemy as sa
@@ -8,6 +10,7 @@ from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import ArgumentError, SAWarning
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
@@ -542,6 +545,198 @@ class TestDocumentStagingImperativeMapping:
         assert [document.docstatus for document in documents] == (
             [Docstatus.SUBMITTED] * 2
         )
+
+
+class PlainDocument:
+    """A class without DocumentStaging."""
+
+
+_class_numbers = itertools.count()
+_NO_USER = uuid.UUID(int=0)
+
+
+def new_class(*bases, **attributes) -> Any:
+    return type(f"NewDocument{next(_class_numbers)}", bases, attributes)
+
+
+def key_column(*args) -> sa.Column:
+    return sa.Column("id", sa.Integer, *args, primary_key=True)
+
+
+def map_dataclass(registry):
+    @dataclass(eq=False)
+    class DataDocument(DocumentStaging):
+        docstatus: Any = 0
+        created_by: Any = 0
+        submitted_by: Any = _NO_USER
+        submitted_on: Any = datetime.min
+        revision: Any = None
+
+    registry.map_imperatively(
+        DataDocument, sa.Table("m", registry.metadata, key_column())
+    )
+
+    return DataDocument, lambda: DataDocument(docstatus=Docstatus.DRAFT)
+
+
+def map_child(registry, parent, *, joined: bool, **options):
+    parent_table = sa.Table(
+        "p", registry.metadata, key_column(), sa.Column("kind", sa.String)
+    )
+    registry.map_imperatively(
+        parent, parent_table, polymorphic_on="kind", polymorphic_identity="p"
+    )
+    child = new_class(parent, DocumentStaging)
+    table = (
+        sa.Table("m", registry.metadata, key_column(sa.ForeignKey("p.id")))
+        if joined
+        else None
+    )
+    registry.map_imperatively(
+        child, table, inherits=parent, polymorphic_identity="c", **options
+    )
+    return child, child
+
+
+def map_grandchild(registry):
+    child, _ = map_child(registry, new_class(PlainDocument), joined=True)
+    grandchild = new_class(child)
+    registry.map_imperatively(grandchild, inherits=child, polymorphic_identity="g")
+    return grandchild, grandchild
+
+
+def map_separately(registry, **options):
+    """The parent is mapped to another table."""
+    parent = new_class(DocumentStaging)
+    registry.map_imperatively(parent, sa.Table("p", registry.metadata, key_column()))
+    child = new_class(parent)
+    if options:
+        options["inherits"] = parent
+    registry.map_imperatively(
+        child, sa.Table("m", registry.metadata, key_column()), **options
+    )
+    return child, child
+
+
+def map_simply(registry, *columns, **options):
+    class_ = new_class(DocumentStaging)
+    table = sa.Table("m", registry.metadata, key_column(), *columns)
+    registry.map_imperatively(class_, table, **options)
+    return class_, class_
+
+
+@pytest.mark.filterwarnings("error::sqlalchemy.exc.SAWarning")
+@pytest.mark.filterwarnings("error::sqlalchemy.exc.SADeprecationWarning")
+@pytest.mark.parametrize(
+    "make",
+    [
+        map_simply,
+        lambda registry: map_simply(registry, sa.Column("submitted_by", sa.String)),
+        lambda registry: map_simply(
+            registry, exclude_properties=["submitted_by", "docstatus"]
+        ),
+        map_dataclass,
+        lambda registry: map_child(registry, new_class(PlainDocument), joined=False),
+        lambda registry: map_child(registry, new_class(PlainDocument), joined=True),
+        map_grandchild,
+        map_separately,
+        lambda registry: map_separately(registry, concrete=True),
+    ],
+    ids=[
+        "simple",
+        "own column",
+        "excluded",
+        "dataclass",
+        "single table",
+        "joined table",
+        "grandchild",
+        "separate table",
+        "concrete table",
+    ],
+)
+def test_imperative_mapping_stores_every_value(make):
+    registry = orm_registry()
+    try:
+        class_, new = make(registry)
+        registry.configure()
+        registry.metadata.create_all(db.session.connection())
+        table = sa.inspect(class_).local_table
+        document = new()
+        db.session.add(document)
+        db.session.flush()
+        document.bump()
+        db.session.flush()
+        row = db.session.execute(sa.select(table)).one()
+        assert row.docstatus == Docstatus.SUBMITTED
+        assert row.created_by == row.submitted_by == "test_actor"
+        assert isinstance(row.created_on, datetime)
+        assert isinstance(row.submitted_on, datetime)
+
+        document.bump()
+        revision = document.revise(new())
+        db.session.add(revision)
+        db.session.flush()
+        rows = db.session.execute(sa.select(table).order_by(table.c.id)).all()
+        assert [row.docstatus for row in rows] == [Docstatus.REVISED, Docstatus.DRAFT]
+        assert [row.revision_id for row in rows] == [None, rows[0].id]
+        assert rows[0].cancelled_by == "test_actor"
+        submitted_on = rows[0].submitted_on
+
+        # The old status is loaded to tell whether it has changed.
+        db.session.expire(document)
+        document.docstatus = Docstatus.REVISED
+        db.session.flush()
+        assert document.submitted_on == submitted_on
+        assert class_.docstatus.impl.active_history
+    finally:
+        registry.dispose()
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    [
+        property(lambda self: self.state, lambda self, value: None),
+        hybrid_property(lambda self: self.state),
+    ],
+    ids=["property", "hybrid"],
+)
+def test_status_must_be_a_column(attribute):
+    """The listener reads the history of the status."""
+    registry = orm_registry()
+    class_ = new_class(DocumentStaging, docstatus=attribute)
+    table = sa.Table(
+        "m", registry.metadata, key_column(), sa.Column("state", sa.String)
+    )
+    with pytest.raises(ArgumentError, match="docstatus"):
+        registry.map_imperatively(class_, table)
+
+
+@pytest.mark.parametrize("value", [None, Docstatus.DRAFT], ids=str)
+def test_declarative_model_without_a_status_column(value):
+    """This was possible before 1.5.1, so it must not lead to a migration."""
+
+    class Base(DeclarativeBase):
+        pass
+
+    class NoStatus(Base, DocumentStaging):
+        __tablename__ = "no_status"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        docstatus: ClassVar[Any] = value  # ty: ignore[incompatible-attribute-override]
+
+    Base.registry.configure()
+    assert "docstatus" not in Base.metadata.tables["no_status"].c
+    assert NoStatus.docstatus is value
+
+
+def test_unknown_style_of_mapping_is_rejected(monkeypatch):
+    """SQLAlchemy may rename the internal class that tells the style of the mapping."""
+    monkeypatch.setattr(
+        "flask_postgresql_audit.extensions.document_staging.model"
+        "._is_mapped_imperatively",
+        lambda class_: False,
+    )
+    with pytest.raises(ArgumentError, match="cannot map"):
+        map_simply(orm_registry())
 
 
 def test_name_of_the_constraint_follows_the_class():
