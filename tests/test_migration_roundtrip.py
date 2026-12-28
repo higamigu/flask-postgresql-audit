@@ -489,6 +489,40 @@ class TestUserEntities:
         project.upgrade()
         project.check()
 
+    def test_trigger_of_the_application(self, project):
+        prefix = project.audit.context["schema_prefix"]
+        with project.db.engine.begin() as connection:
+            connection.exec_driver_sql("CREATE TABLE note (id integer PRIMARY KEY)")
+        project.db.Table("note", sa.Column("id", sa.Integer, primary_key=True))
+        register_entities(
+            [
+                PGFunction(
+                    "public",
+                    "skip()",
+                    "RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+                ),
+                PGTrigger(
+                    schema="public",
+                    signature="skip_note",
+                    on_entity="public.note",
+                    definition=(
+                        "BEFORE INSERT ON public.note FOR EACH ROW WHEN "
+                        f"({prefix}get_setting('app.skip', 'false')::boolean) "
+                        "EXECUTE FUNCTION public.skip()"
+                    ),
+                ),
+            ]
+        )
+        project.revision("1")
+        project.upgrade()
+        with project.db.engine.begin() as connection:
+            connection.exec_driver_sql("INSERT INTO note VALUES (1)")
+            connection.exec_driver_sql("SET LOCAL app.skip = 'true'")
+            connection.exec_driver_sql("INSERT INTO note VALUES (2)")
+        assert project.scalars("SELECT id FROM note") == [1]
+        project.check()
+        project.downgrade("base")
+
     def test_replaced_to_call_an_audit_function(self, project):
         """The function is new, but the view is not."""
         first = PGView("public", "a_view", "SELECT '{}'::jsonb AS data")

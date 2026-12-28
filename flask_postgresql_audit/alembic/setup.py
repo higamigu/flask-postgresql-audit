@@ -80,7 +80,8 @@ def _simulate_audit_functions(
     statements = [
         str(entity.to_sql_statement_create())
         for entity in registry.entities()
-        if not _is_audit_entity(entity) and _checks_references(entity)
+        if not getattr(entity, AUDIT_ENTITY_MARKER, False)
+        and _checks_references(entity)
     ]
     if not any(_refers_to(sql, item) for sql in statements for item in functions):
         return
@@ -648,6 +649,15 @@ def _is_create_activity_entity(target: object) -> bool:
     )
 
 
+# Alembic doubles the percent signs of a statement itself.
+_ddl_dialect = postgresql.dialect(paramstyle="named")
+
+
+def _quote_in_block(name: str, *, schema: bool = False) -> str:
+    preparer = _ddl_dialect.identifier_preparer
+    return preparer.quote_schema(name) if schema else preparer.quote(name)
+
+
 def _transaction_fk_lock(op: ops.MigrateOperation) -> tuple[str, str] | None:
     """Return declarations and statements that lock the tables for a DO block.
 
@@ -671,7 +681,7 @@ def _transaction_fk_lock(op: ops.MigrateOperation) -> tuple[str, str] | None:
         return None
     tx_schema = getattr(op, "schema", None)
     tx_ref = (
-        f"{quote_identifier(tx_schema, schema=True)}.pga_transaction"
+        f"{_quote_in_block(tx_schema, schema=True)}.pga_transaction"
         if tx_schema
         else "pga_transaction"
     )
@@ -681,10 +691,10 @@ def _transaction_fk_lock(op: ops.MigrateOperation) -> tuple[str, str] | None:
             fk, "referent_schema", None
         )
         ref = (
-            f"{quote_identifier(ref_schema, schema=True)}."
-            f"{quote_identifier(fk.referent_table)}"
+            f"{_quote_in_block(ref_schema, schema=True)}."
+            f"{_quote_in_block(fk.referent_table)}"
             if ref_schema
-            else quote_identifier(fk.referent_table)
+            else _quote_in_block(fk.referent_table)
         )
         if ref not in new_refs:
             new_refs.append(ref)
@@ -737,7 +747,9 @@ def _change_foreign_keys(
 
     def statement(*alter_table: str) -> ops.ExecuteSQLOp:
         body = "".join(f"{sql}; " for sql in alter_table)
-        sql = f"DO $$ {declare}BEGIN {lock_sql}{body}END $$"
+        body = f"{declare}BEGIN {lock_sql}{body}END"
+        quote = "$flask_pga$" if "$$" in body else "$$"
+        sql = f"DO {quote} {body} {quote}"
         # Alembic executes this as text(), where a name after a colon is a parameter.
         return ops.ExecuteSQLOp(re.sub(r"(?<!:):(?!:)", r"\:", sql))
 
@@ -746,12 +758,12 @@ def _change_foreign_keys(
     others = [sub for sub in op.ops if sub not in drops and sub not in creates]
     if any(t.cast(ops.DropConstraintOp, sub).constraint_name is None for sub in drops):
         return [statement(), op]
-    table = quote_identifier(op.table_name)
+    table = _quote_in_block(op.table_name)
     if op.schema:
-        table = f"{quote_identifier(op.schema, schema=True)}.{table}"
+        table = f"{_quote_in_block(op.schema, schema=True)}.{table}"
     drop_sql = [
         f"ALTER TABLE {table} DROP CONSTRAINT "
-        + quote_identifier(str(t.cast(ops.DropConstraintOp, sub).constraint_name))
+        + _quote_in_block(str(t.cast(ops.DropConstraintOp, sub).constraint_name))
         for sub in drops
     ]
     create_sql = [
@@ -767,10 +779,6 @@ def _change_foreign_keys(
     if create_sql:
         changes.append(statement(*create_sql))
     return changes
-
-
-# Only the driver doubles percent signs.
-_ddl_dialect = postgresql.dialect(paramstyle="named")
 
 
 def _dropped_references(op: ops.MigrateOperation) -> set[str | None]:
@@ -976,6 +984,15 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
             if _is_drop_of_table(other, _dropped_references(op))
         )
         operations.insert(index, op)
+        # Keep the lock order from above.
+        for other in reversed(operations[:index]):
+            if (
+                isinstance(other, ops.ModifyTableOps)
+                and other.table_name == "pga_activity"
+                and not (delay_activity_fk and _is_activity_fk_op(other))
+            ):
+                operations.remove(other)
+                operations.insert(operations.index(op) + 1, other)
 
     if delay_activity_fk or (not creating_transaction and not dropping_transaction):
         locked: list[ops.MigrateOperation] = []
@@ -983,7 +1000,7 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
             lock: tuple[str, str] | None = None
             if delay_activity_fk and _has_activity_fk_op(op):
                 schema = getattr(op, "schema", None)
-                prefix = f"{quote_identifier(schema, schema=True)}." if schema else ""
+                prefix = f"{_quote_in_block(schema, schema=True)}." if schema else ""
                 lock = (
                     "",
                     (
