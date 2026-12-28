@@ -1,5 +1,6 @@
 import typing as t
 from datetime import UTC, datetime
+from inspect import getattr_static
 
 import sqlalchemy as sa
 from sqlalchemy import event, orm
@@ -17,6 +18,25 @@ def _clear_staging_transitions(state: t.Any, attrs: t.Sequence[str] | None) -> N
 
 def _utc_now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _revision_relationship(class_: type[t.Any]) -> "orm.Relationship[t.Any]":
+    return orm.relationship(
+        class_,
+        uselist=False,
+        foreign_keys=lambda: class_.__staging_fk_keys__,
+        back_populates="revision_of",
+    )
+
+
+def _revision_of_relationship(class_: type[t.Any]) -> "orm.Relationship[t.Any]":
+    return orm.relationship(
+        class_,
+        uselist=False,
+        foreign_keys=lambda: class_.__staging_fk_keys__,
+        remote_side=lambda: list(class_.__table__.primary_key.columns),
+        back_populates="revision",
+    )
 
 
 class DocumentStaging:
@@ -64,7 +84,7 @@ class DocumentStaging:
                 pk_cols.append(pk)
                 fk_cols.append(fk)
 
-            fk_const_name = f"{class_.__tablename__}_revision_fkey"
+            fk_const_name = f"{table.name}_revision_fkey"
             fk_keys = {column.key for column in fk_cols}
             has_revision_fk = any(
                 isinstance(constraint, sa.ForeignKeyConstraint)
@@ -105,23 +125,12 @@ class DocumentStaging:
     @orm.declared_attr
     @classmethod
     def revision(cls) -> "orm.Mapped[t.Self | None]":
-        return orm.relationship(
-            cls,
-            uselist=False,
-            foreign_keys=lambda: cls.__staging_fk_keys__,
-            back_populates="revision_of",
-        )
+        return _revision_relationship(cls)
 
     @orm.declared_attr
     @classmethod
     def revision_of(cls) -> "orm.Mapped[t.Self | None]":
-        return orm.relationship(
-            cls,
-            uselist=False,
-            foreign_keys=lambda: cls.__staging_fk_keys__,
-            remote_side=lambda: list(cls.__table__.primary_key.columns),
-            back_populates="revision",
-        )
+        return _revision_of_relationship(cls)
 
     def _record_transition(self, status: Docstatus) -> None:
         sa.inspect(self).info.setdefault("_document_staging_transitions", []).append(
@@ -188,3 +197,57 @@ def _on_document_staging_mapper_instrument(
 
 
 event.listen(orm.Mapper, "instrument_class", _on_document_staging_mapper_instrument)
+
+
+def _staging_columns() -> list[sa.Column[t.Any]]:
+    """Return the columns that a declarative mapping creates from DocumentStaging."""
+    return [
+        sa.Column(
+            "docstatus",
+            PGEnum(Docstatus, name="docstatus_enum", create_type=True),
+            default=Docstatus.DRAFT,
+            nullable=False,
+        ),
+        sa.Column("created_on", sa.DateTime, default=_utc_now),
+        sa.Column("created_by", sa.String),
+        sa.Column("submitted_by", sa.String),
+        sa.Column("submitted_on", sa.DateTime),
+        sa.Column("cancelled_by", sa.String),
+        sa.Column("cancelled_on", sa.DateTime),
+    ]
+
+
+def _is_unmapped(class_: type[t.Any], name: str) -> bool:
+    """Return whether the class still has the declaration of DocumentStaging itself.
+
+    A declarative mapping, or a property given to an imperative one, replaces it. Some are
+    only annotations, without an attribute.
+    """
+    return getattr_static(class_, name, None) is vars(DocumentStaging).get(name)
+
+
+def _on_document_staging_mapper_constructed(
+    mapper: orm.Mapper[t.Any], class_: type[t.Any]
+) -> None:
+    """Map what only a declarative mapping takes from the attributes of the class."""
+    if not issubclass(class_, DocumentStaging) or not _is_unmapped(class_, "revision"):
+        return
+    table = t.cast(sa.Table, mapper.local_table)
+    for column in _staging_columns():
+        if _is_unmapped(class_, column.name) and column.name not in table.c:
+            table.append_column(column)
+            mapper.add_property(column.name, orm.column_property(column))
+    mapper.add_property("revision", _revision_relationship(class_))
+    if _is_unmapped(class_, "revision_of"):
+        mapper.add_property("revision_of", _revision_of_relationship(class_))
+    # The listener compares the status with the old one, also if that is not loaded.
+    event.listen(class_.docstatus, "set", _ignore_set, active_history=True)
+
+
+def _ignore_set(*_: t.Any) -> None:
+    pass
+
+
+event.listen(
+    orm.Mapper, "after_mapper_constructed", _on_document_staging_mapper_constructed
+)

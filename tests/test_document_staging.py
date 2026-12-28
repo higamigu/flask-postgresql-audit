@@ -4,6 +4,7 @@ import pytest
 import sqlalchemy as sa
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import SAWarning
 from sqlalchemy.orm import (
     DeclarativeBase,
@@ -11,6 +12,7 @@ from sqlalchemy.orm import (
     configure_mappers,
     mapped_column,
 )
+from sqlalchemy.orm import registry as orm_registry
 from sqlalchemy.orm.instrumentation import manager_of_class
 
 from flask_postgresql_audit.extensions.document_staging import (
@@ -215,6 +217,206 @@ class TestDocumentStagingDeclarativeBase:
 
 
 @pytest.mark.usefixtures("test_client")
+class TestDocumentStagingImperativeMapping:
+    @pytest.fixture
+    def registry(self):
+        registry = orm_registry()
+        yield registry
+        registry.dispose()
+
+    def make_document(self, registry, *columns, **options):
+        class ImperativeDocument(DocumentStaging):
+            def __init__(self, **values):
+                for name, value in values.items():
+                    setattr(self, name, value)
+
+        table = sa.Table(
+            "imperative_document",
+            registry.metadata,
+            sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column("title", sa.String),
+            *columns,
+        )
+        options = {
+            key: value(table) if callable(value) else value
+            for key, value in options.items()
+        }
+        registry.map_imperatively(ImperativeDocument, table, **options)
+        registry.configure()
+        return ImperativeDocument
+
+    def test_table_is_the_same_as_of_a_declarative_model(self, registry):
+        class Base(DeclarativeBase):
+            pass
+
+        class DeclarativeDocument(Base, DocumentStaging):
+            __tablename__ = "imperative_document"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            title: Mapped[str | None]
+
+        def describe(table):
+            constraints = sorted(
+                str(sa.schema.AddConstraint(constraint))
+                for constraint in table.constraints
+            )
+            return constraints, {
+                column.name: (
+                    str(sa.schema.CreateColumn(column).compile(dialect=dialect)),
+                    getattr(column.default, "arg", None)
+                    if column.name == "docstatus"
+                    else column.default is not None,
+                )
+                for column in table.columns
+            }
+
+        dialect = postgresql.dialect()
+        table = self.make_document(registry).__table__
+        assert describe(table) == describe(DeclarativeDocument.__table__)
+        names = {column.name for column in table.columns}
+        assert names >= {"docstatus", "created_on", "cancelled_by", "revision_id"}
+
+    def test_lifecycle(self, registry):
+        model = self.make_document(registry)
+        registry.metadata.create_all(db.session.connection())
+        document = model(id=1, title="a")
+        db.session.add(document)
+        db.session.flush()
+        assert document.docstatus == Docstatus.DRAFT
+        assert document.created_on is not None
+
+        document.bump()
+        db.session.flush()
+        submitted_on = document.submitted_on
+        assert submitted_on is not None
+        db.session.expire(document)
+        document.docstatus = Docstatus.SUBMITTED
+        db.session.flush()
+        assert document.submitted_on == submitted_on
+
+        document.bump()
+        revision = document.revise(model(id=2, title="b"))
+        db.session.add(revision)
+        db.session.flush()
+        db.session.expire_all()
+        assert document.docstatus == Docstatus.REVISED
+        assert document.revision is revision
+        assert revision.revision_of is document
+        assert revision.revision_id == 1
+
+        revision.delete(db.session)
+        db.session.flush()
+        db.session.expire_all()
+        assert document.docstatus == Docstatus.CANCELLED
+        assert document.revision is None
+
+    def test_own_column_is_used(self, registry):
+        """The old status is needed to tell whether it has changed."""
+        model = self.make_document(
+            registry,
+            sa.Column(
+                "docstatus",
+                postgresql.ENUM(Docstatus, name="docstatus_enum"),
+                default=Docstatus.DRAFT,
+            ),
+        )
+        registry.metadata.create_all(db.session.connection())
+        document = model(id=1, docstatus=Docstatus.SUBMITTED)
+        db.session.add(document)
+        db.session.flush()
+        submitted_on = document.submitted_on
+        db.session.expire(document)
+        document.docstatus = Docstatus.SUBMITTED
+        db.session.flush()
+        assert document.submitted_on == submitted_on
+
+    def test_column_with_another_name_is_used(self, registry):
+        model = self.make_document(
+            registry,
+            sa.Column("author", sa.String),
+            properties=lambda table: {"created_by": table.c.author},
+        )
+        assert "created_by" not in model.__table__.c
+        assert model.created_by.property.columns == [model.__table__.c.author]
+
+    def test_own_revision_column_and_constraint_are_used(self, registry):
+        model = self.make_document(
+            registry,
+            sa.Column(
+                "revision_id", sa.ForeignKey("imperative_document.id"), unique=True
+            ),
+        )
+        foreign_keys = [
+            constraint
+            for constraint in model.__table__.constraints
+            if isinstance(constraint, sa.ForeignKeyConstraint)
+        ]
+        assert len(foreign_keys) == 1
+        assert foreign_keys[0].ondelete is None
+
+    def test_subclass_shares_the_columns(self, registry):
+        parent = self.make_document(
+            registry,
+            sa.Column("kind", sa.String),
+            polymorphic_on="kind",
+            polymorphic_identity="document",
+        )
+
+        class Invoice(parent):
+            pass
+
+        table = sa.Table(
+            "imperative_invoice",
+            registry.metadata,
+            sa.Column("id", sa.ForeignKey("imperative_document.id"), primary_key=True),
+        )
+        registry.map_imperatively(
+            Invoice, table, inherits=parent, polymorphic_identity="invoice"
+        )
+        registry.configure()
+        assert table.c.keys() == ["id"]
+        registry.metadata.create_all(db.session.connection())
+        invoice = Invoice(id=1)
+        db.session.add(invoice)
+        db.session.flush()
+        assert invoice.docstatus == Docstatus.DRAFT
+
+
+def test_declarative_model_can_name_a_column():
+    class Base(DeclarativeBase):
+        pass
+
+    class NamedColumnDocument(Base, DocumentStaging):
+        __tablename__ = "named_column_document"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        created_by: Mapped[str | None] = mapped_column("author")
+
+    Base.registry.configure()
+    assert "author" in NamedColumnDocument.__table__.c
+    assert "created_by" not in NamedColumnDocument.__table__.c
+
+
+def test_declarative_model_with_a_table():
+    class Base(DeclarativeBase):
+        pass
+
+    class TableDocument(Base, DocumentStaging):
+        __table__ = sa.Table(  # ty: ignore[incompatible-attribute-override]
+            "table_document",
+            Base.metadata,
+            sa.Column("id", sa.Integer, primary_key=True),
+            *(
+                column._copy()
+                for column in Document.__table__.columns
+                if column.name.endswith(("_on", "_by")) or column.name == "docstatus"
+            ),
+        )
+
+    Base.registry.configure()
+    table = Base.metadata.tables["table_document"]
+    names = {constraint.name for constraint in table.constraints}
+    assert "table_document_revision_fkey" in names
+
+
 class TestDocumentStaging:
     def test_delete_unflushed_revision_clears_parent_without_warning(self):
         import warnings
