@@ -21,7 +21,6 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import (
     DBAPIError,
-    InternalError,
     InvalidRequestError,
     PendingRollbackError,
     SQLAlchemyError,
@@ -1191,6 +1190,28 @@ _IN_FAILED_TRANSACTION = "25P02"
 def _sqlstate(error: DBAPIError) -> str | None:
     # psycopg and psycopg2 use different names.
     return getattr(error.orig, "sqlstate", None) or getattr(error.orig, "pgcode", None)
+
+
+def _makes_transaction_fail(error: SQLAlchemyError) -> bool:
+    """Return whether the caller must know about the error of a setting.
+
+    PostgreSQL would turn the COMMIT into a rollback, without an error. This is not new to
+    the caller if the connection is lost, the transaction had failed before, or SQLAlchemy
+    accepts no statement.
+    """
+    return (
+        isinstance(error, DBAPIError)
+        and not error.connection_invalidated
+        and _sqlstate(error) != _IN_FAILED_TRANSACTION
+    )
+
+
+def _raise_first(errors: list[SQLAlchemyError]) -> None:
+    """Raise one error, once all connections have been handled."""
+    for error in errors[1:]:
+        logger.warning("Another transaction has failed: %s", error)
+    if errors:
+        raise errors[0]
 
 
 def _is_bulk_dml(orm_execute_state: orm.ORMExecuteState) -> bool:
@@ -2674,13 +2695,16 @@ class PostgreSQLAudit:
     def _disable_connections(
         self, connections: t.Iterable[sa.Connection], session: orm.Session | None
     ) -> None:
+        errors: list[SQLAlchemyError] = []
         for connection in connections:
             try:
                 self._disable_connection(connection, session)
-            except (InternalError, PendingRollbackError):
+            except (DBAPIError, InvalidRequestError) as exc:
                 # A failed transaction accepts no writes. Rolling it back gets here
                 # again for a savepoint, or to after_begin otherwise.
-                continue
+                if _makes_transaction_fail(exc):
+                    errors.append(exc)
+        _raise_first(errors)
 
     def _held_connections(self) -> list[sa.Connection]:
         """Return the connections of all open ``disable()`` blocks."""
@@ -2709,6 +2733,7 @@ class PostgreSQLAudit:
         )
 
     def _enable_connections(self, connections: list[sa.Connection]) -> None:
+        errors: list[SQLAlchemyError] = []
         for connection in connections:
             if _is_disabled_in_autocommit(connection):
                 # The setting belongs to the connection, not to a transaction.
@@ -2726,16 +2751,19 @@ class PostgreSQLAudit:
                     connection.execute(
                         self.set_local("'true'"), execution_options=_NOT_STREAMED
                     )
-                except (DBAPIError, InvalidRequestError):
+                except (DBAPIError, InvalidRequestError) as exc:
                     # A failed transaction must be rolled back, which also undoes
                     # SET LOCAL false; do not block restoring the other connections.
                     # In a savepoint that has ended, the next write does this instead.
+                    if _makes_transaction_fail(exc):
+                        errors.append(exc)
                     continue
             transaction = connection.get_transaction()
             # Rolling back an explicit transaction can still undo the reset.
             if transaction is not None and not _is_disabled_in_autocommit(connection):
                 self._paused_transactions.discard(transaction)
                 self._unsynced_transactions.discard(transaction)
+        _raise_first(errors)
 
     def _sync_connections(
         self,
@@ -2808,6 +2836,7 @@ class PostgreSQLAudit:
             disabled = _DisabledSessions()
             token = _pg_audit_disabled_sessions.set(disabled)
         disabled.counts[actual_session] = disabled.counts.get(actual_session, 0) + 1
+        has_failed = True
         try:
             bind = self._transaction_bind(actual_session)
             if isinstance(bind, sa.Connection):
@@ -2818,18 +2847,26 @@ class PostgreSQLAudit:
             # after_begin covers connections the session starts using later.
             self._disable_open_connections(actual_session)
             yield
+            has_failed = False
         finally:
-            remaining = disabled.counts[actual_session] - 1
-            if remaining:
-                disabled.counts[actual_session] = remaining
-            else:
-                disabled.counts.pop(actual_session, None)
-                connections = disabled.connections.pop(actual_session, [])
-                # Otherwise _sync_connections() does this once the flag is set again.
-                if self._is_enabled_for_session(actual_session):
-                    self._restore_connections(connections)
-            if not disabled.counts and token is not None:
-                _pg_audit_disabled_sessions.reset(token)
+            try:
+                remaining = disabled.counts[actual_session] - 1
+                if remaining:
+                    disabled.counts[actual_session] = remaining
+                else:
+                    disabled.counts.pop(actual_session, None)
+                    connections = disabled.connections.pop(actual_session, [])
+                    # Otherwise _sync_connections() does this once the flag is set again.
+                    if self._is_enabled_for_session(actual_session):
+                        self._restore_connections(connections)
+            except DBAPIError as exc:
+                if not has_failed:
+                    raise
+                # Do not replace the error of the block.
+                logger.warning("Auditing could not be switched on again: %s", exc)
+            finally:
+                if not disabled.counts and token is not None:
+                    _pg_audit_disabled_sessions.reset(token)
 
     def set_local(self, value: t.Any, var: str = "enable_audit"):
         return sa.text(f"SET LOCAL flask_pga.{var} = {value}")
@@ -2915,7 +2952,7 @@ class PostgreSQLAudit:
         a savepoint, also the one with which a session joins the transaction of the
         connection, restores the setting from before it.
         """
-        error = None
+        errors: list[SQLAlchemyError] = []
         for connection in self._held_connections():
             if (
                 session not in self._connection_sessions.get(connection, ())
@@ -2931,18 +2968,9 @@ class PostgreSQLAudit:
                 # that. If it can be used again, the next write repeats the setting.
                 if transaction is not None:
                     self._unsynced_transactions.add(transaction)
-                if (
-                    isinstance(exc, DBAPIError)
-                    and not exc.connection_invalidated
-                    and _sqlstate(exc) != _IN_FAILED_TRANSACTION
-                ):
-                    # This has made the transaction fail, so the caller must know.
-                    if error is None:
-                        error = exc
-                    else:
-                        logger.warning("Another transaction has failed: %s", exc)
-        if error is not None:
-            raise error
+                if _makes_transaction_fail(exc):
+                    errors.append(exc)
+        _raise_first(errors)
 
     def _follow_connections(self, session: orm.Session) -> None:
         for connection in _open_connections(session):

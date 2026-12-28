@@ -55,6 +55,12 @@ RESETS = [
     "SET flask_pga.actor_id TO DEFAULT; SET flask_pga.enable_audit = DEFAULT",
 ]
 
+# The error of the last one is an InternalError, like in a transaction that has failed.
+FAILING_STATEMENTS = [
+    "SELECT 1 / 0",
+    "DO $$ BEGIN RAISE 'failed' USING ERRCODE = 'internal_error'; END $$",
+]
+
 
 @pytest.fixture
 def row_id():
@@ -566,13 +572,7 @@ class TestWritesWithAnActor:
             rename_directly(session, row_id, "c")
         assert actors(row_id) == ["test_actor"] * 2
 
-    @pytest.mark.parametrize(
-        "statement",
-        [
-            "SELECT 1 / 0",
-            "DO $$ BEGIN RAISE 'failed' USING ERRCODE = 'internal_error'; END $$",
-        ],
-    )
+    @pytest.mark.parametrize("statement", FAILING_STATEMENTS)
     def test_error_that_makes_the_transaction_fail_is_not_hidden(
         self, row_id, monkeypatch, statement
     ):
@@ -660,6 +660,100 @@ class TestWritesWithAnActor:
                     setting = sa.text("SHOW flask_pga.enable_audit")
                     assert own.scalar(setting) == "true"
         engine.dispose()
+
+    @pytest.mark.parametrize("statement", FAILING_STATEMENTS)
+    def test_error_at_the_end_of_a_block_is_not_hidden(
+        self, row_id, monkeypatch, statement
+    ):
+        """PostgreSQL would turn the COMMIT into a rollback, without an error."""
+        with Session(db.engine) as session, monkeypatch.context() as patch:
+            block = audit.disable(session)
+            block.__enter__()
+            insert_directly(session, row_id)
+            patch.setattr(audit, "set_local", lambda _: sa.text(statement))
+            with pytest.raises(DBAPIError, match="division by zero|failed"):
+                block.__exit__(None, None, None)
+        assert audit.pg_audit_enabled
+
+    @pytest.mark.parametrize("statement", FAILING_STATEMENTS)
+    def test_error_at_the_beginning_of_a_block_is_not_hidden(
+        self, row_id, monkeypatch, statement
+    ):
+        with Session(db.engine) as session, monkeypatch.context() as patch:
+            insert_directly(session, row_id)
+            patch.setattr(audit, "set_local", lambda _: sa.text(statement))
+            with (
+                pytest.raises(DBAPIError, match="division by zero|failed"),
+                audit.disable(session),
+            ):
+                pytest.fail("the transaction has failed")
+        assert audit.pg_audit_enabled
+
+    def test_error_at_the_end_of_a_block_keeps_the_one_of_the_block(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(core.logger, "disabled", False)
+        with (
+            Session(db.engine) as session,
+            monkeypatch.context() as patch,
+            pytest.raises(LookupError),
+            audit.disable(session),
+        ):
+            session.execute(sa.text("SELECT 1"))
+            patch.setattr(audit, "set_local", lambda _: sa.text("SELECT 1 / 0"))
+            raise LookupError
+        assert audit.pg_audit_enabled
+        assert "division by zero" in caplog.text
+
+    def test_block_that_ends_in_a_failed_transaction(self):
+        """The caller knows about this error already."""
+        with (
+            Session(db.engine) as session,
+            audit.disable(session),
+            pytest.raises(DBAPIError, match="division by zero"),
+        ):
+            session.connection().execute(sa.text("SELECT 1 / 0"))
+        assert audit.pg_audit_enabled
+
+    @pytest.mark.parametrize("when", ["begin", "end"])
+    @pytest.mark.parametrize("errors", [1, 2])
+    def test_error_of_a_block_does_not_affect_other_connections(
+        self, monkeypatch, caplog, when, errors
+    ):
+        set_local = audit.set_local
+        monkeypatch.setattr(core.logger, "disabled", False)
+        statements = iter([sa.text("SELECT 1 / 0")] * errors)
+        engine = sa.create_engine(db.engine.url)
+        with (
+            db.engine.begin() as first,
+            engine.begin() as second,
+            Session(binds={Article: first, CascadeParent: second}) as session,
+            monkeypatch.context() as patch,
+        ):
+            session.scalars(sa.select(Article.id).limit(1)).all()
+            session.scalars(sa.select(CascadeParent.id).limit(1)).all()
+
+            def fail_first():
+                patch.setattr(
+                    audit, "set_local", lambda value: next(statements, set_local(value))
+                )
+
+            if when == "begin":
+                fail_first()
+            block = audit.disable(session)
+            with pytest.raises(DBAPIError, match="division by zero"):
+                block.__enter__()
+                fail_first()
+                block.__exit__(None, None, None)
+            settings = [
+                connection.scalar(sa.text("SHOW flask_pga.enable_audit"))
+                for connection in (first, second)
+                # 3 is a failed transaction.
+                if core._transaction_status(connection.connection.dbapi_connection) != 3
+            ]
+            assert settings == ["true"] * (2 - errors)
+        engine.dispose()
+        assert caplog.text.count("division by zero") == errors - 1
 
     def test_other_session_ends_in_a_failed_transaction(self, row_id):
         """The setting is repeated when the transaction can be used again."""
