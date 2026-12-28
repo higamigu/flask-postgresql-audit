@@ -508,3 +508,40 @@ class TestIndexes:
         db.session.flush()
 
         assert fetched_verbs(article) == ["insert"]
+
+
+class TestReadingDoesNotNeedAnActor:
+    """The getters may be expensive, or fail outside of a request."""
+
+    @pytest.fixture
+    def session(self, monkeypatch):
+        def fail():
+            raise AssertionError("called for a query that only reads")
+
+        monkeypatch.setattr(audit, "get_actor_id", fail)
+        monkeypatch.setattr(audit, "get_client_addr", fail)
+        with Session(db.engine) as session:
+            yield session
+
+    @pytest.mark.parametrize("count", [1, 2])
+    @pytest.mark.parametrize("type_", RECORDED_WITH_FIXED_SETTINGS, ids=str)
+    def test_key(self, session, type_, count):
+        class Base(DeclarativeBase):
+            pass
+
+        class Keyed(Base):
+            __tablename__ = "keyed"
+            id = mapped_column(type_, primary_key=True)
+
+        row_key = audit.Activity.__table__.c.row_key
+        condition = core._has_row_key(row_key, sa.inspect(Keyed), [(None,)] * count)
+
+        assert session.scalars(sa.select(row_key).where(condition)).all() == []
+
+    def test_activities(self, session):
+        at = NOON.replace(year=1999)
+        for query in (
+            audit.fetch_activity(Reading, pk=(1, at)),
+            audit.fetch_activity(Booking, pk=Range(at, None)),
+        ):
+            assert session.execute(query).all() == []

@@ -121,8 +121,9 @@ _DML_KEYWORDS = frozenset(
 _WRITE_KEYWORD = re.compile(
     r"\b(?:insert|update|delete|merge|truncate|copy|call|do|execute)\b", re.IGNORECASE
 )
+# A name after AS is a type, or an alias with a list of columns.
 _FUNCTION_CALL = re.compile(
-    r"(?:\bpg_catalog\s*\.\s*|(?P<schema>\.)\s*)?"
+    r"(?:(?P<catalog>\bpg_catalog\s*\.\s*)|(?P<schema>\.)\s*|(?P<alias>\bas\s+))?"
     r'(?P<name>(?<![\w$])[\w$]++|")\s*\(',
     re.IGNORECASE,
 )
@@ -140,6 +141,12 @@ _READING_NAME = re.compile(
     r"|max|min|nextval|not|now|nullif|numeric|offset|oidvectortypes|on|or|over|partition|rank"
     r"|right|rollup|row|row_number|select|sets|some|string_agg|substring|sum|then"
     r"|to_char|to_jsonb|trim|union|unnest|upper|using|values|varchar|when|where"
+)
+# Functions in the queries of fetch_activity(). They count only with the schema pg_catalog,
+# because the application may have its own function with such a name.
+_READING_CATALOG_NAME = re.compile(
+    r"abs|array_ndims|concat_ws|encode|isempty|isfinite|lower_inc|lpad"
+    r"|regexp_replace|replace|sign|timezone|upper_inc"
 )
 # The patterns below expect a statement without comments. PostgreSQL accepts some of these only before the first query of a transaction, and
 # under REPEATABLE READ, a query before LOCK takes the snapshot too early.
@@ -1021,15 +1028,24 @@ _UNTRANSLATED: t.Any = {**_NOT_STREAMED, "schema_translate_map": {None: None}}
 def _may_write(sql: str) -> bool:
     """Return whether a statement may change a table, directly or in a function."""
     if _WRITE_KEYWORD.search(sql) is None and not any(
-        match["schema"] is not None
-        or _READING_NAME.fullmatch(match["name"].lower()) is None
-        for match in _FUNCTION_CALL.finditer(sql)
+        _may_write_in_function(match) for match in _FUNCTION_CALL.finditer(sql)
     ):
         return False
     # A comment or a string may contain a semicolon, or anything that looks like a write.
     return not all(
         not part.strip() or _CONTROL_STATEMENT.match(part)
         for part in _strip_sql_literals_and_comments(sql).split(";")
+    )
+
+
+def _may_write_in_function(call: re.Match[str]) -> bool:
+    if call["alias"] is not None:
+        return False
+    if call["schema"] is not None:
+        return True
+    name = call["name"].lower()
+    return _READING_NAME.fullmatch(name) is None and (
+        call["catalog"] is None or _READING_CATALOG_NAME.fullmatch(name) is None
     )
 
 
@@ -1268,18 +1284,20 @@ def _recorded_text(value: sa.ColumnElement[t.Any]) -> sa.ColumnElement[str] | No
     """
     type_ = _postgresql_type(value.type)
     if isinstance(type_, sa.DateTime) and type_.timezone:
-        text = _json_text(sa.func.timezone("UTC", value))
+        text = _json_text(sa.func.pg_catalog.timezone("UTC", value))
         return sa.case(
             (
-                sa.func.isfinite(value),
-                sa.func.regexp_replace(text, "( BC)?$", r"+00:00\1"),
+                sa.func.pg_catalog.isfinite(value),
+                sa.func.pg_catalog.regexp_replace(text, "( BC)?$", r"+00:00\1"),
             ),
             else_=text,
         )
     if isinstance(type_, (sa.Interval, postgresql.INTERVAL)):
         return _interval_text(value)
     if isinstance(type_, sa.LargeBinary):
-        return sa.literal(r"\x", sa.Text).concat(sa.func.encode(value, "hex"))
+        return sa.literal(r"\x", sa.Text).concat(
+            sa.func.pg_catalog.encode(value, "hex")
+        )
     if isinstance(type_, sa.ARRAY):
         return _array_text(value, type_.item_type)
     for range_type, item_type in _RANGE_ITEMS.items():
@@ -1311,7 +1329,7 @@ def _interval_text(value: sa.ColumnElement[t.Any]) -> sa.ColumnElement[str]:
 
     def sign(names: tuple[str, ...]) -> sa.ColumnElement[t.Any]:
         """Return the sign of the first of these fields that is not zero."""
-        return sa.func.sign(
+        return sa.func.pg_catalog.sign(
             sa.func.coalesce(
                 *(sa.func.nullif(field(name), 0) for name in names), 0, type_=sa.Numeric
             ),
@@ -1334,11 +1352,11 @@ def _interval_text(value: sa.ColumnElement[t.Any]) -> sa.ColumnElement[str]:
 
     longer = ("day", "month", "year")
     time = sign(("hour", "minute", "second"))
-    hours = sa.cast(sa.func.abs(field("hour")), sa.Text)
+    hours = sa.cast(sa.func.pg_catalog.abs(field("hour")), sa.Text)
     return sa.case(
         (value.is_(None), sa.null()),
-        (sa.not_(sa.func.isfinite(value)), _json_text(value)),
-        else_=sa.func.concat_ws(
+        (sa.not_(sa.func.pg_catalog.isfinite(value)), _json_text(value)),
+        else_=sa.func.pg_catalog.concat_ws(
             " ",
             days_or_longer("year", "year", ()),
             days_or_longer("month", "mon", ("year",)),
@@ -1348,13 +1366,15 @@ def _interval_text(value: sa.ColumnElement[t.Any]) -> sa.ColumnElement[str]:
                     sa.or_(time != 0, sign(longer) == 0),
                     sa.func.concat(
                         sa.case((time < 0, "-"), (sign(longer) < 0, "+"), else_=""),
-                        sa.func.lpad(
+                        sa.func.pg_catalog.lpad(
                             hours, sa.func.greatest(2, sa.func.length(hours)), "0"
                         ),
-                        sa.func.to_char(sa.func.abs(field("minute")), 'FM":"00":"'),
-                        sa.func.regexp_replace(
+                        sa.func.to_char(
+                            sa.func.pg_catalog.abs(field("minute")), 'FM":"00":"'
+                        ),
+                        sa.func.pg_catalog.regexp_replace(
                             sa.func.to_char(
-                                sa.func.abs(field("second")), "FM00.000000"
+                                sa.func.pg_catalog.abs(field("second")), "FM00.000000"
                             ),
                             r"\.?0+$",
                             "",
@@ -1373,19 +1393,21 @@ def _range_text(
     def bound(item: sa.ColumnElement[t.Any]) -> sa.ColumnElement[str]:
         # Unlike the text of a JSON value, the one of a range is not in ISO 8601 format.
         text = _recorded_text(item)
-        text = sa.func.replace(_json_text(item) if text is None else text, "T", " ")
-        text = sa.func.regexp_replace(text, r"\+00:00( BC)?$", r"+00\1")
+        text = sa.func.pg_catalog.replace(
+            _json_text(item) if text is None else text, "T", " "
+        )
+        text = sa.func.pg_catalog.regexp_replace(text, r"\+00:00( BC)?$", r"+00\1")
         return sa.case((text.like("% %"), sa.func.concat('"', text, '"')), else_=text)
 
     return sa.case(
         (value.is_(None), sa.null()),
-        (sa.func.isempty(value), "empty"),
+        (sa.func.pg_catalog.isempty(value), "empty"),
         else_=sa.func.concat(
-            sa.case((sa.func.lower_inc(value), "["), else_="("),
+            sa.case((sa.func.pg_catalog.lower_inc(value), "["), else_="("),
             bound(sa.func.lower(value, type_=item_type)),
             ",",
             bound(sa.func.upper(value, type_=item_type)),
-            sa.case((sa.func.upper_inc(value), "]"), else_=")"),
+            sa.case((sa.func.pg_catalog.upper_inc(value), "]"), else_=")"),
         ),
     )
 
@@ -1437,7 +1459,7 @@ def _array_text(
     )
     return sa.case(
         # unnest() does not keep the structure of arrays with more dimensions.
-        (sa.func.array_ndims(value) == 1, sa.cast(joined, sa.Text)),
+        (sa.func.pg_catalog.array_ndims(value) == 1, sa.cast(joined, sa.Text)),
         else_=_json_text(value),
     )
 
