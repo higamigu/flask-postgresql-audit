@@ -11,7 +11,7 @@ release.
 -   Do not call the getters for the actor, the client address and the metadata when `fetch_activity()` reads the activities of a row whose key is a `timestamptz`, range, multirange, `interval`, `bytea`, or an array of these (#217).
 -   Keep the pending objects of a `db.session` with its own `scopefunc` when the extension looks up the default schema, or `audit.verify(db=...)` the engine. Before, both could remove the session (#220).
 -   Read the activities of many instances with `fetch_activity([...])` in linear time. For 2,000 instances, this takes less than a second instead of several (#193).
--   Support `DocumentStaging` classes that are mapped with `registry.map_imperatively()`, and declarative ones with `__table__` instead of `__tablename__` (#110).
+-   Support `DocumentStaging` classes that are mapped with `registry.map_imperatively()`, and declarative ones with a `__table__` that has the staging columns (#110).
 
 ## 1.5.0 (2026-12-25)
 

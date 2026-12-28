@@ -5,7 +5,7 @@ from typing import Any, cast
 
 import pytest
 import sqlalchemy as sa
-from flask import Flask, current_app
+from flask import Flask, appcontext_popped, appcontext_pushed, current_app
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event, orm
 from sqlalchemy.orm import Mapped, mapped_column
@@ -413,3 +413,20 @@ class TestSessionsWithOwnScope:
             assert PostgreSQLAudit()._probe_database(app, db)[0] == "public"
             assert current_app.name == "other"
         assert apps == ["own-scope"]
+
+    def test_signals_of_the_context_are_balanced(self, app, db):
+        """A receiver may release something that it acquired in the other signal."""
+        received = []
+
+        def on_push(sender, **_) -> None:
+            received.append(("push", current_app.name))
+
+        def on_pop(sender, **_) -> None:
+            received.append(("pop", current_app.name))
+
+        with (
+            appcontext_pushed.connected_to(on_push, app),
+            appcontext_popped.connected_to(on_pop, app),
+        ):
+            PostgreSQLAudit()._probe_database(app, db)
+        assert received == [("push", "own-scope"), ("pop", "own-scope")]

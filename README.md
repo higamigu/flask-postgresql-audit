@@ -1360,7 +1360,8 @@ attach_listener()
 ```
 
 A class that is mapped imperatively works as well. `map_imperatively()` adds the
-staging columns that the table does not have. As always with this kind of mapping, the
+staging columns that the table does not have. If the table has one of them, it must be
+mapped by the name that `DocumentStaging` uses. As always with this kind of mapping, the
 class needs its own `__init__()`:
 
 ```python
@@ -1382,6 +1383,10 @@ invoice = sa.Table(
 )
 db.Model.registry.map_imperatively(Invoice, invoice)
 ```
+
+To audit such a class with the `Audit` mixin, map it before `audit.init_app()`.
+Otherwise, its changes are not recorded. A declarative model with `__table__` can use
+`DocumentStaging` if the table already has all staging columns except `revision_*`.
 
 The listener does not use the `actor_id_getter` given to `PostgreSQLAudit`. It
 defaults to `flask_login.current_user.id`; for anything else, pass the getter here

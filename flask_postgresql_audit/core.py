@@ -15,7 +15,7 @@ from weakref import WeakKeyDictionary, WeakSet, ref
 
 import sqlalchemy as sa
 from alembic_utils.replaceable_entity import ReplaceableEntity
-from flask import Flask, current_app, has_app_context
+from flask import Flask, appcontext_popped, current_app, has_app_context
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event, orm
 from sqlalchemy.dialects import postgresql
@@ -187,7 +187,10 @@ def _run_in_app_context(app: Flask, function: t.Callable[[], _T]) -> _T:
     def run() -> _T:
         # This context ends with the copy of the context variables.
         app.app_context().push()
-        return function()
+        try:
+            return function()
+        finally:
+            appcontext_popped.send(app, _async_wrapper=app.ensure_sync)
 
     return copy_context().run(run)
 

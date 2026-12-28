@@ -5,6 +5,7 @@ from inspect import getattr_static
 import sqlalchemy as sa
 from sqlalchemy import event, orm
 from sqlalchemy.dialects.postgresql import ENUM as PGEnum
+from sqlalchemy.exc import ArgumentError
 
 from flask_postgresql_audit.typing import OMap
 
@@ -34,13 +35,16 @@ def _revision_of_relationship(class_: type[t.Any]) -> "orm.Relationship[t.Any]":
         class_,
         uselist=False,
         foreign_keys=lambda: class_.__staging_fk_keys__,
-        remote_side=lambda: list(class_.__table__.primary_key.columns),
+        remote_side=lambda: list(
+            orm.class_mapper(class_, configure=False).local_table.primary_key
+        ),
         back_populates="revision",
     )
 
 
 class DocumentStaging:
     __staging_configured__: t.ClassVar[bool]
+    __staging_uses_table__: t.ClassVar[bool]
     __staging_fk_keys__: t.ClassVar[list[sa.ColumnClause[t.Any]]]
 
     __bump_transitions__: t.ClassVar[dict[Docstatus, Docstatus]] = {
@@ -59,10 +63,12 @@ class DocumentStaging:
         super().__init_subclass__(*args, **kwargs)
 
     @staticmethod
-    def _configure_staging_class(class_: type[t.Any]):
-        if not getattr(class_, "__staging_configured__", False):
-            table = class_.__table__
-
+    def _configure_staging_class(class_: type[t.Any], table: sa.Table):
+        # A class that is mapped to an existing table. Otherwise, the declarative mapping
+        # has replaced this attribute. The class can be mapped again to another table.
+        uses_table = _is_plain_attribute(class_, "docstatus")
+        class_.__staging_uses_table__ = uses_table
+        if uses_table or not getattr(class_, "__staging_configured__", False):
             pk_cols: list[sa.ColumnClause[t.Any]] = []
             fk_cols: list[sa.ColumnClause[t.Any]] = []
 
@@ -78,13 +84,18 @@ class DocumentStaging:
                     fk = sa.Column(fk_name, pk.type, nullable=True)
                     table.append_column(fk)
 
-                if not hasattr(class_, fk.key) and not hasattr(class_, fk.name):
+                if (
+                    not uses_table
+                    and not hasattr(class_, fk.key)
+                    and not hasattr(class_, fk.name)
+                ):
                     setattr(class_, fk.name, orm.mapped_column(pk.type, nullable=True))
 
                 pk_cols.append(pk)
                 fk_cols.append(fk)
 
-            fk_const_name = f"{table.name}_revision_fkey"
+            name = getattr(class_, "__tablename__", None) or table.name
+            fk_const_name = f"{name}_revision_fkey"
             fk_keys = {column.key for column in fk_cols}
             has_revision_fk = any(
                 isinstance(constraint, sa.ForeignKeyConstraint)
@@ -193,7 +204,8 @@ def _on_document_staging_mapper_instrument(
     mapper: orm.Mapper[t.Any], class_: type[t.Any]
 ) -> None:
     if issubclass(class_, DocumentStaging):
-        DocumentStaging._configure_staging_class(class_)
+        table = t.cast(sa.Table, mapper.local_table)
+        DocumentStaging._configure_staging_class(class_, table)
 
 
 event.listen(orm.Mapper, "instrument_class", _on_document_staging_mapper_instrument)
@@ -217,29 +229,52 @@ def _staging_columns() -> list[sa.Column[t.Any]]:
     ]
 
 
-def _is_unmapped(class_: type[t.Any], name: str) -> bool:
-    """Return whether the class still has the declaration of DocumentStaging itself.
+def _is_plain_attribute(class_: type[t.Any], name: str) -> bool:
+    """Return whether an attribute is not mapped, and may be replaced by a mapping.
 
-    A declarative mapping, or a property given to an imperative one, replaces it. Some are
-    only annotations, without an attribute.
+    That is the declaration of DocumentStaging itself, of which some are annotations
+    without an attribute, or the default value of a dataclass field.
     """
-    return getattr_static(class_, name, None) is vars(DocumentStaging).get(name)
+    attribute = getattr_static(class_, name, None)
+    return attribute is vars(DocumentStaging).get(name) or isinstance(
+        attribute, (Docstatus, str, datetime, type(None))
+    )
+
+
+def _add_property(
+    mapper: orm.Mapper[t.Any], name: str, prop: orm.MapperProperty[t.Any]
+) -> None:
+    # In the future, SQLAlchemy will not replace the default value of a dataclass field.
+    # It is not needed there, because __init__() has its own reference.
+    if name in vars(mapper.class_):
+        delattr(mapper.class_, name)
+    mapper.add_property(name, prop)
 
 
 def _on_document_staging_mapper_constructed(
     mapper: orm.Mapper[t.Any], class_: type[t.Any]
 ) -> None:
     """Map what only a declarative mapping takes from the attributes of the class."""
-    if not issubclass(class_, DocumentStaging) or not _is_unmapped(class_, "revision"):
+    if not issubclass(class_, DocumentStaging) or not class_.__staging_uses_table__:
         return
     table = t.cast(sa.Table, mapper.local_table)
+    names = {name for column in table.columns for name in (column.name, column.key)}
     for column in _staging_columns():
-        if _is_unmapped(class_, column.name) and column.name not in table.c:
-            table.append_column(column)
-            mapper.add_property(column.name, orm.column_property(column))
-    mapper.add_property("revision", _revision_relationship(class_))
-    if _is_unmapped(class_, "revision_of"):
-        mapper.add_property("revision_of", _revision_of_relationship(class_))
+        if not _is_plain_attribute(class_, column.name):
+            continue  # It is mapped, or the application has its own attribute.
+        if column.name in names:
+            # The listener would set an attribute that is not stored.
+            raise ArgumentError(
+                f"{class_.__name__} must map the column {column.name!r} of the table "
+                f"{table.name!r} as {column.name!r}, because DocumentStaging uses this "
+                "name; pass it in the properties of the mapping"
+            )
+        table.append_column(column)
+        _add_property(mapper, column.name, orm.column_property(column))
+    if _is_plain_attribute(class_, "revision"):
+        _add_property(mapper, "revision", _revision_relationship(class_))
+    if _is_plain_attribute(class_, "revision_of"):
+        _add_property(mapper, "revision_of", _revision_of_relationship(class_))
     # The listener compares the status with the old one, also if that is not loaded.
     event.listen(class_.docstatus, "set", _ignore_set, active_history=True)
 
