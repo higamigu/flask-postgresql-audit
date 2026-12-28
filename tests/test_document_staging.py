@@ -796,42 +796,60 @@ def test_columns_of_the_revision_must_be_mapped():
         )
 
 
+def staging_table(metadata, *skip: str):
+    return sa.Table(
+        "m",
+        metadata,
+        key_column(),
+        *(
+            sa.Column(name, sa.Enum(Docstatus) if name == "docstatus" else sa.String)
+            for name in (
+                *("docstatus", "created_by", "created_on", "submitted_by"),
+                *("submitted_on", "cancelled_by", "cancelled_on"),
+            )
+            if name not in skip
+        ),
+    )
+
+
 @pytest.mark.parametrize(
     "options",
     [
-        {"properties": {"status": "docstatus"}},
-        {"column_prefix": "_"},
-        {"include_properties": ["id"]},
-        {"exclude_properties": ["docstatus"]},
+        lambda table: {"properties": {"status": table.c.docstatus}},
+        lambda table: {"properties": {"author": table.c.created_by}},
+        lambda table: {"column_prefix": "_"},
+        lambda table: {"include_properties": ["id"]},
+        lambda table: {"exclude_properties": ["docstatus"]},
+        lambda table: {"exclude_properties": ["created_by"]},
     ],
-    ids=str,
+    ids=["status", "author", "prefix", "include", "exclude status", "exclude actor"],
 )
-def test_declarative_table_without_a_mapped_status(options):
-    """This was possible before 1.5.1."""
+def test_declarative_table_with_an_unmapped_column(options):
+    """With `__tablename__`, this was possible before 1.5.1. Without, nothing was."""
 
     class Base(DeclarativeBase):
         pass
 
-    table = sa.Table(
-        "m",
-        Base.metadata,
-        key_column(),
-        sa.Column("docstatus", sa.Enum(Docstatus)),
-        *(sa.Column(name, sa.String) for name in ("created_by", "submitted_by")),
-        *(sa.Column(name, sa.String) for name in ("created_on", "submitted_on")),
-        *(sa.Column(name, sa.String) for name in ("cancelled_by", "cancelled_on")),
-    )
-    options = dict(options)
-    if "properties" in options:
-        options["properties"] = {"status": table.c.docstatus}
-
-    class TableModel(Base, DocumentStaging):
-        __table__ = table  # ty: ignore[incompatible-attribute-override]
-        __tablename__ = "m"
-        __mapper_args__ = options
-
+    table = staging_table(Base.metadata)
+    attributes = {"__table__": table, "__mapper_args__": options(table)}
+    model = new_class(Base, DocumentStaging, __tablename__="m", **attributes)
     Base.registry.configure()
-    assert sa.inspect(TableModel).local_table is table
+    assert sa.inspect(model).local_table is table
+
+    with pytest.raises(ArgumentError, match="must map"):
+        new_class(Base, DocumentStaging, **attributes)
+
+
+def test_declarative_table_without_a_column():
+    class Base(DeclarativeBase):
+        pass
+
+    with pytest.raises(ArgumentError, match="created_by"):
+        new_class(
+            Base,
+            DocumentStaging,
+            __table__=staging_table(Base.metadata, "created_by"),
+        )
 
 
 def test_unknown_style_of_mapping_is_rejected(monkeypatch):
