@@ -12,6 +12,7 @@ release.
 -   Keep the pending objects of a `db.session` with its own `scopefunc` when the extension looks up the default schema, or `audit.verify(db=...)` the engine. Before, both could remove the session (#220).
 -   Read the activities of many instances with `fetch_activity([...])` in linear time. For 2,000 instances, this takes less than a second instead of several (#193).
 -   Support `DocumentStaging` classes that are mapped with `registry.map_imperatively()`, and declarative ones with a `__table__` that has the staging columns (#110).
+-   Autogenerate triggers for an excluded column whose name contains `:` only once, instead of in every migration, and also when `exclude` changes later (#216, contributed by @Aaqibhafeezkhan).
 
 ## 1.5.0 (2026-12-25)
 

@@ -151,6 +151,57 @@ class TestQuotedTableTriggers:
             row = session.execute(project.audit.fetch_activity(ColonExcluded)).one()
             assert row.changed_data == {"id": 1, "name": "visible"}
 
+    @pytest.mark.parametrize("table", ["colon_changed", "ColonChanged"])
+    def test_excluded_column_name_with_a_colon_can_change(self, tmp_path, table):
+        """Also ``PGTrigger`` finds these triggers in the database."""
+        with migration_project(tmp_path / "migrations") as project:
+
+            class Changed(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = table
+                id: Mapped[int] = mapped_column(primary_key=True)
+                name: Mapped[str | None] = mapped_column("a:b::c'd")
+
+            def exclude(columns: list[str]) -> None:
+                Changed.__audit_args__ = {"exclude": columns}
+                project.audit.pg_audit_entities.clear()
+                project.audit.setup_db()
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            for revision, columns in (
+                ("2", ["a:b::c'd"]),
+                ("3", []),
+                ("4", ["a:b::c'd"]),
+            ):
+                exclude(columns)
+                source = project.revision(revision)
+                assert source.split("def downgrade")[0].count("op.replace_entity(") == 3
+                project.upgrade()
+                project.check()
+                assert project.audit.verify().ok
+                project.downgrade("-1")
+                project.upgrade()
+                project.check()
+            project.apply_offline(command.downgrade, "4:2")
+            project.apply_offline(command.upgrade, "2:4")
+            project.check()
+
+            # A model that is no longer audited loses its triggers, once.
+            for identity in list(registry._entities):
+                if "audit_trigger" in identity:
+                    project.audit.pg_audit_entities.discard(
+                        registry._entities[identity]
+                    )
+                    del registry._entities[identity]
+            source = project.revision("5")
+            assert source.split("def downgrade")[0].count("op.drop_entity(") == 4
+            project.upgrade()
+            assert project.scalars(AUDIT_TRIGGERS) == []
+            project.downgrade("-1")
+            assert len(project.scalars(AUDIT_TRIGGERS)) == 1
+            project.downgrade("base")
+
     def test_other_triggers_in_quoted_schemas_are_left_alone(self, tmp_path):
         with migration_project(tmp_path / "migrations") as project:
             project.init_audit()

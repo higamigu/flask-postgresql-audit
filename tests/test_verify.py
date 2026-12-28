@@ -23,6 +23,53 @@ from tests.migration_project import migration_project
 
 
 class TestAuditVerify:
+    @pytest.mark.parametrize("isolation_level", ["READ COMMITTED", "AUTOCOMMIT"])
+    def test_accepts_colons_that_older_migrations_escaped(
+        self, tmp_path, isolation_level
+    ):
+        local_audit = PostgreSQLAudit(schema_name=audit.schema_name)
+        with migration_project(tmp_path / "m", local_audit) as project:
+
+            class Item(project.db.Model, Audit):  # ty: ignore[unsupported-base]
+                __tablename__ = "verify_colon"
+                __audit_args__: ClassVar[dict[str, Any]] = {"exclude": ["a:b"]}
+                id: Mapped[int] = mapped_column(primary_key=True)
+                secret: Mapped[str | None] = mapped_column("a:b")
+
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            prefix = f"{audit.schema_name}." if audit.schema_name else ""
+            engine = project.db.engine.execution_options(
+                isolation_level=isolation_level
+            )
+
+            def replace_insert_trigger(argument):
+                with project.db.engine.begin() as conn:
+                    definition = conn.scalar(
+                        sa.text(
+                            "SELECT pg_get_triggerdef(oid) FROM pg_trigger "
+                            "WHERE tgname = 'audit_trigger_insert' "
+                            "AND tgrelid = 'verify_colon'::regclass"
+                        )
+                    )
+                    start, _, _ = definition.partition("EXECUTE FUNCTION")
+                    conn.exec_driver_sql(
+                        "DROP TRIGGER audit_trigger_insert ON verify_colon"
+                    )
+                    conn.exec_driver_sql(
+                        f"{start}EXECUTE FUNCTION {prefix}create_activity('{argument}')"
+                    )
+
+            assert local_audit.verify(engine).ok
+            replace_insert_trigger(r"{a\:b}")
+            with engine.connect() as conn:
+                assert local_audit.verify(conn).ok
+            replace_insert_trigger(r"{a\:c}")
+            assert [issue.code for issue in local_audit.verify(engine).issues] == [
+                "stale_trigger"
+            ]
+
     def test_healthy_installation_passes_verify(self, tmp_path):
         local_audit = PostgreSQLAudit(schema_name=audit.schema_name)
         with migration_project(tmp_path / "m", local_audit) as project:
