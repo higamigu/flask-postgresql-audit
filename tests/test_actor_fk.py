@@ -607,3 +607,72 @@ class TestActorFkBehavior:
                 project.apply_offline(command.upgrade, "1:2")
                 project.apply_offline(command.downgrade, "2:1")
                 assert referred_tables() == ["member"]
+
+    def test_downgrade_changes_the_actor_before_the_activities(self, tmp_path):
+        """Audited writes lock pga_transaction before pga_activity."""
+
+        def define_models(db, *names: str) -> list[type]:
+            return [
+                type(
+                    name,
+                    (db.Model,),
+                    {
+                        "__tablename__": name.lower(),
+                        "id": sa.Column(sa.Integer, primary_key=True),
+                    },
+                )
+                for name in names
+            ]
+
+        first = PostgreSQLAudit(schema_name=audit.schema_name, actor_cls="Member")
+        second = PostgreSQLAudit(schema_name=audit.schema_name, actor_cls="Person")
+        prefix = f"{audit.schema_name}." if audit.schema_name else ""
+        with migration_project(tmp_path / "m", first) as project:
+            models = define_models(project.db, "Member")
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            with project.db.engine.begin() as connection:
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {prefix}pga_transaction "
+                    "ALTER native_transaction_id TYPE bigint USING 1"
+                )
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {prefix}pga_activity ADD COLUMN stray integer"
+                )
+            with project.next_version(second) as db:
+                models += define_models(db, "Member", "Person")
+                project.init_audit()
+                downgrade = project.revision("2").split("def downgrade")[1]
+                assert downgrade.index("pga_transaction DROP CONSTRAINT") < (
+                    downgrade.index("add_column('pga_activity'")
+                )
+                project.upgrade()
+                project.check()
+                project.downgrade("1")
+
+    @pytest.mark.parametrize("name", ["act%r", "act$$r"])
+    def test_actor_table_with_a_special_name(self, tmp_path, name):
+        def define_model(db) -> type:
+            attributes = {
+                "__tablename__": name,
+                "id": sa.Column(sa.Integer, primary_key=True),
+            }
+            return type("Member", (db.Model,), attributes)
+
+        first = PostgreSQLAudit(schema_name=audit.schema_name, actor_cls="Member")
+        second = PostgreSQLAudit(
+            schema_name=audit.schema_name, actor_cls="Member", actor_ondelete="SET NULL"
+        )
+        with migration_project(tmp_path / "m", first) as project:
+            models = [define_model(project.db)]
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            with project.next_version(second) as db:
+                models.append(define_model(db))
+                project.init_audit()
+                project.revision("2")
+                project.upgrade()
+                project.check()
+                project.downgrade("1")
