@@ -101,6 +101,17 @@ _DOLLAR_QUOTE_TAG = re.compile(
     r"(?<![\w$\x80-\U0010ffff])"
     r"\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_\x80-\U0010ffff]*)?\$"
 )
+# Each quoted part ends at the first quote that is not doubled or, after E, escaped. The
+# quantifiers are possessive, so that a long string takes linear time.
+_SQL_QUOTED = re.compile(
+    r"""(?P<comment>--[^\r\n]*+|/\*)"""
+    r"""|(?P<literal>(?<![\w$])[eE]'(?:[^'\\]++|\\.?|'')*+'?|'(?:[^']++|'')*+'?)"""
+    r"""|(?P<name>"(?:[^"]++|"")*+"?)"""
+    r"""|(?P<dollar>""" + _DOLLAR_QUOTE_TAG.pattern + r")",
+    re.DOTALL,
+)
+_SQL_COMMENT_MARK = re.compile(r"/\*|\*/")
+_SQL_LITERAL_START = re.compile(r"[eE]?'|\$[^$]*+\$")
 _DML_KEYWORDS = frozenset(
     {"insert", "update", "delete", "merge", "truncate", "copy", "call", "do"}
 )
@@ -130,13 +141,10 @@ _READING_NAME = re.compile(
     r"|right|rollup|row|row_number|select|sets|some|string_agg|substring|sum|then"
     r"|to_char|to_jsonb|trim|union|unnest|upper|using|values|varchar|when|where"
 )
-# Possessive, because trying every way to split several comments takes exponential time.
-_SQL_SPACE = r"(?:\s|/\*[\s\S]*?\*/|--[^\n]*(?:\n|\Z))*+"
-# PostgreSQL accepts some of these only before the first query of a transaction, and
+# The patterns below expect a statement without comments. PostgreSQL accepts some of these only before the first query of a transaction, and
 # under REPEATABLE READ, a query before LOCK takes the snapshot too early.
 _CONTROL_STATEMENT = re.compile(
-    _SQL_SPACE
-    + r"(?:set|reset|show|lock|savepoint|release|begin|start|commit|end|rollback"
+    r"\s*+(?:set|reset|show|lock|savepoint|release|begin|start|commit|end|rollback"
     r"|abort|prepare\s+transaction)\b",
     re.IGNORECASE,
 )
@@ -144,9 +152,7 @@ _DDL_KEYWORD = re.compile(r"\b(?:create|alter|drop)\b", re.IGNORECASE)
 # The settings end with the transaction, or when a savepoint is rolled back or the
 # settings are reset. This may match by accident, which only sends them once more.
 _ENDS_SETTINGS = re.compile(
-    r"(?:\A|;)"
-    + _SQL_SPACE
-    + r"(?:begin|start|commit|end|rollback|abort|prepare\s+transaction|reset|discard"
+    r"(?:\A|;)\s*+(?:begin|start|commit|end|rollback|abort|prepare\s+transaction|reset|discard"
     r"|set\b[^;]*\bdefault)\b",
     re.IGNORECASE,
 )
@@ -811,80 +817,58 @@ def is_session_modified(session: orm.Session):
     return modified
 
 
-def _strip_sql_literals_and_comments(sql: str) -> str:
-    chars: list[str] = []
+def _split_sql(sql: str) -> t.Iterator[tuple[str, str]]:
+    """Split a statement into comments, literals, quoted names and other code.
+
+    A part that is not terminated extends to the end. PostgreSQL rejects the statement.
+    """
     index = 0
-    length = len(sql)
-    while index < length:
-        char = sql[index]
-        if char == "-" and index + 1 < length and sql[index + 1] == "-":
-            index += 2
-            while index < length and sql[index] not in "\r\n":
-                index += 1
-            chars.append(" ")
-            continue
-        if char == "/" and index + 1 < length and sql[index + 1] == "*":
+    while (match := _SQL_QUOTED.search(sql, index)) is not None:
+        yield "code", sql[index : match.start()]
+        kind = t.cast(str, match.lastgroup)
+        index = match.end()
+        if match[0] == "/*":
             depth = 1
-            index += 2
-            while index < length and depth:
-                if sql.startswith("/*", index):
-                    depth += 1
-                    index += 2
-                elif sql.startswith("*/", index):
-                    depth -= 1
-                    index += 2
-                else:
-                    index += 1
-            chars.append(" ")
-            continue
-        if char == "'":
-            escape_string = (
-                index > 0
-                and sql[index - 1] in "eE"
-                and (
-                    index == 1
-                    or not (sql[index - 2].isalnum() or sql[index - 2] == "_")
-                )
-            )
-            index += 1
-            while index < length:
-                if escape_string and sql[index] == "\\":
-                    index += 2
-                elif sql[index] == "'":
-                    if index + 1 < length and sql[index + 1] == "'":
-                        index += 2
-                    else:
-                        index += 1
-                        break
-                else:
-                    index += 1
-            chars.append(" _literal_ ")
-            continue
-        if char == '"':
-            index += 1
-            while index < length:
-                if sql[index] == '"':
-                    if index + 1 < length and sql[index + 1] == '"':
-                        index += 2
-                    else:
-                        index += 1
-                        break
-                else:
-                    index += 1
-            chars.append(" _ident_ ")
-            continue
-        if char == "$":
-            match = _DOLLAR_QUOTE_TAG.match(sql, index)
-            if match is not None:
-                tag = match.group(0)
-                end = sql.find(tag, match.end())
-                if end != -1:
-                    index = end + len(tag)
-                    chars.append(" _literal_ ")
-                    continue
-        chars.append(char)
-        index += 1
-    return "".join(chars)
+            for mark in _SQL_COMMENT_MARK.finditer(sql, index):
+                depth += 1 if mark[0] == "/*" else -1
+                if not depth:
+                    index = mark.end()
+                    break
+            else:
+                index = len(sql)
+        elif kind == "dollar":
+            kind = "literal"
+            end = sql.find(match[0], index)
+            index = len(sql) if end == -1 else end + len(match[0])
+        yield kind, sql[match.start() : index]
+    yield "code", sql[index:]
+
+
+_SQL_PLACEHOLDERS = {"comment": " ", "literal": " _literal_ ", "name": " _ident_ "}
+
+
+def _strip_sql_literals_and_comments(sql: str) -> str:
+    return "".join(_SQL_PLACEHOLDERS.get(kind, text) for kind, text in _split_sql(sql))
+
+
+def _strip_sql_comments(sql: str, *, in_literals: bool = True) -> str:
+    """Remove comments, also from literals, because one can be the body of a DO block."""
+    parts: list[str] = []
+    for kind, text in _split_sql(sql):
+        if kind == "comment":
+            text = " "
+        elif kind == "literal" and in_literals:
+            start = t.cast(re.Match[str], _SQL_LITERAL_START.match(text)).end()
+            text = text[:start] + _strip_sql_comments(text[start:], in_literals=False)
+        parts.append(text)
+    return "".join(parts)
+
+
+def _ends_settings(sql: str) -> bool:
+    """Return whether a statement may undo the settings that were sent before it."""
+    if "/*" in sql or "--" in sql:
+        sql = _strip_sql_comments(sql)
+    return _ENDS_SETTINGS.search(sql) is not None
 
 
 def _skip_sql_parens(tokens: list[str], index: int) -> int:
@@ -1036,18 +1020,16 @@ _UNTRANSLATED: t.Any = {**_NOT_STREAMED, "schema_translate_map": {None: None}}
 
 def _may_write(sql: str) -> bool:
     """Return whether a statement may change a table, directly or in a function."""
-    # A comment or a string may contain a semicolon, or anything that looks like a write.
-    if _CONTROL_STATEMENT.match(sql) and all(
-        not part.strip() or _CONTROL_STATEMENT.match(part)
-        for part in _strip_sql_literals_and_comments(sql).split(";")
-    ):
-        return False
-    if _WRITE_KEYWORD.search(sql):
-        return True
-    return any(
+    if _WRITE_KEYWORD.search(sql) is None and not any(
         match["schema"] is not None
         or _READING_NAME.fullmatch(match["name"].lower()) is None
         for match in _FUNCTION_CALL.finditer(sql)
+    ):
+        return False
+    # A comment or a string may contain a semicolon, or anything that looks like a write.
+    return not all(
+        not part.strip() or _CONTROL_STATEMENT.match(part)
+        for part in _strip_sql_literals_and_comments(sql).split(";")
     )
 
 
@@ -3038,7 +3020,7 @@ class PostgreSQLAudit:
             context is not None
             and (context.isinsert or context.isupdate or context.isdelete)
         )
-        is_ended = not is_dml and _ENDS_SETTINGS.search(statement) is not None
+        is_ended = not is_dml and _ends_settings(statement)
         # It may change the audit tables or the trigger function.
         is_ddl = not is_dml and _DDL_KEYWORD.search(statement) is not None
         if (is_dml or _may_write(statement)) and not self._is_audit_table_dml(context):

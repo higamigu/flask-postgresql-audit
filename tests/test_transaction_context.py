@@ -52,6 +52,7 @@ RESETS = [
     "reset /* a */ all;",
     "RESET flask_pga.actor_id; RESET flask_pga.enable_audit",
     'RESET "flask_pga"."enable_audit"; RESET "flask_pga"."actor_id"',
+    "/* a /* b */ c */ RESET ALL",
     "SET flask_pga.actor_id TO DEFAULT; SET flask_pga.enable_audit = DEFAULT",
 ]
 
@@ -996,6 +997,7 @@ class TestSentStatements:
         [
             "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; -- before the update",
             "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE /* ; route='/update' */",
+            "/* a /* b */ ; update */ SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
         ],
     )
     def test_transaction_settings_with_comments_can_come_first(self, statement):
@@ -1270,10 +1272,39 @@ class TestStreamedResults:
         ("SAVEPOINT a$$; UPDATE a SET b = 1; RELEASE SAVEPOINT a$$", True),
         ("SAVEPOINT é$b$; UPDATE a SET b = 1; RELEASE SAVEPOINT é$b$", True),
         ("SET LOCAL x = $é$; UPDATE a$é$", False),
+        ("/* a /* b */ ; update */ SET LOCAL x = 1", False),
+        ("/* a /* b */ */ UPDATE a SET b = 1", True),
+        ("-- a\r/* b */ SET LOCAL x = 'f(1)'", False),
     ],
 )
 def test_statements_that_may_write(sql, expected):
     assert _may_write(sql) is expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("COMMIT", True),
+        ("/* a /* b */ c */ RESET ALL", True),
+        ("SELECT 1; /* a /* b */ c */ commit", True),
+        ("SELECT 1; -- a\n rollback", True),
+        ("SET /* ; */ x TO DEFAULT", True),
+        ("SELECT '/*'; COMMIT; SELECT '*/'", True),
+        ("SELECT $a$ /* $a$; COMMIT /* b */", True),
+        (r"SELECT E'\' /*'; COMMIT /* b */", True),
+        ('SELECT "/*"; COMMIT /* b */', True),
+        # A DO block can end the transaction too.
+        ("DO $$ BEGIN PERFORM 1; COMMIT; END $$", True),
+        ("DO $$ BEGIN PERFORM 1; /* a /* b */ c */ COMMIT; END $$", True),
+        ("DO 'BEGIN PERFORM 1; -- a\nCOMMIT; END'", True),
+        ("SELECT 1", False),
+        ("SELECT 1 /* ; COMMIT */", False),
+        ("SELECT 1 /* a /* b */ ; COMMIT */", False),
+        ("SELECT 1 -- ; COMMIT", False),
+    ],
+)
+def test_statements_that_end_the_settings(sql, expected):
+    assert core._ends_settings(sql) is expected
 
 
 @pytest.mark.parametrize(
@@ -1284,14 +1315,32 @@ def test_statements_that_may_write(sql, expected):
         " " * 9000 + "SELECT 1",
         f"SET LOCAL a.b = '{'(' * 200_000}'",
         "SET LOCAL a = 1; " * 10_000,
+        f"SELECT '{';/*' * 100_000}'",
+        f"SELECT '{';/*' * 100_000}' /* a */",
+        "SELECT 1 /* " + ";/*" * 100_000,
+        f"SET LOCAL a.b = '{';/*' * 100_000}(' /* a */",
+        "SELECT '" + "".join(f"$a{n}$" for n in range(50_000)) + "' /* a */",
+        "SELECT '" + "''" * 200_000 + "' /* a */",
     ],
-    ids=["literal", "comments", "spaces", "setting", "settings"],
+    ids=[
+        "literal",
+        "comments",
+        "spaces",
+        "setting",
+        "settings",
+        "unterminated comments in a literal",
+        "unterminated comments in a literal, and a comment",
+        "nested comments",
+        "unterminated comments in a setting",
+        "dollar signs",
+        "quotes",
+    ],
 )
 def test_long_statement_is_searched_quickly(sql):
     """Such as a file in hexadecimal digits. This took minutes or longer."""
     started = time.perf_counter()
     assert not _may_write(sql)
-    assert not core._ENDS_SETTINGS.search(sql)
+    assert not core._ends_settings(sql)
     assert time.perf_counter() - started < 2
 
 
