@@ -15,6 +15,7 @@ release.
 -   Autogenerate triggers for an excluded column whose name contains `:` only once, instead of in every migration, and also when `exclude` changes later (#216, contributed by @Aaqibhafeezkhan).
 -   Lock the tables in the same statement that changes a foreign key of `pga_activity` or `pga_transaction`. Before, a migration on a connection in `AUTOCOMMIT` mode could deadlock with audited writes (#213).
 -   Drop the foreign key to the old actor table before the table itself if a migration changes `actor_cls` and drops the table (#214).
+-   Create your own `alembic_utils` views and functions that call an audit function, such as `jsonb_diff()`, after the audit functions if the same migration creates both. Before, autogenerate or the migration failed (#79).
 
 ## 1.5.0 (2026-12-25)
 

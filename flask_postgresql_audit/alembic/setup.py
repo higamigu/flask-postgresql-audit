@@ -62,6 +62,56 @@ _other_audit_hidden_identities: set[str] = set()
 _CREATE_ACTIVITY_CALL = re.compile(r"\bcreate_activity\s*\(", re.IGNORECASE)
 
 
+# The audit functions that exist only while alembic_utils compares the entities of the
+# application, which creates each of them to read its definition.
+_SAVEPOINT = "flask_pga_simulated"
+_simulated_identities: set[str] = set()
+
+
+def _simulate_audit_functions(
+    connection: Connection, upgrade_ops: ops.UpgradeOps
+) -> None:
+    """Create new audit functions for a view, for example, that calls one of them."""
+    functions = [
+        op.target
+        for op in upgrade_ops.ops
+        if isinstance(op, CreateOp) and isinstance(op.target, PGFunction)
+    ]
+    statements = [
+        str(entity.to_sql_statement_create())
+        for entity in registry.entities()
+        if not _is_audit_entity(entity) and _checks_references(entity)
+    ]
+    if not any(_refers_to(sql, item) for sql in statements for item in functions):
+        return
+    connection.exec_driver_sql(f"SAVEPOINT {_SAVEPOINT}")
+    _simulated_identities.update(function.identity for function in functions)
+    for op in upgrade_ops.ops:
+        if isinstance(op, SchemaCreate):
+            schema = quote_identifier(op.schema_name, schema=True)
+            connection.exec_driver_sql(f"CREATE SCHEMA {schema}")
+    # The tables that they refer to may not exist yet.
+    name = "check_function_bodies"
+    current = connection.scalar(sa.select(sa.func.current_setting(name)))
+    connection.execute(sa.select(sa.func.set_config(name, "off", True)))
+    for function in functions:
+        connection.execute(function.to_sql_statement_create())
+    connection.execute(sa.select(sa.func.set_config(name, current, True)))
+
+
+def _end_simulation(connection: Connection | None, upgrade_ops: ops.UpgradeOps) -> None:
+    if connection is None or not _simulated_identities:
+        return
+    connection.exec_driver_sql(f"ROLLBACK TO SAVEPOINT {_SAVEPOINT}")
+    # They are not in the registry, so alembic_utils proposes to drop them.
+    upgrade_ops.ops[:] = [
+        op
+        for op in upgrade_ops.ops
+        if not (isinstance(op, DropOp) and op.target.identity in _simulated_identities)
+    ]
+    _simulated_identities.clear()
+
+
 def _is_audit_trigger(target: object) -> bool:
     return (
         isinstance(target, PGTrigger)
@@ -75,6 +125,7 @@ def restore_blind_entities() -> None:
         registry._entities.pop(identity, None)
     _temporary_registry_identities.clear()
     _other_audit_hidden_identities.clear()
+    _simulated_identities.clear()
     if _blind_entities:
         for entity in _blind_entities:
             registry._entities[entity.identity] = entity
@@ -416,6 +467,8 @@ def compare_audit_schema(
         if privilege_op := public_execute_revoke_op(connection, schema_name):
             upgrade_ops.ops.append(privilege_op)
 
+        _simulate_audit_functions(connection, upgrade_ops)
+
 
 @comparators.dispatch_for("schema", priority=DispatchPriority.LAST)
 def finalize_audit_operations(
@@ -425,6 +478,7 @@ def finalize_audit_operations(
 ) -> None:
     """Correct operations proposed by Alembic and alembic_utils."""
     try:
+        _end_simulation(autogen_context.connection, upgrade_ops)
         audit, state = _find_audit_state(autogen_context)
         if audit is None:
             # No audit owns this target metadata (e.g. pga_audit=None, ambiguous
@@ -750,6 +804,69 @@ def _drops_reference_to_dropped_table(
     )
 
 
+_DOLLAR_QUOTED = re.compile(r"\$(\w*)\$.*?\$\1\$", re.DOTALL)
+_LANGUAGE = re.compile(r"\blanguage\s+'?(\w+)", re.IGNORECASE)
+_NAME = r'(?:"(?:[^"]|"")+"|[\w$]+)'
+
+
+def _checks_references(entity: ReplaceableEntity) -> bool:
+    """Return whether everything that an entity refers to must exist before it.
+
+    PostgreSQL does not check the body of a function in another language than SQL.
+    """
+    if not isinstance(entity, PGFunction):
+        return True
+    language = _LANGUAGE.search(_DOLLAR_QUOTED.sub(" ", entity.definition))
+    return language is None or language[1].lower() == "sql"
+
+
+def _refers_to(sql: str, entity: ReplaceableEntity) -> bool:
+    name = re.escape(entity.signature.split("(", 1)[0].strip())
+    pattern = rf'(?:({_NAME})\s*\.\s*)?(?<![\w$"])"?{name}"?(?![\w$"])'
+    for match in re.finditer(pattern, sql, re.IGNORECASE):
+        schema = match[1]
+        if schema is None:
+            return True
+        is_quoted = schema.startswith('"')
+        schema = schema[1:-1].replace('""', '"') if is_quoted else schema.lower()
+        if schema == entity.schema:
+            return True
+    return False
+
+
+def _find_users_of_new_audit_functions(
+    operation_list: list[ops.MigrateOperation],
+) -> set[int]:
+    """Return the ids of operations that need an audit function of this migration.
+
+    These create views or functions of the application, for example, also if they only
+    refer to another one of them that needs an audit function.
+    """
+    required: list[ReplaceableEntity] = [
+        op.target
+        for op in operation_list
+        if isinstance(op, CreateOp)
+        and isinstance(op.target, PGFunction)
+        and _is_audit_entity(op.target)
+    ]
+    if not required:
+        return set()
+    candidates: dict[int, tuple[ReplaceableEntity, str]] = {}
+    for op in operation_list:
+        if isinstance(op, (CreateOp, ReplaceOp)):
+            entity = op.target
+            if not _is_audit_entity(entity) and _checks_references(entity):
+                candidates[id(op)] = entity, str(entity.to_sql_statement_create())
+    found: set[int] = set()
+    while required:
+        entity = required.pop()
+        for key, (candidate, sql) in candidates.items():
+            if key not in found and _refers_to(sql, entity):
+                found.add(key)
+                required.append(candidate)
+    return found
+
+
 def _reorder_ops(operation_list: list[ops.MigrateOperation]):
     dropping_activity = any(
         isinstance(op, ops.DropTableOp) and op.table_name == "pga_activity"
@@ -785,6 +902,8 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
         else _split_activity_fk_ops(operation_list)
     )
 
+    after_audit_functions = _find_users_of_new_audit_functions(items)
+
     # Keep the migration's lock acquisition order aligned with live writers
     # (audited tables -> pga_transaction -> pga_activity):
     # - Run ALTER TABLE pga_transaction after CREATE TRIGGER so adding columns
@@ -798,6 +917,8 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
             return 5.0
         if isinstance(op, RowKeyFunctionOp):
             return 5.5
+        if id(op) in after_audit_functions:
+            return 3.5
         if delay_tx_modify:
             if (
                 isinstance(op, ops.ModifyTableOps)
@@ -950,16 +1071,14 @@ def reorder_migration_ops(context, revision, directives: list[MigrationScript]):
     2. Trigger drops, before their tables are dropped
     3. Table, index, constraint and unrelated entity operations, with those on
        ``pga_transaction`` before those on ``pga_activity``
-    4. Audit functions, create_activity() privilege revocation, then audit
-       triggers
+    4. Audit functions, other entities that need one of them, create_activity()
+       privilege revocation, then audit triggers
     5. ``row_key`` reordering, together with the function it belongs to
     6. Audit function drops
     7. Schema drops
 
-    Only audit entities and ``PGTrigger``s are reordered. Other
-    ``alembic_utils`` entities keep their generated order, so a user entity
-    that calls an audit function in the same migration must be registered or
-    ordered after the audit entities.
+    Other ``alembic_utils`` entities keep their generated order, unless PostgreSQL
+    accepts them only after an audit function that the same migration creates.
     """
     apply_xid8_type_changes(directives)
 
