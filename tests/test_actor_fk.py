@@ -6,6 +6,7 @@ import uuid
 
 import pytest
 import sqlalchemy as sa
+from alembic import command
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy.dialects.postgresql import UUID
@@ -380,8 +381,6 @@ class TestActorFkBehavior:
         `--sql` mode, and create-only uses SHARE ROW EXCLUSIVE on the actor table."""
         from typing import ClassVar
 
-        from alembic import command
-
         actor_schema = "My Auth"
         first = PostgreSQLAudit(
             schema_name=audit.schema_name,
@@ -560,3 +559,51 @@ class TestActorFkBehavior:
             assert len(fks) == 1
             assert fks[0]["options"].get("ondelete") is None
             project.upgrade()
+
+    @pytest.mark.parametrize("is_audited", [False, True])
+    @pytest.mark.parametrize("autocommit", [False, True])
+    @pytest.mark.parametrize("is_new", [True, False])
+    def test_switching_actor_cls_and_dropping_the_old_table(
+        self, tmp_path, is_new, autocommit, is_audited
+    ):
+        """The foreign key must be dropped before the table that it refers to."""
+        bases = (Audit,) if is_audited else ()
+
+        models = []  # The registry of SQLAlchemy keeps only weak references.
+
+        def define_models(db, *names: str) -> None:
+            for name in names:
+                attributes = {
+                    "__tablename__": name.lower(),
+                    "id": sa.Column(sa.Integer, primary_key=True),
+                }
+                models.append(type(name, (db.Model, *bases), attributes))
+
+        def referred_tables() -> list[str]:
+            keys = sa.inspect(project.db.engine).get_foreign_keys(
+                "pga_transaction", schema=audit.schema_name or "public"
+            )
+            return [key["referred_table"] for key in keys]
+
+        first = PostgreSQLAudit(schema_name=audit.schema_name, actor_cls="Member")
+        second = PostgreSQLAudit(schema_name=audit.schema_name, actor_cls="Person")
+        with migration_project(tmp_path / "m", first) as project:
+            define_models(project.db, "Member", *([] if is_new else ["Person"]))
+            project.init_audit()
+            project.revision("1")
+            project.upgrade()
+            with project.next_version(second) as db:
+                define_models(db, "Person")
+                project.init_audit()
+                project.revision("2")
+                if autocommit:
+                    project.execution_options = {"isolation_level": "AUTOCOMMIT"}
+                for _ in range(2):
+                    project.upgrade()
+                    assert referred_tables() == ["person"]
+                    project.check()
+                    project.downgrade("1")
+                    assert referred_tables() == ["member"]
+                project.apply_offline(command.upgrade, "1:2")
+                project.apply_offline(command.downgrade, "2:1")
+                assert referred_tables() == ["member"]

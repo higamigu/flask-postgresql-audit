@@ -14,6 +14,7 @@ release.
 -   Support `DocumentStaging` classes that are mapped with `registry.map_imperatively()`, and declarative ones with a `__table__` that has the staging columns (#110).
 -   Autogenerate triggers for an excluded column whose name contains `:` only once, instead of in every migration, and also when `exclude` changes later (#216, contributed by @Aaqibhafeezkhan).
 -   Lock the tables in the same statement that changes a foreign key of `pga_activity` or `pga_transaction`. Before, a migration on a connection in `AUTOCOMMIT` mode could deadlock with audited writes (#213).
+-   Drop the foreign key to the old actor table before the table itself if a migration changes `actor_cls` and drops the table (#214).
 
 ## 1.5.0 (2026-12-25)
 
