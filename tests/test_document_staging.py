@@ -1,16 +1,19 @@
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.exc import SAWarning
+from sqlalchemy.exc import ArgumentError, SAWarning
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
     configure_mappers,
     mapped_column,
+    relationship,
 )
 from sqlalchemy.orm import registry as orm_registry
 from sqlalchemy.orm.instrumentation import manager_of_class
@@ -379,6 +382,184 @@ class TestDocumentStagingImperativeMapping:
         db.session.add(invoice)
         db.session.flush()
         assert invoice.docstatus == Docstatus.DRAFT
+
+    def test_own_relationships_are_used(self, registry):
+        """The columns are added also if the application maps the relationships."""
+
+        def properties(table):
+            keys: dict[str, Any] = {
+                "foreign_keys": table.c.revision_id,
+                "uselist": False,
+            }
+            return {
+                "revision": relationship(
+                    "ImperativeDocument",
+                    back_populates="revision_of",
+                    lazy="selectin",
+                    **keys,
+                ),
+                "revision_of": relationship(
+                    "ImperativeDocument",
+                    back_populates="revision",
+                    remote_side=table.c.id,
+                    **keys,
+                ),
+            }
+
+        model = self.make_document(
+            registry, sa.Column("revision_id", sa.Integer), properties=properties
+        )
+        assert model.revision.property.lazy == "selectin"
+        registry.metadata.create_all(db.session.connection())
+        document = model(id=1)
+        document.bump()
+        db.session.add(document)
+        db.session.flush()
+        assert document.docstatus == Docstatus.SUBMITTED
+        assert document.submitted_on is not None
+
+    @pytest.mark.parametrize(
+        ("column", "options"),
+        [
+            (
+                sa.Column("created_by", sa.String),
+                {"properties": lambda table: {"author": table.c.created_by}},
+            ),
+            (sa.Column("created_by", sa.String, key="author"), {}),
+            (sa.Column("created_by", sa.String), {"column_prefix": "_"}),
+            (sa.Column("docstatus", sa.String), {"exclude_properties": ["docstatus"]}),
+        ],
+        ids=["other property", "other key", "prefix", "excluded"],
+    )
+    def test_column_that_would_not_be_filled_is_rejected(
+        self, registry, column, options
+    ):
+        """The listener sets the attributes of DocumentStaging by their names."""
+        with pytest.raises(ArgumentError, match=f"as {column.name!r}"):
+            self.make_document(registry, column._copy(), **options)
+
+    def test_dataclass_with_fields_for_the_columns(self, registry):
+        @dataclass(eq=False)
+        class DataDocument(DocumentStaging):
+            title: str
+            docstatus: Any = Docstatus.DRAFT
+            created_by: Any = None
+            revision: Any = None
+
+        table = sa.Table(
+            "data_document",
+            registry.metadata,
+            sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column("title", sa.String),
+        )
+        registry.map_imperatively(DataDocument, table)
+        registry.configure()
+        registry.metadata.create_all(db.session.connection())
+        document = DataDocument("a")
+        document.bump()
+        db.session.add(document)
+        db.session.flush()
+        row = db.session.execute(sa.select(table)).one()
+        assert row.docstatus == Docstatus.SUBMITTED
+        assert row.submitted_on is not None
+        assert DataDocument.revision.property.back_populates == "revision_of"
+
+    def test_attribute_of_the_application_is_kept(self, registry):
+        class OwnAttribute(DocumentStaging):
+            @property
+            def created_by(self):
+                return "nobody"
+
+            @created_by.setter
+            def created_by(self, value):
+                pass
+
+        table = sa.Table(
+            "own_attribute",
+            registry.metadata,
+            sa.Column("id", sa.Integer, primary_key=True),
+        )
+        registry.map_imperatively(OwnAttribute, table)
+        assert "created_by" not in table.c
+        assert OwnAttribute().created_by == "nobody"
+
+    def test_column_prefix(self, registry):
+        model = self.make_document(registry, column_prefix="_")
+        registry.metadata.create_all(db.session.connection())
+        document, revision = model(_id=1), model(_id=2)
+        document.docstatus = Docstatus.CANCELLED
+        document.revise(revision)
+        db.session.add(document)
+        db.session.flush()
+        assert revision._revision_id == 1
+        assert not hasattr(revision, "revision_id")
+
+    def test_class_can_be_mapped_again(self):
+        class Remapped(DocumentStaging):
+            pass
+
+        for name in ("first", "second"):
+            registry = orm_registry()
+            table = sa.Table(
+                name, registry.metadata, sa.Column("id", sa.Integer, primary_key=True)
+            )
+            registry.map_imperatively(Remapped, table)
+            registry.configure()
+            assert {"docstatus", "revision_id"} <= set(table.c.keys())
+            assert len(table.foreign_key_constraints) == 1
+            registry.dispose()
+
+    def test_only_subclasses_of_a_shared_table(self, registry):
+        class Paper:
+            pass
+
+        class Letter(Paper, DocumentStaging):
+            pass
+
+        class Memo(Paper, DocumentStaging):
+            pass
+
+        table = sa.Table(
+            "imperative_paper",
+            registry.metadata,
+            sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column("kind", sa.String),
+        )
+        registry.map_imperatively(Paper, table, polymorphic_on="kind")
+        for class_ in (Letter, Memo):
+            registry.map_imperatively(
+                class_, inherits=Paper, polymorphic_identity=class_.__name__
+            )
+        registry.configure()
+        assert len(table.foreign_key_constraints) == 1
+        registry.metadata.create_all(db.session.connection())
+        documents = [Letter(), Memo()]
+        for document in documents:
+            document.bump()
+        db.session.add_all(documents)
+        db.session.flush()
+        db.session.expire_all()
+        assert [document.docstatus for document in documents] == (
+            [Docstatus.SUBMITTED] * 2
+        )
+
+
+def test_name_of_the_constraint_follows_the_class():
+    """Also if the table gets another name, as before 1.5.1."""
+
+    class Base(DeclarativeBase):
+        @classmethod
+        def __table_cls__(cls, name, *args, **kwargs):
+            return sa.Table(f"app_{name}", *args, **kwargs)
+
+    class PrefixedDocument(Base, DocumentStaging):
+        __tablename__ = "prefixed_document"
+        id: Mapped[int] = mapped_column(primary_key=True)
+
+    (constraint,) = Base.metadata.tables[
+        "app_prefixed_document"
+    ].foreign_key_constraints
+    assert constraint.name == "prefixed_document_revision_fkey"
 
 
 def test_declarative_model_can_name_a_column():
