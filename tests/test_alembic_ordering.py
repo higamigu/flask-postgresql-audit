@@ -568,18 +568,14 @@ def test_drop_activity_fk_is_ordered_after_triggers():
         reorder_migration_ops(None, None, [directive])
         ordered = directive.upgrade_ops.ops
         trigger_idx = next(i for i, o in enumerate(ordered) if isinstance(o, CreateOp))
-        fk_drop_idx = next(
-            i
-            for i, o in enumerate(ordered)
-            if isinstance(o, ops.ModifyTableOps)
-            and any(isinstance(sub, ops.DropConstraintOp) for sub in o.ops)
-        )
-        assert fk_drop_idx > trigger_idx
-        lock_op = ordered[fk_drop_idx - 1]
-        assert isinstance(lock_op, ops.ExecuteSQLOp)
+        fk_drop = ordered[-1]
+        assert len(ordered) - 1 > trigger_idx
+        assert isinstance(fk_drop, ops.ExecuteSQLOp)
+        # In one statement, because AUTOCOMMIT mode ends a lock with its statement.
         assert (
-            lock_op.sqltext == "DO $$ BEGIN LOCK TABLE pga_transaction, pga_activity "
-            "IN ACCESS EXCLUSIVE MODE; END $$"
+            fk_drop.sqltext == "DO $$ BEGIN LOCK TABLE pga_transaction, pga_activity "
+            "IN ACCESS EXCLUSIVE MODE; ALTER TABLE pga_activity DROP CONSTRAINT "
+            "pga_activity_transaction_id_fkey; END $$"
         )
 
     # Custom/quoted schema gets properly quoted table names in LOCK TABLE.
@@ -605,12 +601,14 @@ def test_drop_activity_fk_is_ordered_after_triggers():
     )
     reorder_migration_ops(None, None, [quoted_directive])
     q_ordered = quoted_directive.upgrade_ops.ops
-    assert isinstance(q_ordered[0], ops.ExecuteSQLOp)
-    assert (
-        q_ordered[0].sqltext == 'DO $$ BEGIN LOCK TABLE "Audit-Log".pga_transaction, '
-        '"Audit-Log".pga_activity IN ACCESS EXCLUSIVE MODE; END $$'
-    )
-    assert q_ordered[1] is quoted_drop_fk
+    assert [op.sqltext for op in q_ordered] == [
+        (
+            'DO $$ BEGIN LOCK TABLE "Audit-Log".pga_transaction, '
+            '"Audit-Log".pga_activity IN ACCESS EXCLUSIVE MODE; '
+            'ALTER TABLE "Audit-Log".pga_activity DROP CONSTRAINT '
+            "pga_activity_transaction_id_fkey; END $$"
+        )
+    ]
 
     # Creating the pga_activity -> pga_transaction FK also runs after triggers
     # (and splits from unrelated pga_activity ops) and uses ACCESS EXCLUSIVE lock.
@@ -653,18 +651,14 @@ def test_drop_activity_fk_is_ordered_after_triggers():
         c_trigger_idx = next(
             i for i, o in enumerate(c_ordered) if isinstance(o, CreateOp)
         )
-        c_fk_idx = next(
-            i
-            for i, o in enumerate(c_ordered)
-            if isinstance(o, ops.ModifyTableOps)
-            and any(isinstance(sub, ops.CreateForeignKeyOp) for sub in o.ops)
-        )
-        assert c_fk_idx > c_trigger_idx
-        c_lock_op = c_ordered[c_fk_idx - 1]
-        assert isinstance(c_lock_op, ops.ExecuteSQLOp)
+        c_fk = c_ordered[-1]
+        assert len(c_ordered) - 1 > c_trigger_idx
+        assert isinstance(c_fk, ops.ExecuteSQLOp)
         assert (
-            c_lock_op.sqltext == "DO $$ BEGIN LOCK TABLE pga_transaction, pga_activity "
-            "IN ACCESS EXCLUSIVE MODE; END $$"
+            c_fk.sqltext == "DO $$ BEGIN LOCK TABLE pga_transaction, pga_activity "
+            "IN ACCESS EXCLUSIVE MODE; ALTER TABLE pga_activity ADD CONSTRAINT "
+            "pga_activity_transaction_id_fkey FOREIGN KEY(transaction_id) "
+            "REFERENCES pga_transaction (id); END $$"
         )
 
 
@@ -755,7 +749,9 @@ def test_pga_transaction_column_add_and_drop_ordering_around_triggers_and_functi
     assert up.index(add_extra) < up.index(
         next(o for o in up if isinstance(o, ReplaceOp))
     )
-    assert up.index(next(o for o in up if isinstance(o, ReplaceOp))) < up.index(drop_fk)
+    # The foreign key changes last, together with the lock.
+    assert isinstance(up[-1], ops.ExecuteSQLOp)
+    assert "DROP CONSTRAINT pga_activity_transaction_id_fkey" in up[-1].sqltext
 
     down = directive.downgrade_ops.ops
     assert down.index(next(o for o in down if isinstance(o, DropOp))) < down.index(
@@ -764,7 +760,8 @@ def test_pga_transaction_column_add_and_drop_ordering_around_triggers_and_functi
     assert down.index(next(o for o in down if isinstance(o, RevertOp))) < down.index(
         drop_extra
     )
-    assert down.index(drop_extra) < down.index(create_fk)
+    assert isinstance(down[-1], ops.ExecuteSQLOp)
+    assert "ADD CONSTRAINT pga_activity_transaction_id_fkey" in down[-1].sqltext
 
 
 def _downgrade_db_to_1_4_layout(project: Any, prefix: str, tables: tuple[str, ...]):

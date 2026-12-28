@@ -50,6 +50,8 @@ class MigrationProject:
         self.directory = directory
         self.audit = audit
         self.include_schemas = True
+        # Of the connection that upgrades and downgrades.
+        self.execution_options: dict[str, t.Any] = {}
         # Schemas to compare, like the include_name example in README.md.
         self.compared_schemas: set[str | None] | None = None
         self.db = SQLAlchemy()
@@ -64,10 +66,37 @@ class MigrationProject:
     def init_audit(self) -> None:
         self.audit.init_app(self.app, self.db)
 
+    @contextlib.contextmanager
+    def next_version(self, audit: PostgreSQLAudit) -> Generator[SQLAlchemy]:
+        """Replace the application by one with other models, on the same database.
+
+        Define the models on the ``SQLAlchemy`` object, then call ``init_audit()``.
+        """
+        previous = self.app, self.db, self.audit
+        self.audit.remove_listeners()
+        self.app, self.db, self.audit = (
+            Flask(f"{self.app.name}-next"),
+            SQLAlchemy(),
+            audit,
+        )
+        self.app.config.update(previous[0].config)
+        self.db.init_app(self.app)
+        try:
+            with self.app.app_context():
+                yield self.db
+        finally:
+            audit.remove_listeners()
+            with self.app.app_context():
+                self.db.engine.dispose()
+            self.app, self.db, self.audit = previous
+
     def _run(self, action, *args, output: io.StringIO | None = None, **kwargs) -> None:
         config = Config(output_buffer=output)
         config.set_main_option("script_location", str(self.directory))
-        with self.db.engine.begin() as connection:
+        engine = self.db.engine
+        if action in (command.upgrade, command.downgrade):
+            engine = engine.execution_options(**self.execution_options)
+        with engine.begin() as connection:
             config.attributes["connection"] = connection
             config.attributes["target_metadata"] = self.db.metadata
             config.attributes["include_schemas"] = self.include_schemas

@@ -13,6 +13,7 @@ release.
 -   Read the activities of many instances with `fetch_activity([...])` in linear time. For 2,000 instances, this takes less than a second instead of several (#193).
 -   Support `DocumentStaging` classes that are mapped with `registry.map_imperatively()`, and declarative ones with a `__table__` that has the staging columns (#110).
 -   Autogenerate triggers for an excluded column whose name contains `:` only once, instead of in every migration, and also when `exclude` changes later (#216, contributed by @Aaqibhafeezkhan).
+-   Lock the tables in the same statement that changes a foreign key of `pga_activity` or `pga_transaction`. Before, a migration on a connection in `AUTOCOMMIT` mode could deadlock with audited writes (#213).
 
 ## 1.5.0 (2026-12-25)
 
