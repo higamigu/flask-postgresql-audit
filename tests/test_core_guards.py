@@ -1,12 +1,13 @@
 import logging
+import threading
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 import sqlalchemy as sa
-from flask import Flask
+from flask import Flask, current_app
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import orm
+from sqlalchemy import event, orm
 from sqlalchemy.orm import Mapped, mapped_column
 
 from flask_postgresql_audit import Audit, PostgreSQLAudit, core
@@ -351,3 +352,64 @@ def test_database_check_on_an_engine_that_streams_results(caplog):
     assert schema == "public"
     assert int(version) >= 140000
     assert caplog.messages == []
+
+
+class TestSessionsWithOwnScope:
+    """The end of an application context removes the current session of its database."""
+
+    @pytest.fixture
+    def app(self):
+        app = Flask("own-scope")
+        app.config["SQLALCHEMY_DATABASE_URI"] = DefaultConfig.SQLALCHEMY_DATABASE_URI
+        return app
+
+    @pytest.fixture
+    def db(self, app):
+        db = SQLAlchemy(app, session_options={"scopefunc": threading.get_ident})
+        yield db
+        db.session.remove()
+        with app.app_context():
+            db.engine.dispose()
+
+    @pytest.fixture
+    def pending(self, db):
+        class Item(db.Model):
+            __tablename__ = "own_scope_item"
+            id: Mapped[int] = mapped_column(primary_key=True)
+
+        item = Item(id=1)
+        db.session.add(item)
+        return item
+
+    def test_first_use_keeps_pending_objects(self, app, db, pending):
+        audit = PostgreSQLAudit()
+        audit.init_app(app, db)
+        try:
+            with app.app_context():
+                audit._resolve_default_schema()
+                assert pending in db.session
+        finally:
+            audit.remove_listeners()
+
+    def test_verify_keeps_pending_objects(self, app, db, pending):
+        audit = PostgreSQLAudit(default_schema="public")
+        audit.init_app(app, db)
+        try:
+            with Flask("other").app_context():
+                audit.verify(db=db)
+                assert pending in db.session
+        finally:
+            audit.remove_listeners()
+
+    def test_connects_in_the_context_of_the_application(self, app, db):
+        apps = []
+
+        def on_connect(*_) -> None:
+            apps.append(current_app.name)
+
+        with app.app_context():
+            event.listen(db.engine, "do_connect", on_connect)
+        with Flask("other").app_context():
+            assert PostgreSQLAudit()._probe_database(app, db)[0] == "public"
+            assert current_app.name == "other"
+        assert apps == ["own-scope"]

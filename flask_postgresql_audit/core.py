@@ -9,7 +9,7 @@ import threading
 import typing as t
 from collections.abc import Mapping
 from contextlib import closing, contextmanager, suppress
-from contextvars import ContextVar, Token
+from contextvars import ContextVar, Token, copy_context
 from datetime import UTC, datetime, timedelta
 from weakref import WeakKeyDictionary, WeakSet, ref
 
@@ -171,6 +171,24 @@ _ENDS_SETTINGS = re.compile(
     r"|set\b[^;]*\bdefault)\b",
     re.IGNORECASE,
 )
+
+
+_T = t.TypeVar("_T")
+
+
+def _run_in_app_context(app: Flask, function: t.Callable[[], _T]) -> _T:
+    """Call a function in the context of an application, without its teardown.
+
+    The teardown would remove the current session of the database. If the application has
+    set ``scopefunc``, that can be the one that the caller uses.
+    """
+
+    def run() -> _T:
+        # This context ends with the copy of the context variables.
+        app.app_context().push()
+        return function()
+
+    return copy_context().run(run)
 
 
 class _DisabledSessions:
@@ -1052,6 +1070,41 @@ _NOT_STREAMED: t.Any = {"stream_results": False, "yield_per": None}
 # The trigger functions name the audit schema explicitly, so the audit tables must not
 # follow a schema_translate_map.
 _UNTRANSLATED: t.Any = {**_NOT_STREAMED, "schema_translate_map": {None: None}}
+
+
+def _probe_server(db: SQLAlchemy) -> tuple[str | None, t.Any]:
+    """Return the current schema and the version of the server."""
+
+    def query(connection: sa.Connection) -> tuple[str | None, t.Any]:
+        version = connection.scalar(
+            sa.text("SHOW server_version_num"), execution_options=_NOT_STREAMED
+        )
+        schema = connection.scalar(
+            sa.text("SELECT current_schema()"), execution_options=_NOT_STREAMED
+        )
+        return schema, version
+
+    engine = db.engine
+    if isinstance(engine, sa.Engine):
+        creator = getattr(engine.pool, "_creator", None)
+        if callable(creator):
+            probe_pool = sa.pool.NullPool(
+                creator, _dispatch=t.cast(t.Any, engine.pool.dispatch)
+            )
+            probe_engine = sa.Engine(probe_pool, engine.dialect, engine.url)
+            probe_engine.dispatch = t.cast(t.Any, engine.dispatch)
+            probe_engine._has_events = engine._has_events
+            probe_engine._execution_options = engine._execution_options
+        else:
+            probe_engine = sa.create_engine(engine.url, poolclass=sa.pool.NullPool)
+        # NullPool closes the connection on exit; do not call dispose(),
+        # which would fire the application's engine_disposed listeners.
+        with probe_engine.connect() as connection:
+            return query(connection)
+    with engine.connect() as connection:
+        result = query(connection)
+        connection.detach()
+    return result
 
 
 def _may_write(sql: str) -> bool:
@@ -2030,47 +2083,8 @@ class PostgreSQLAudit:
     def _probe_database(
         self, app: Flask, db: SQLAlchemy, *, has_override: bool = False
     ) -> tuple[str | None, t.Any]:
-        schema: str | None = None
-        version: t.Any = None
         try:
-            with app.app_context():
-                engine = db.engine
-                if isinstance(engine, sa.Engine):
-                    creator = getattr(engine.pool, "_creator", None)
-                    if callable(creator):
-                        probe_pool = sa.pool.NullPool(
-                            creator, _dispatch=t.cast(t.Any, engine.pool.dispatch)
-                        )
-                        probe_engine = sa.Engine(probe_pool, engine.dialect, engine.url)
-                        probe_engine.dispatch = t.cast(t.Any, engine.dispatch)
-                        probe_engine._has_events = engine._has_events
-                        probe_engine._execution_options = engine._execution_options
-                    else:
-                        probe_engine = sa.create_engine(
-                            engine.url, poolclass=sa.pool.NullPool
-                        )
-                    # NullPool closes the connection on exit; do not call dispose(),
-                    # which would fire the application's engine_disposed listeners.
-                    with probe_engine.connect() as connection:
-                        version = connection.scalar(
-                            sa.text("SHOW server_version_num"),
-                            execution_options=_NOT_STREAMED,
-                        )
-                        schema = connection.scalar(
-                            sa.text("SELECT current_schema()"),
-                            execution_options=_NOT_STREAMED,
-                        )
-                else:
-                    with engine.connect() as connection:
-                        version = connection.scalar(
-                            sa.text("SHOW server_version_num"),
-                            execution_options=_NOT_STREAMED,
-                        )
-                        schema = connection.scalar(
-                            sa.text("SELECT current_schema()"),
-                            execution_options=_NOT_STREAMED,
-                        )
-                        connection.detach()
+            schema, version = _run_in_app_context(app, lambda: _probe_server(db))
         except (SQLAlchemyError, OSError, RuntimeError) as exc:
             if has_override:
                 logger.warning(

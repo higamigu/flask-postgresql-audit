@@ -526,7 +526,12 @@ def verify_audit(
     db: SQLAlchemy | None = None,
 ) -> VerificationReport:
     """Inspect PostgreSQL catalogs and report missing, disabled, stale, or orphaned audit objects."""
-    from .core import ImproperlyConfigured, _database_states, _resolve_session
+    from .core import (
+        ImproperlyConfigured,
+        _database_states,
+        _resolve_session,
+        _run_in_app_context,
+    )
 
     if db is not None:
         state = _database_states.get(db)
@@ -548,8 +553,7 @@ def verify_audit(
         if has_app_context() and current_app.extensions.get("sqlalchemy") is target_db:
             engine = target_db.engine
         elif target_app is not None:
-            with target_app.app_context():
-                engine = target_db.engine
+            engine = _run_in_app_context(target_app, lambda: target_db.engine)
         else:
             engine = target_db.engine
         with engine.connect() as conn:
