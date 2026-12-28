@@ -563,10 +563,14 @@ class TestActorFkBehavior:
     @pytest.mark.parametrize("is_audited", [False, True])
     @pytest.mark.parametrize("autocommit", [False, True])
     @pytest.mark.parametrize("is_new", [True, False])
+    @pytest.mark.parametrize("other_change", [None, "new table", "xid8"])
     def test_switching_actor_cls_and_dropping_the_old_table(
-        self, tmp_path, is_new, autocommit, is_audited
+        self, tmp_path, other_change, is_new, autocommit, is_audited
     ):
-        """The foreign key must be dropped before the table that it refers to."""
+        """The foreign key must be dropped before the table that it refers to.
+
+        A downgrade must create that table before the foreign key.
+        """
         bases = (Audit,) if is_audited else ()
 
         models = []  # The registry of SQLAlchemy keeps only weak references.
@@ -592,10 +596,25 @@ class TestActorFkBehavior:
             project.init_audit()
             project.revision("1")
             project.upgrade()
+            if other_change == "xid8":  # The layout of releases before 1.3.3
+                prefix = f"{audit.schema_name}." if audit.schema_name else ""
+                project.execute(
+                    f"ALTER TABLE {prefix}pga_transaction "
+                    "ALTER native_transaction_id TYPE bigint USING 1"
+                )
+                project.execute(
+                    f"ALTER TABLE {prefix}pga_activity ADD COLUMN stray integer"
+                )
             with project.next_version(second) as db:
                 define_models(db, "Person")
+                if other_change == "new table":
+                    define_models(db, "Invoice")
                 project.init_audit()
-                project.revision("2")
+                downgrade = project.revision("2").split("def downgrade")[1]
+                restored_key = downgrade.index("pga_transaction DROP CONSTRAINT")
+                assert downgrade.index("create_table('member'") < restored_key
+                if other_change == "xid8":  # Audited writes lock them in this order.
+                    assert restored_key < downgrade.index("add_column('pga_activity'")
                 if autocommit:
                     project.execution_options = {"isolation_level": "AUTOCOMMIT"}
                 for _ in range(2):

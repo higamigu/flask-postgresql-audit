@@ -797,6 +797,15 @@ def _dropped_references(op: ops.MigrateOperation) -> set[str | None]:
     return tables
 
 
+def _created_references(op: ops.MigrateOperation) -> set[str]:
+    """Return the tables that the foreign keys created on pga_transaction refer to."""
+    if not isinstance(op, ops.ModifyTableOps) or op.table_name != "pga_transaction":
+        return set()
+    return {
+        sub.referent_table for sub in op.ops if isinstance(sub, ops.CreateForeignKeyOp)
+    }
+
+
 def _is_drop_of_table(op: ops.MigrateOperation, tables: set[str | None]) -> bool:
     return isinstance(op, ops.DropTableOp) and (
         op.table_name in tables or None in tables
@@ -824,8 +833,9 @@ def _checks_references(entity: ReplaceableEntity) -> bool:
     """
     if not isinstance(entity, PGFunction):
         return True
-    language = _LANGUAGE.search(_DOLLAR_QUOTED.sub(" ", entity.definition))
-    return language is None or language[1].lower() == "sql"
+    # An argument or a column may also have the name "language".
+    names = _LANGUAGE.findall(_DOLLAR_QUOTED.sub(" ", entity.definition))
+    return not names or "sql" in map(str.lower, names)
 
 
 def _refers_to(sql: str, entity: ReplaceableEntity) -> bool:
@@ -893,7 +903,6 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
         for op in operation_list
     )
     has_xid8 = any(_op_uses_xid8(op) for op in operation_list)
-    has_drop_table = any(isinstance(op, ops.DropTableOp) for op in operation_list)
     delay_activity_fk = not dropping_activity and not creating_activity
     delay_tx_modify = (
         not dropping_transaction
@@ -932,10 +941,6 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
                 isinstance(op, ops.ModifyTableOps)
                 and op.table_name == "pga_transaction"
             ):
-                if has_drop_table and any(
-                    isinstance(sub, ops.DropConstraintOp) for sub in op.ops
-                ):
-                    return 2.0
                 only_drops_columns = bool(op.ops) and all(
                     isinstance(sub, ops.DropColumnOp) for sub in op.ops
                 )
@@ -974,15 +979,8 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
             operations.remove(tx_op)
             operations.insert(act_idx, tx_op)
 
-    for op in [op for op in operations if _drops_reference_to_dropped_table(op, items)]:
-        # After the table of a new foreign key is created, and before the one of the old
-        # foreign key is dropped.
+    def move(op: ops.MigrateOperation, index: int) -> None:
         operations.remove(op)
-        index = next(
-            index
-            for index, other in enumerate(operations)
-            if _is_drop_of_table(other, _dropped_references(op))
-        )
         operations.insert(index, op)
         # Keep the lock order from above.
         for other in reversed(operations[:index]):
@@ -993,6 +991,23 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
             ):
                 operations.remove(other)
                 operations.insert(operations.index(op) + 1, other)
+
+    # After the table of a new foreign key is created, and before the one of the old
+    # foreign key is dropped.
+    for op in list(operations):
+        if _drops_reference_to_dropped_table(op, items):
+            others = [other for other in operations if other is not op]
+            dropped = _dropped_references(op)
+            move(
+                op,
+                next(i for i, x in enumerate(others) if _is_drop_of_table(x, dropped)),
+            )
+        created = _created_references(op)
+        for index in range(len(operations) - 1, operations.index(op), -1):
+            other = operations[index]
+            if isinstance(other, ops.CreateTableOp) and other.table_name in created:
+                move(op, index)
+                break
 
     if delay_activity_fk or (not creating_transaction and not dropping_transaction):
         locked: list[ops.MigrateOperation] = []
