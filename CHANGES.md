@@ -3,6 +3,10 @@
 Here you can see the full list of changes between each Flask-PostgreSQL-Audit
 release.
 
+## Unreleased
+
+-   Document that `DISCARD ALL` in `AUTOCOMMIT` mode needs psycopg 3.3.5 or newer, or connections without prepared statements. The minimum version of psycopg stays the same (#209).
+
 ## 1.5.0 (2026-12-25)
 
 -   Extend `fetch_activity()` with primary-key lookup (`pk=...`, supporting single and composite PKs and deleted records without an extra `SELECT`) and optional `verbs`, `actor_id`, `transaction_id`, `since`, `until`, and `changed_columns` filters (#61).
