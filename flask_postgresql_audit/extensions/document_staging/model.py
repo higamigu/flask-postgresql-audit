@@ -324,7 +324,7 @@ def _add_staging_properties(
 def _on_document_staging_mapper_constructed(
     mapper: orm.Mapper[t.Any], class_: type[t.Any]
 ) -> None:
-    """Check that the values of an imperatively mapped class are stored."""
+    """Check that the values of a class with an existing table are stored."""
     if not issubclass(class_, DocumentStaging):
         return
     status = getattr_static(class_, "docstatus")
@@ -332,7 +332,9 @@ def _on_document_staging_mapper_constructed(
         is_declarative = hasattr(_mapping_config(class_), "declared_columns")
         if status is vars(DocumentStaging)["docstatus"] and not is_declarative:
             raise ArgumentError(f"DocumentStaging cannot map {class_.__name__}")
-        return
+        if hasattr(class_, "__tablename__"):
+            # These could lose values before 1.5.1, too. An error would break them.
+            return
     for column in _staging_columns():
         name = column.name
         if not mapper.has_property(name) and not _has_own_descriptor(class_, name):
