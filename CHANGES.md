@@ -10,6 +10,7 @@ release.
 -   Recognize statements such as `SET TRANSACTION`, `RESET ALL` and `COMMIT` after a nested comment. Before, `SET TRANSACTION` could fail there because the actor was sent first, and later writes could lose their actor. Also search a statement with many `;/*` in linear time (#202).
 -   Do not call the getters for the actor, the client address and the metadata when `fetch_activity()` reads the activities of a row whose key is a `timestamptz`, range, multirange, `interval`, `bytea`, or an array of these (#217).
 -   Keep the pending objects of a `db.session` with its own `scopefunc` when the extension looks up the default schema, or `audit.verify(db=...)` the engine. Before, both could remove the session (#220).
+-   Read the activities of many instances with `fetch_activity([...])` in linear time. For 2,000 instances, this takes less than a second instead of several (#193).
 
 ## 1.5.0 (2026-12-25)
 

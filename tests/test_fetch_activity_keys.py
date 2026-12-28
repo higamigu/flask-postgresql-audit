@@ -1,5 +1,6 @@
 """How fetch_activity() finds the activities of an instance."""
 
+import re
 import typing as t
 from datetime import UTC, date, datetime, timedelta
 
@@ -442,6 +443,27 @@ class TestIndexes:
         condition = plan.split("ix_pga_activity_row", 1)[1]
         assert "jsonb_hash_extended" in condition.split("Index Cond:", 1)[1]
 
+    @staticmethod
+    def conditions_of_activities(plan: str) -> str:
+        """Return the conditions that PostgreSQL evaluates for each activity."""
+        assert "ix_pga_activity_row" in plan
+        lines = [
+            line for line in plan.splitlines() if re.search(r"(Cond|Filter):", line)
+        ]
+        assert any("Index Cond:" in line and "jsonb_hash" in line for line in lines)
+        return "\n".join(lines)
+
+    def test_keys_of_many_instances_are_calculated_once(self):
+        """Not once per activity, which takes quadratic time (#193)."""
+        articles = [StringKeyArticle(id=f"key {n}") for n in range(3)]
+        db.session.add_all(articles)
+        db.session.flush()
+
+        plan = self.plan(audit.fetch_activity(articles))
+
+        assert "to_jsonb" not in self.conditions_of_activities(plan)
+        assert "jsonb_build_array" not in self.conditions_of_activities(plan)
+
     @pytest.mark.parametrize("count", [1, 3])
     def test_keys_that_depend_on_settings_are_calculated_once(self, count):
         """Not once per activity, because the expressions are expensive."""
@@ -452,10 +474,7 @@ class TestIndexes:
 
         plan = self.plan(statement, "reading")
 
-        assert "ix_pga_activity_row" in plan
-        index, rest = plan.split("ix_pga_activity_row", 1)[1].split("Filter:", 1)
-        assert "jsonb_hash_extended" in index.split("Index Cond:", 1)[1]
-        assert "regexp_replace" not in rest.split("\n", 1)[0]
+        assert "regexp_replace" not in self.conditions_of_activities(plan)
 
     @pytest.mark.parametrize(
         ("type_", "value"),
