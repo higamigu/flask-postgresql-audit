@@ -9,7 +9,10 @@ from alembic_utils.pg_trigger import PGTrigger
 from alembic_utils.reversible_op import CreateOp, DropOp, ReplaceOp
 
 from flask_postgresql_audit.alembic.schema import SchemaDrop, drop_schema
-from flask_postgresql_audit.alembic.setup import reorder_migration_ops
+from flask_postgresql_audit.alembic.setup import (
+    _checks_references,
+    reorder_migration_ops,
+)
 
 
 def _audit_trigger(on_entity: str = "public.foo") -> PGTrigger:
@@ -40,6 +43,21 @@ def _reorder(upgrade=None, downgrade=None):
     )
     reorder_migration_ops(None, None, [cast(Any, directive)])
     return directive
+
+
+@pytest.mark.parametrize(
+    ("definition", "expected"),
+    [
+        ("RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$", True),
+        ("RETURNS text AS $$ SELECT 'x' $$ LANGUAGE 'sql'", True),
+        ("RETURNS TABLE(language text) LANGUAGE sql AS $$ SELECT 'x' $$", True),
+        ("RETURNS TABLE(language text) LANGUAGE plpgsql AS $$ BEGIN END $$", False),
+        ("RETURNS text AS $$ -- language sql $$ LANGUAGE plpgsql", False),
+    ],
+)
+def test_postgresql_checks_only_the_references_of_sql_functions(definition, expected):
+    function = PGFunction(schema="public", signature="f()", definition=definition)
+    assert _checks_references(function) is expected
 
 
 class TestReorderMigrationOps:
