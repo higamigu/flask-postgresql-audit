@@ -719,6 +719,37 @@ def _change_foreign_keys(
 _ddl_dialect = postgresql.dialect(paramstyle="named")
 
 
+def _dropped_references(op: ops.MigrateOperation) -> set[str | None]:
+    """Return the tables that the foreign keys dropped on pga_transaction refer to.
+
+    None stands for any table, if the operation does not tell.
+    """
+    tables: set[str | None] = set()
+    if isinstance(op, ops.ModifyTableOps) and op.table_name == "pga_transaction":
+        for sub in filter(_is_foreign_key_drop, op.ops):
+            try:
+                existing = sub.reverse()
+            except ValueError:
+                existing = None
+            tables.add(getattr(existing, "referent_table", None))
+    return tables
+
+
+def _is_drop_of_table(op: ops.MigrateOperation, tables: set[str | None]) -> bool:
+    return isinstance(op, ops.DropTableOp) and (
+        op.table_name in tables or None in tables
+    )
+
+
+def _drops_reference_to_dropped_table(
+    op: ops.MigrateOperation, operation_list: list[ops.MigrateOperation]
+) -> bool:
+    tables = _dropped_references(op)
+    return bool(tables) and any(
+        _is_drop_of_table(other, tables) for other in operation_list
+    )
+
+
 def _reorder_ops(operation_list: list[ops.MigrateOperation]):
     dropping_activity = any(
         isinstance(op, ops.DropTableOp) and op.table_name == "pga_activity"
@@ -813,6 +844,17 @@ def _reorder_ops(operation_list: list[ops.MigrateOperation]):
         ):
             operations.remove(tx_op)
             operations.insert(act_idx, tx_op)
+
+    for op in [op for op in operations if _drops_reference_to_dropped_table(op, items)]:
+        # After the table of a new foreign key is created, and before the one of the old
+        # foreign key is dropped.
+        operations.remove(op)
+        index = next(
+            index
+            for index, other in enumerate(operations)
+            if _is_drop_of_table(other, _dropped_references(op))
+        )
+        operations.insert(index, op)
 
     if delay_activity_fk or (not creating_transaction and not dropping_transaction):
         locked: list[ops.MigrateOperation] = []
