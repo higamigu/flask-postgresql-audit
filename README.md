@@ -1359,6 +1359,30 @@ class Article(db.Model, DocumentStaging):
 attach_listener()
 ```
 
+A class that is mapped imperatively works as well. `map_imperatively()` adds the
+staging columns that the table does not have. As always with this kind of mapping, the
+class needs its own `__init__()`:
+
+```python
+import sqlalchemy as sa
+
+from flask_postgresql_audit.extensions.document_staging import DocumentStaging
+
+
+class Invoice(DocumentStaging):
+    def __init__(self, number: str) -> None:
+        self.number = number
+
+
+invoice = sa.Table(
+    "invoice",
+    db.metadata,
+    sa.Column("id", sa.Integer, primary_key=True),
+    sa.Column("number", sa.String),
+)
+db.Model.registry.map_imperatively(Invoice, invoice)
+```
+
 The listener does not use the `actor_id_getter` given to `PostgreSQLAudit`. It
 defaults to `flask_login.current_user.id`; for anything else, pass the getter here
 too: `attach_listener(actor_id_getter=my_actor_id)`.
