@@ -833,15 +833,23 @@ class TestResetSettings:
 
     @pytest.mark.parametrize("statement", [*RESETS, "DISCARD ALL"])
     def test_auditing_stays_off_in_autocommit_mode(self, row_id, statement):
-        options = {"isolation_level": "AUTOCOMMIT"}
-        with Session(db.engine) as session:
-            connection = session.connection(execution_options=options)
+        # DISCARD ALL also drops prepared statements, which psycopg before 3.3.5 does
+        # not notice in autocommit mode.
+        is_psycopg = db.engine.dialect.driver == "psycopg"
+        engine = sa.create_engine(
+            db.engine.url,
+            isolation_level="AUTOCOMMIT",
+            connect_args={"prepare_threshold": None} if is_psycopg else {},
+        )
+        with Session(engine) as session:
+            connection = session.connection()
             with audit.disable(session):
                 insert_directly(session, row_id)
                 for part in statement.split(";"):
                     if part:
                         connection.exec_driver_sql(part)
                 rename_directly(session, row_id, "b")
+        engine.dispose()
         assert actors(row_id) == []
 
 

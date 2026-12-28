@@ -52,6 +52,11 @@ SQLALCHEMY_DATABASE_URI = "postgresql+psycopg://user:password@localhost/database
 SQLALCHEMY_DATABASE_URI = "postgresql+psycopg2://user:password@localhost/database"
 ```
 
+With psycopg before 3.3.5, the statements after a `DISCARD ALL` in `AUTOCOMMIT` mode can fail
+with `prepared statement ... does not exist`. This also happens without this package. If you
+use `DISCARD ALL` there, install psycopg 3.3.5 or newer, or turn prepared statements off with
+`prepare_threshold=None`.
+
 The extension requires Python 3.11 or newer and is tested on Python 3.11 through
 3.15.
 
