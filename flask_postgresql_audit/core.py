@@ -1657,30 +1657,33 @@ def _has_row_key(
 
     Compare the hash as well, for the index: see activity_model_factory().
     """
-    if all(
-        _recorded_text(column) is None
+    if any(
+        _recorded_text(column) is not None
         for column in mapper.local_table.c
         if column.primary_key
     ):
+        select_keys = _select_row_keys(mapper, identities)
+    else:
         row_keys = [_row_key_expression(mapper, identity) for identity in identities]
-        return sa.and_(
-            _row_key_hash(row_key).in_([_row_key_hash(key) for key in row_keys]),
-            row_key.in_(row_keys),
-        )
-    # These expressions are expensive. In a subquery, PostgreSQL calculates them only
-    # once, instead of once per activity.
-    keys = _select_row_keys(mapper, identities).subquery("keys")
-
-    def any_of(key: sa.ColumnElement[t.Any]) -> sa.ColumnElement[t.Any]:
-        return sa.any_(
-            sa.func.array(
-                sa.select(key).scalar_subquery(), type_=postgresql.ARRAY(key.type)
+        if len(row_keys) == 1:
+            return sa.and_(
+                _row_key_hash(row_key).in_([_row_key_hash(row_keys[0])]),
+                row_key.in_(row_keys),
             )
-        )
-
+        array = postgresql.array(row_keys)
+        select_keys = sa.select(sa.func.unnest(array, type_=JSONB).label("row_key"))
+    # In a subquery, PostgreSQL calculates the keys only once, instead of once per
+    # activity. The index needs an array, but searching that takes linear time, so find
+    # the key itself in the rows of the subquery, which PostgreSQL can hash. Without
+    # IS TRUE, it may join the subquery and calculate it for each activity again.
+    keys = select_keys.subquery("keys")
+    hashes = sa.func.array(
+        sa.select(_row_key_hash(keys.c.row_key)).scalar_subquery(),
+        type_=postgresql.ARRAY(sa.BigInteger),
+    )
     return sa.and_(
-        _row_key_hash(row_key) == any_of(_row_key_hash(keys.c.row_key)),
-        row_key == any_of(keys.c.row_key),
+        _row_key_hash(row_key) == sa.any_(hashes),
+        row_key.in_(sa.select(keys.c.row_key)).is_(sa.true()),
     )
 
 
