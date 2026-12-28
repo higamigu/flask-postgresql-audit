@@ -13,7 +13,7 @@ release.
 -   Read the activities of many instances with `fetch_activity([...])` in linear time. For 2,000 instances, this takes less than a second instead of several (#193).
 -   Support `DocumentStaging` classes that are mapped with `registry.map_imperatively()`, and declarative ones with a `__table__` that has the staging columns (#110).
 -   Autogenerate triggers for an excluded column whose name contains `:` only once, instead of in every migration, and also when `exclude` changes later (#216, contributed by @Aaqibhafeezkhan).
--   Lock the tables in the same statement that changes a foreign key of `pga_activity` or `pga_transaction`. Before, a migration on a connection in `AUTOCOMMIT` mode could deadlock with audited writes (#213).
+-   Lock the tables in the same statement that changes a foreign key of `pga_activity` or `pga_transaction`. Before, a migration on a connection in `AUTOCOMMIT` mode released the locks too early, so dropping or creating the foreign key of `pga_activity` could deadlock with audited writes (#213).
 -   Drop the foreign key to the old actor table before the table itself if a migration changes `actor_cls` and drops the table (#214).
 -   Create your own `alembic_utils` views and functions that call an audit function, such as `jsonb_diff()`, after the audit functions if the same migration creates both. Before, autogenerate or the migration failed (#79).
 

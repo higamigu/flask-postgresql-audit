@@ -807,6 +807,8 @@ def _created_references(op: ops.MigrateOperation) -> set[str]:
 
 
 def _is_drop_of_table(op: ops.MigrateOperation, tables: set[str | None]) -> bool:
+    # Not by schema: the reflected foreign key has none if the table is in any schema of
+    # the search_path. Another table with this name only makes the change run earlier.
     return isinstance(op, ops.DropTableOp) and (
         op.table_name in tables or None in tables
     )
