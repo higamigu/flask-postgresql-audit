@@ -156,8 +156,9 @@ _READING_CATALOG_NAME = re.compile(
     r"abs|array_ndims|concat_ws|encode|isempty|isfinite|lower_inc|lpad"
     r"|regexp_replace|replace|sign|timezone|upper_inc"
 )
-# The patterns below expect a statement without comments. PostgreSQL accepts some of these only before the first query of a transaction, and
-# under REPEATABLE READ, a query before LOCK takes the snapshot too early.
+# The patterns below expect a statement without comments. PostgreSQL accepts some of these
+# only before the first query of a transaction, and under REPEATABLE READ, a query before
+# LOCK takes the snapshot too early.
 _CONTROL_STATEMENT = re.compile(
     r"\s*+(?:set|reset|show|lock|savepoint|release|begin|start|commit|end|rollback"
     r"|abort|prepare\s+transaction)\b",
@@ -913,11 +914,12 @@ def _ends_settings(sql: str) -> bool:
     """Return whether a statement may undo the settings that were sent before it."""
     if not any(mark in sql for mark in ("/*", "--", "\\")):
         return _ENDS_SETTINGS.search(sql) is not None
-    # A literal can be the body of a DO block, which may have comments of its own.
+    # A literal can be the body of a DO block, which may have comments of its own. After
+    # DO, only a semicolon can lead to a match.
     literals = (
         f"DO {_literal_value(text)}"
         for kind, text in _split_sql(sql)
-        if kind == "literal"
+        if kind == "literal" and (";" in text or "\\" in text)
     )
     return any(
         _ENDS_SETTINGS.search(_strip_sql_comments(text)) is not None
