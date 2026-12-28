@@ -36,7 +36,7 @@ from .tables import (
     discard_unchanged_foreign_keys,
     skip_existing_activity_indexes,
 )
-from .trigger import discard_unquoted_trigger_drops
+from .trigger import correct_trigger_ops
 from .xid8 import (
     XID8AlterColumnOp,
     add_xid8_using_clauses,
@@ -475,7 +475,7 @@ def finalize_audit_operations(
         # Alembic derives the downgrade from these operations.
         skip_existing_activity_indexes(upgrade_ops)
         add_xid8_using_clauses(upgrade_ops)
-        discard_unquoted_trigger_drops(upgrade_ops)
+        correct_trigger_ops(upgrade_ops)
         add_docstatus_enum_op(upgrade_ops)
     finally:
         restore_blind_entities()

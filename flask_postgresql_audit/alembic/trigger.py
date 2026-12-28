@@ -10,7 +10,7 @@ import re
 from alembic.operations import ops
 from alembic_utils.pg_trigger import PGTrigger
 from alembic_utils.replaceable_entity import ReplaceableEntity
-from alembic_utils.reversible_op import DropOp
+from alembic_utils.reversible_op import DropOp, ReplaceOp
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -97,7 +97,10 @@ class QuotedPGTrigger(PGTrigger, ReplaceableEntity):
 
     @classmethod
     def from_database(cls, sess: Session, schema: str) -> "list[QuotedPGTrigger]":
-        """Return package triggers that need custom rendering."""
+        """Return all triggers of this package.
+
+        One that does not need this class now may need it after the migration.
+        """
         rows = sess.execute(
             text(
                 """
@@ -123,32 +126,52 @@ class QuotedPGTrigger(PGTrigger, ReplaceableEntity):
                 definition=sql.partition(f"TRIGGER {name} ")[2],
             )
             for table_schema, table, name, sql in rows
-            if requires_quoted_trigger(table_schema, table)
-            or _has_colon_argument(sql.partition(f"TRIGGER {name} ")[2])
         ]
 
 
-def discard_unquoted_trigger_drops(upgrade_ops: ops.UpgradeOps) -> None:
-    """Remove the drops ``PGTrigger`` proposes for ``QuotedPGTrigger`` triggers.
+def correct_trigger_ops(upgrade_ops: ops.UpgradeOps) -> None:
+    """Use ``QuotedPGTrigger`` only for the triggers that need it.
 
-    ``PGTrigger`` also reflects audit triggers on tables such as
-    ``public."MixedCase"``, but the ``DROP TRIGGER`` it renders is invalid.
+    Both classes find every audit trigger in the database, so both propose to drop one
+    that is not needed any more. ``PGTrigger`` renders invalid SQL for tables such as
+    ``public."MixedCase"``, and another definition if there is a colon in it.
     """
-    upgrade_ops.ops[:] = [
-        op
-        for op in upgrade_ops.ops
-        if not (
+    corrected: list[ops.MigrateOperation] = []
+    for op in upgrade_ops.ops:
+        target = getattr(op, "target", None)
+        if (
             isinstance(op, DropOp)
-            and type(op.target) is PGTrigger
-            and op.target.signature in AUDIT_TRIGGER_NAMES
-            and "create_activity(" in op.target.definition
-            and _is_quoted_target(op.target)
-        )
-    ]
+            and isinstance(target, PGTrigger)
+            and target.signature in AUDIT_TRIGGER_NAMES
+            and "create_activity(" in target.definition
+            and (type(target) is PGTrigger) == _needs_custom_rendering(target)
+        ):
+            continue
+        if isinstance(op, ReplaceOp) and type(target) is PGTrigger:
+            replaced = target._version_to_replace
+            if replaced is not None and _has_colon_argument(replaced.definition):
+                # The downgrade creates it again.
+                op.target = _to_quoted_trigger(target)
+                op.target._version_to_replace = _to_quoted_trigger(replaced)
+        corrected.append(op)
+    upgrade_ops.ops[:] = corrected
 
 
-def _is_quoted_target(trigger: PGTrigger) -> bool:
+def _needs_custom_rendering(trigger: PGTrigger) -> bool:
     match = _TRIGGER_TABLE.search(trigger.definition)
-    return match is not None and requires_quoted_trigger(
-        match["schema"].strip('"'), match["table"].strip('"')
+    return _has_colon_argument(trigger.definition) or (
+        match is not None
+        and requires_quoted_trigger(
+            match["schema"].strip('"'), match["table"].strip('"')
+        )
+    )
+
+
+def _to_quoted_trigger(trigger: PGTrigger) -> QuotedPGTrigger:
+    return QuotedPGTrigger(
+        schema=trigger.schema,
+        signature=trigger.signature,
+        on_entity=trigger.on_entity,
+        # The constructor escapes colons again.
+        definition=re.sub(r"\\+:", ":", trigger.definition),
     )
